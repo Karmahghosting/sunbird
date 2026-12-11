@@ -967,6 +967,7 @@ declare namespace Phoenix {
   }
 
   type SettingSpec =
+    /// On or off. The plugin may assign it itself, which skips `onChange`.
     | (SpecBase & { type: "switch"; default?: boolean; onChange?(value: boolean): void })
     | (SpecBase & {
         type: "text";
@@ -1012,9 +1013,9 @@ declare namespace Phoenix {
         : never;
 
   type SettingValues<S> = {
-    readonly [K in keyof S as S[K] extends { type: "button" | "select" | "notice" } ? never : K]: SettingValue<S[K]>;
+    readonly [K in keyof S as S[K] extends { type: "button" | "select" | "switch" | "notice" } ? never : K]: SettingValue<S[K]>;
   } & {
-    -readonly [K in keyof S as S[K] extends { type: "select" } ? K : never]: SettingValue<S[K]>;
+    -readonly [K in keyof S as S[K] extends { type: "select" | "switch" } ? K : never]: SettingValue<S[K]>;
   };
 
   interface Settings {

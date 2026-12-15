@@ -1300,6 +1300,9 @@ declare namespace Phoenix {
     ): Remover;
     /// The signed-in user from the app's cache, or null before the first login has synced.
     me(): Promise<CurrentUser | null>;
+    /// Reads the selected account ID from the foreground session, when known. Returns null
+    /// when the platform cannot identify the session. Requires discord-read.
+    foregroundUser(): string | null;
     request(path: string, init?: FetchInit): Promise<FetchResponse>;
     get(path: string, init?: FetchInit): Promise<FetchResponse>;
     delete(path: string, init?: FetchInit): Promise<FetchResponse>;

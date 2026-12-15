@@ -406,10 +406,14 @@ pub(crate) fn allowed(plugin: &str) -> bool {
 /// Whether `owner` may load library `sha256`, accepting it while the plugin is
 /// in [`PINNING`] and asking otherwise.
 fn library_allowed(owner: &str, sha256: &str) -> bool {
+   library_allowed_for(owner, sha256, true)
+}
+
+fn library_allowed_for(owner: &str, sha256: &str, allow_console: bool) -> bool {
    let mut consent = accepted();
    // Only the console, which reaches everything, loads without consent.
    let Some(plugin) = consent.get_mut(owner) else {
-      return true;
+      return allow_console;
    };
    if plugin.libraries.contains(sha256) {
       return true;
@@ -1225,14 +1229,18 @@ fn digest(bytes: &[u8]) -> String {
    crate::hex(&sha2::Sha256::digest(bytes))
 }
 
-/// Downloads the library unless a copy with its hash is saved already, loads
-/// it and runs its `init`. Returns its id.
-pub(crate) fn load(owner: &str, url: &str, sha256: &str) -> Result<usize, String> {
-   let lower = sha256.to_ascii_lowercase();
-   let sha256 = lower.as_str();
+fn canonical_hash(sha256: &str) -> Result<String, String> {
    if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
       return Err("sha256 is 64 hex digits".to_owned());
    }
+   Ok(sha256.to_ascii_lowercase())
+}
+
+/// Downloads the library unless a copy with its hash is saved already, loads
+/// it and runs its `init`. Returns its id.
+pub(crate) fn load(owner: &str, url: &str, sha256: &str) -> Result<usize, String> {
+   let lower = canonical_hash(sha256)?;
+   let sha256 = lower.as_str();
    if !url.starts_with("https://") {
       return Err("the URL must be https".to_owned());
    }
@@ -1252,9 +1260,27 @@ pub(crate) fn load(owner: &str, url: &str, sha256: &str) -> Result<usize, String
       crate::atomic_file::replace(&path, &bytes)
          .map_err(|err| format!("{}: {err}", path.display()))?;
    }
+   initialize_library(owner, sha256, &path, started, || true, || {
+      record(owner, Some(sha256));
+      true
+   })
+}
+
+const STALE_LIBRARY: &str = "the plugin unloaded while its library loaded";
+
+fn initialize_library(
+   owner: &str, sha256: &str, path: &Path, started: u64,
+   live: impl Fn() -> bool, remember: impl FnOnce() -> bool,
+) -> Result<usize, String> {
+   if !live() {
+      return Err(STALE_LIBRARY.to_owned());
+   }
    // SAFETY: the user accepted this plugin's native code, and its hash
    // matched what the plugin pinned.
-   let handle = unsafe { os::open(&path) }?;
+   let handle = unsafe { os::open(path) }?;
+   if !live() {
+      return Err(STALE_LIBRARY.to_owned());
+   }
    // SAFETY: `handle` is live, and the export has the documented signature.
    let init = unsafe { symbol::<Init>(handle, "sunbird_native_init") }
       .ok_or("the library exports no sunbird_native_init")?;
@@ -1290,20 +1316,23 @@ pub(crate) fn load(owner: &str, url: &str, sha256: &str) -> Result<usize, String
       });
    let id = early.unwrap_or_else(|| register(owner, sha256, handle, false));
    let api = api(id);
+   if !live() {
+      retire(id, false);
+      return Err(STALE_LIBRARY.to_owned());
+   }
    // SAFETY: as above; `api` outlives the call, and the library copies what it
    // keeps.
    let status = unsafe { init(&raw const api) };
-   if status != 0 || generation(owner) != started {
+   if status != 0 || generation(owner) != started || !remember() {
       // Its plugin unloaded while it loaded, or it failed: undo its hooks.
-      retire(id, false);
+      retire(id, status == 0 && !live());
       return Err(if status == 0 {
-         "the plugin unloaded while its library loaded".to_owned()
+         STALE_LIBRARY.to_owned()
       } else {
          format!("sunbird_native_init returned {status}")
       });
    }
    log::info!("[{owner}] loaded native library {}", path.display());
-   record(owner, Some(sha256));
    let ran_last = RAN_LAST
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -1333,6 +1362,251 @@ pub(crate) fn load(owner: &str, url: &str, sha256: &str) -> Result<usize, String
       offer_restart(owner);
    }
    Ok(id)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod cached {
+   use std::{
+      ffi::OsStr,
+      fs::{File, OpenOptions},
+      io::Read,
+      os::windows::fs::{MetadataExt, OpenOptionsExt},
+      path::{Component, Path, PathBuf, Prefix},
+      sync::Arc,
+   };
+
+   use rquickjs::{Ctx, Exception, Function, Object, Promise};
+   use sha2::{Digest, Sha256};
+
+   use super::{STALE_LIBRARY, accepted, canonical_hash, file_name, generation,
+      initialize_library, library_allowed_for, record};
+   use crate::{
+      js::{background::{Settlement, in_background}, granted},
+      permissions::{Permission, Permissions},
+   };
+
+   const FILE_READ_ATTRIBUTES: u32 = 0x80;
+   const FILE_SHARE_READ: u32 = 1;
+   const FILE_SHARE_WRITE: u32 = 2;
+   const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+   const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+   const REPARSE_POINT: u32 = 0x400;
+   const INVALID_DIRECTORY: &str = "the native cache is not a regular local directory";
+   const INVALID_LIBRARY: &str = "the cached library is missing or is not a regular bounded file";
+   const HASH_MISMATCH: &str = "the cached library does not match its SHA-256";
+   const CONSENT_REQUIRED: &str = "the user hasn't allowed this library yet";
+
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      fn GetDriveTypeW(root: *const u16) -> u32;
+   }
+
+   struct VerifiedLibrary {
+      path: PathBuf,
+      _directories: Vec<File>,
+      _file: File,
+   }
+
+   fn pin_directory(path: &Path) -> Result<File, &'static str> {
+      let file = OpenOptions::new()
+         .access_mode(FILE_READ_ATTRIBUTES)
+         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+         .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+         .open(path).map_err(|_| INVALID_DIRECTORY)?;
+      let metadata = file.metadata().map_err(|_| INVALID_DIRECTORY)?;
+      if !metadata.is_dir() || metadata.file_attributes() & REPARSE_POINT != 0 {
+         return Err(INVALID_DIRECTORY);
+      }
+      Ok(file)
+   }
+
+   fn cache_directory(home: &Path) -> Result<(PathBuf, Vec<File>), &'static str> {
+      let mut components = home.components();
+      let Some(Component::Prefix(prefix)) = components.next() else { return Err(INVALID_DIRECTORY) };
+      let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else { return Err(INVALID_DIRECTORY) };
+      if components.next() != Some(Component::RootDir) {
+         return Err(INVALID_DIRECTORY);
+      }
+      let wide = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+      // SAFETY: the drive root is a NUL-terminated UTF-16 string.
+      if !matches!(unsafe { GetDriveTypeW(wide.as_ptr()) }, 2 | 3 | 6) {
+         return Err(INVALID_DIRECTORY);
+      }
+      let mut path = PathBuf::from(format!("{}:\\", char::from(drive)));
+      // Keep every directory open without delete sharing until the DLL is mapped.
+      let mut handles = vec![pin_directory(&path)?];
+      for component in components.chain(Some(Component::Normal(OsStr::new("native")))) {
+         let Component::Normal(segment) = component else { return Err(INVALID_DIRECTORY) };
+         path.push(segment);
+         handles.push(pin_directory(&path)?);
+      }
+      Ok((path, handles))
+   }
+
+   fn verified_library(home: &Path, sha256: &str) -> Result<VerifiedLibrary, &'static str> {
+      let (directory, directories) = cache_directory(home)?;
+      let path = directory.join(file_name(sha256));
+      let mut file = OpenOptions::new()
+         .read(true)
+         .share_mode(FILE_SHARE_READ)
+         .custom_flags(OPEN_REPARSE_POINT)
+         .open(&path).map_err(|_| INVALID_LIBRARY)?;
+      let metadata = file.metadata().map_err(|_| INVALID_LIBRARY)?;
+      let len = metadata.len();
+      if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0
+         || len == 0 || len > crate::fetch::LIMIT as u64
+      {
+         return Err(INVALID_LIBRARY);
+      }
+      let mut hasher = Sha256::new();
+      let mut buffer = [0; 8 * 1024];
+      let mut remaining = len;
+      while remaining != 0 {
+         let count = usize::try_from(remaining).unwrap_or(buffer.len()).min(buffer.len());
+         file.read_exact(&mut buffer[..count]).map_err(|_| INVALID_LIBRARY)?;
+         hasher.update(&buffer[..count]);
+         remaining -= count as u64;
+      }
+      if crate::hex(&hasher.finalize()) != sha256 {
+         return Err(HASH_MISMATCH);
+      }
+      Ok(VerifiedLibrary { path, _directories: directories, _file: file })
+   }
+
+   fn owns(ctx: &Ctx<'_>, owner: &str, grant: &Arc<Permissions>) -> bool {
+      grant.allows(Permission::Native)
+         && granted(ctx, owner).is_some_and(|active| Arc::ptr_eq(&active, grant))
+   }
+
+   fn rejected<'js>(ctx: &Ctx<'js>, message: &str) -> rquickjs::Result<Promise<'js>> {
+      let (promise, _, reject) = ctx.promise()?;
+      reject.call::<_, ()>((Exception::from_message(ctx.clone(), message)?,))?;
+      Ok(promise)
+   }
+
+   fn load(owner: &str, grant: &Arc<Permissions>, sha256: &str, started: u64) -> Result<usize, String> {
+      let registered = |ctx: &Ctx<'_>| generation(owner) == started && owns(ctx, owner, grant);
+      let owner_is_live = || crate::engine().is_some_and(|engine| engine.with(|ctx| registered(&ctx)));
+      if !owner_is_live() {
+         return Err(STALE_LIBRARY.to_owned());
+      }
+      let state = crate::state().ok_or("the runtime is not running")?;
+      let library = verified_library(&state.home, sha256)?;
+      if !owner_is_live() {
+         return Err(STALE_LIBRARY.to_owned());
+      }
+      if !library_allowed_for(owner, sha256, false) {
+         return Err(CONSENT_REQUIRED.to_owned());
+      }
+      let permitted = |ctx: &Ctx<'_>| {
+         registered(ctx) && accepted().get(owner).is_some_and(|plugin| plugin.libraries.contains(sha256))
+      };
+      initialize_library(owner, sha256, &library.path, started,
+         || crate::engine().is_some_and(|engine| engine.with(|ctx| permitted(&ctx))),
+         || crate::engine().is_some_and(|engine| engine.with(|ctx| {
+            if !permitted(&ctx) {
+               return false;
+            }
+            record(owner, Some(sha256));
+            true
+         })),
+      )
+   }
+
+   pub fn add<'js>(ctx: &Ctx<'js>, plugin: &str, native: &Object<'js>) -> rquickjs::Result<()> {
+      let Some(grant) = granted(ctx, plugin).filter(|grant| grant.allows(Permission::Native)) else { return Ok(()) };
+      let owner = plugin.to_owned();
+      native.set("loadCached", Function::new(ctx.clone(), move |ctx: Ctx<'js>, sha256: String| {
+         if !owns(&ctx, &owner, &grant) {
+            return rejected(&ctx, STALE_LIBRARY);
+         }
+         let sha256 = match canonical_hash(&sha256) {
+            Ok(hash) => hash,
+            Err(message) => return rejected(&ctx, &message),
+         };
+         let started = generation(&owner);
+         let loader = owner.clone();
+         let grant = Arc::clone(&grant);
+         in_background(&ctx, &owner, move || {
+            Settlement::Int(load(&loader, &grant, &sha256, started)
+               .and_then(|id| i32::try_from(id).map_err(|err| err.to_string())))
+         })
+      })?)
+   }
+
+   #[cfg(test)]
+   mod tests {
+      use std::{
+         env,
+         fs,
+         process,
+         sync::atomic::{AtomicU64, Ordering},
+         time::SystemTime,
+      };
+
+      use super::*;
+
+      struct Fixture {
+         home: PathBuf,
+         hash: String,
+         file: PathBuf,
+      }
+
+      impl Fixture {
+         fn new(bytes: &[u8]) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+            let home = env::temp_dir().join(format!(
+               "sunbird-native-cache-fixture-{}-{stamp}-{}", process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&home).unwrap();
+            let cache = home.join("native");
+            fs::create_dir(&cache).unwrap();
+            let hash = crate::native::digest(bytes);
+            let file = cache.join(file_name(&hash));
+            Self { home, hash, file }
+         }
+      }
+
+      impl Drop for Fixture {
+         fn drop(&mut self) {
+            let _ = fs::remove_file(&self.file);
+            let _ = fs::remove_dir(self.home.join("native"));
+            let _ = fs::remove_dir(&self.home);
+         }
+      }
+
+      #[test]
+      fn pins_exact_cached_bytes_without_loading_or_replacing_them() {
+         let bytes = b"inert cache content, never loaded as a DLL";
+         let fixture = Fixture::new(bytes);
+         fs::write(&fixture.file, bytes).unwrap();
+         let hash = canonical_hash(&fixture.hash.to_uppercase()).unwrap();
+         let file = verified_library(&fixture.home, &hash).unwrap();
+         assert_eq!(file.path, fixture.file);
+         assert!(OpenOptions::new().write(true).open(&fixture.file).is_err());
+         assert!(fs::remove_file(&fixture.file).is_err());
+         assert_eq!(fs::read(&fixture.file).unwrap(), bytes);
+         drop(file);
+         fs::write(&fixture.file, b"a replacement that changes its hash").unwrap();
+         assert!(matches!(verified_library(&fixture.home, &hash), Err(HASH_MISMATCH)));
+      }
+
+      #[test]
+      fn refuses_missing_empty_or_unaddressable_cache_entries() {
+         let fixture = Fixture::new(b"fixture");
+         assert!(matches!(verified_library(&fixture.home, &fixture.hash), Err(INVALID_LIBRARY)));
+         assert!(!fixture.file.exists());
+         fs::File::create(&fixture.file).unwrap();
+         assert!(matches!(verified_library(&fixture.home, &fixture.hash), Err(INVALID_LIBRARY)));
+         for path in [Path::new("native"), Path::new(r"C:native"), Path::new(r"\\fixtures.invalid\cache")] {
+            assert!(matches!(cache_directory(path), Err(INVALID_DIRECTORY)));
+         }
+         for bad in ["../other.dll", "https://fixtures.invalid/native.dll", &"G".repeat(64)] {
+            assert!(canonical_hash(bad).is_err());
+         }
+      }
+   }
 }
 
 #[cfg(windows)]
@@ -1497,6 +1771,8 @@ pub fn add_api<'js>(ctx: &Ctx<'js>, plugin: &str, native: &Object<'js>) -> rquic
          },
       )?,
    )?;
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   cached::add(ctx, plugin, native)?;
    let owner = plugin.to_owned();
    native.set(
       "call",
@@ -1515,7 +1791,16 @@ pub fn add_api<'js>(ctx: &Ctx<'js>, plugin: &str, native: &Object<'js>) -> rquic
 
 #[cfg(test)]
 mod tests {
-   use super::read_consent;
+   use std::path::Path;
+
+   use super::{STALE_LIBRARY, initialize_library, read_consent};
+
+   #[test]
+   fn refuses_a_revoked_library_before_mapping_it() {
+      let result = initialize_library("fixture", "", Path::new("nonexistent-fixture.dll"), 0,
+         || false, || panic!("a revoked library cannot be recorded"));
+      assert_eq!(result, Err(STALE_LIBRARY.to_owned()));
+   }
 
    #[test]
    fn reads_consent_from_before_per_library_consent() {

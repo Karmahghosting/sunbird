@@ -1225,6 +1225,9 @@ declare namespace Phoenix {
     /// Downloads the library for this platform from `url` (https) unless a copy is saved, checks
     /// its SHA-256 against `sha256`, loads it and runs its `init`. Resolves to its id.
     load(url: string, sha256: string): Promise<number>;
+    /// Loads a SHA-256-pinned DLL already present in Sunbird's local Windows x64 cache.
+    /// Requires native and the plugin's library consent. A missing or altered DLL is refused.
+    loadCached?(sha256: string): Promise<number>;
     /// Runs export `name`, `void name(const u8 *arg, usize len, void (*reply)(void *slot, const u8
     /// *bytes, usize len), void *slot)`, on the calling thread. Returns what it passed to `reply`.
     call(library: number, name: string, arg?: string): string | undefined;

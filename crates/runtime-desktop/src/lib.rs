@@ -862,6 +862,10 @@ impl Platform for Desktop {
          .map_or(FrontAccount::Untracked, FrontAccount::User)
    }
 
+   fn foreground_user(&self) -> Option<u64> {
+      phoenix_runtime::store::session_account(&phoenix_runtime::state()?.files_dir())
+   }
+
    fn mount_button(
       &self,
       _plugin: &str,

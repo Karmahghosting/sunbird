@@ -849,6 +849,11 @@ pub trait Platform: Sync {
       FrontAccount::Untracked
    }
 
+   /// The foreground session's account, without falling back to preferences or a cached account.
+   fn foreground_user(&self) -> Option<u64> {
+      None
+   }
+
    /// The OS and CPU plugins are matched against, as `std::env::consts`
    /// names them.
    fn host(&self) -> (&'static str, &'static str) {

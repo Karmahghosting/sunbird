@@ -453,6 +453,10 @@ impl Platform for Recorder {
       FrontAccount::User(ACCOUNT)
    }
 
+   fn foreground_user(&self) -> Option<u64> {
+      matches!(self.host().0, "linux" | "macos" | "windows").then_some(ACCOUNT)
+   }
+
    fn init(&self, _ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       Ok(())
    }

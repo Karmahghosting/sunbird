@@ -192,6 +192,10 @@ impl host::Host for Guest {
       crate::account::current_user()
    }
 
+   fn foreground_user(&mut self) -> Option<u64> {
+      crate::account::foreground_user()
+   }
+
    fn now(&mut self) -> u64 {
       SystemTime::now()
          .duration_since(UNIX_EPOCH)

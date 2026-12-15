@@ -1270,6 +1270,15 @@ declare namespace Phoenix {
 
   type ResponseHookResult = { status?: number; body?: string | object } | void;
 
+  interface FavoriteGif {
+    /// What a message sends to show the GIF.
+    url: string;
+    /// The media file the picker plays.
+    src: string;
+    width: number;
+    height: number;
+  }
+
   interface Discord {
     /// Opens Discord's own authorize screen for an OAuth2 application. Once the user taps
     /// Authorize, resolves to the redirect URL (`redirectUri?code=…`) for the plugin to fetch
@@ -1303,6 +1312,9 @@ declare namespace Phoenix {
     /// Reads the selected account ID from the foreground session, when known. Returns null
     /// when the platform cannot identify the session. Requires discord-read.
     foregroundUser(): string | null;
+    /// Reads the expected foreground account's GIF favorites in picker order.
+    /// Requires `discord-read` on Windows x64. Rejects if the account, session or grant changes.
+    favoriteGifsForAccount?(expectedAccount: string): Promise<FavoriteGif[]>;
     request(path: string, init?: FetchInit): Promise<FetchResponse>;
     get(path: string, init?: FetchInit): Promise<FetchResponse>;
     delete(path: string, init?: FetchInit): Promise<FetchResponse>;

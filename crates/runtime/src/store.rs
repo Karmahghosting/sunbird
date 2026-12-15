@@ -15,6 +15,7 @@ use std::{
       Mutex,
       PoisonError,
    },
+   time::SystemTime,
 };
 
 #[cfg(feature = "sqlite")]
@@ -195,31 +196,68 @@ fn session_user(path: &Path) -> Option<String> {
 /// The user identified by Desktop's newest session record.
 #[must_use]
 pub fn session_account(files: &Path) -> Option<u64> {
+   session_selection(files).map(|selection| selection.account)
+}
+
+/// The selected account and the version of the process's foreground session record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionSelection {
+   pub account: u64,
+   records:     Vec<SessionRecord>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SessionRecord {
+   path:     PathBuf,
+   modified: SystemTime,
+   created:  Option<SystemTime>,
+   length:   u64,
+}
+
+impl SessionRecord {
+   fn same_file_version(&self, metadata: &fs::Metadata) -> bool {
+      metadata.modified().ok() == Some(self.modified)
+         && metadata.created().ok() == self.created
+         && metadata.len() == self.length
+   }
+}
+
+/// Captures the same evidence used for the foreground user and also identifies the selection.
+#[must_use]
+pub fn session_selection(files: &Path) -> Option<SessionSelection> {
    let local = env::var_os("LOCALAPPDATA")
       .filter(|dir| !dir.is_empty())
       .map(PathBuf::from);
    // The default roaming directory is shared by the Windows installs. Only
    // the legacy data layout pairs it with this client without an explicit override.
-   newest_session_user(session_paths(files, uses_default_session_dir(files, local.as_deref())))
+   newest_session(session_paths(files, uses_default_session_dir(files, local.as_deref())))
 }
 
 fn uses_default_session_dir(files: &Path, local: Option<&Path>) -> bool {
    local.is_some_and(|root| files == root.join("DiscordPhoenix"))
 }
 
-fn newest_session_user(paths: impl Iterator<Item = PathBuf>) -> Option<u64> {
+fn newest_session(paths: impl Iterator<Item = PathBuf>) -> Option<SessionSelection> {
    let mut newest = None;
+   let mut records = Vec::new();
    for path in paths {
-      let written = match fs::metadata(&path) {
-         Ok(metadata) => metadata.modified().ok()?,
+      let metadata = match fs::metadata(&path) {
+         Ok(metadata) => metadata,
          Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
          Err(_) => return None,
       };
+      let written = metadata.modified().ok()?;
       if newest.is_some_and(|(previous, _)| written < previous) {
          continue;
       }
-      let user = session_user(&path).and_then(|id| {
-         if fs::metadata(&path).ok()?.modified().ok()? != written {
+      let record = SessionRecord {
+         path,
+         modified: written,
+         created: metadata.created().ok(),
+         length: metadata.len(),
+      };
+      let user = session_user(&record.path).and_then(|id| {
+         if !record.same_file_version(&fs::metadata(&record.path).ok()?) {
             return None;
          }
          let value = id.parse::<u64>().ok()?;
@@ -230,10 +268,20 @@ fn newest_session_user(paths: impl Iterator<Item = PathBuf>) -> Option<u64> {
          Some((previous, account)) if previous == written => {
             Some((written, user.filter(|_| user == account)))
          },
-         _ => Some((written, user)),
+         _ => {
+            records.clear();
+            Some((written, user))
+         },
       };
+      records.push(record);
    }
-   newest?.1
+   let account = newest?.1?;
+   if !records.iter().all(|record| {
+      fs::metadata(&record.path).is_ok_and(|metadata| record.same_file_version(&metadata))
+   }) {
+      return None;
+   }
+   Some(SessionSelection { account, records })
 }
 
 /// The JSON in row `key` of Phoenix's `meta` table, like `me` or `selected`.
@@ -411,7 +459,8 @@ mod tests {
       fs::create_dir(&root).unwrap();
       let first = root.join("first.json");
       let second = root.join("second.json");
-      let check = || newest_session_user([first.clone(), second.clone()].into_iter());
+      let selection = || newest_session([first.clone(), second.clone()].into_iter());
+      let check = || selection().map(|value| value.account);
       let time = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
       let write = |path: &Path, text: &str, time| {
          fs::write(path, text).unwrap();
@@ -429,6 +478,8 @@ mod tests {
       assert_eq!(check(), None);
       write(&second, r#"{"user_id":"120"}"#, time);
       assert_eq!(check(), Some(120));
+      let initial = selection().unwrap();
+      assert_eq!(selection().as_ref(), Some(&initial));
       let later = time + Duration::from_secs(1);
       for malformed in ["{", r#"{"user_id":"0"}"#, r#"{"user_id":"0340"}"#, r#"{"user_id":340}"#] {
          write(&second, malformed, later);
@@ -436,6 +487,12 @@ mod tests {
       }
       write(&second, r#"{"user_id":"340"}"#, later);
       assert_eq!(check(), Some(340));
+      write(&second, r#"{"user_id":"120"}"#, later + Duration::from_secs(1));
+      let reselected = selection().unwrap();
+      assert_eq!(reselected.account, initial.account);
+      assert_ne!(reselected, initial);
+      write(&second, r#"{"user_id":"120"}"#, later + Duration::from_secs(2));
+      assert_ne!(selection().unwrap(), reselected);
       fs::remove_dir_all(&root).unwrap();
    }
 

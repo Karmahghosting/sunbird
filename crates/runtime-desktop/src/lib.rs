@@ -840,6 +840,20 @@ impl Platform for Desktop {
       discord::send(method, path, headers, body)
    }
 
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_foreground_session(&self, account: u64) -> Option<phoenix_runtime::discord::ForegroundSession> {
+      discord::foreground_session(account)
+   }
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_read_for_session(
+      &self,
+      session: &phoenix_runtime::discord::ForegroundSession,
+      path: &str,
+   ) -> Result<Response, DiscordError> {
+      discord::read_for_session(session, path)
+   }
+
    fn authorize(&self, request: &Authorization) -> Result<String, DiscordError> {
       discord::authorize(request)
    }

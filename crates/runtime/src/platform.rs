@@ -45,6 +45,9 @@ use crate::{
    },
 };
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::discord::ForegroundSession;
+
 /// A Discord build and the `web/discord.json` `distros` key of the client
 /// running it, `linux-aarch64`.
 #[derive(Clone, Debug)]
@@ -832,6 +835,22 @@ pub trait Platform: Sync {
       headers: Vec<(String, String)>,
       body: Vec<u8>,
    ) -> Result<Response, DiscordError>;
+
+   /// The exact active selection and a uniquely account-owned Discord transport session.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_foreground_session(&self, _account: u64) -> Option<ForegroundSession> {
+      None
+   }
+
+   /// A read bound to the exact previously verified foreground session.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_read_for_session(
+      &self,
+      _session: &ForegroundSession,
+      _path: &str,
+   ) -> Result<Response, DiscordError> {
+      Err(DiscordError::NoSession)
+   }
 
    /// Opens Phoenix's `OAuth2` authorize flow and returns the redirect URL.
    fn authorize(&self, request: &Authorization) -> Result<String, DiscordError>;

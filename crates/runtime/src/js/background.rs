@@ -78,6 +78,8 @@ impl Engine {
             },
             Settlement::Json(Ok(Some(json))) => ctx.json_parse(json).map(Ok),
             Settlement::Json(Ok(None)) => Ok(Ok(Value::new_null(ctx.clone()))),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Settlement::FavoriteGifs(read) => read.project(&ctx),
             Settlement::Fetch(Err(err)) => Ok(Err(err.to_string())),
             Settlement::Discord(Err(err)) | Settlement::Text(Err(err)) => Ok(Err(err.to_string())),
             Settlement::Rows(Err(err)) | Settlement::Json(Err(err)) => Ok(Err(err.to_string())),
@@ -100,6 +102,8 @@ impl Engine {
 /// What a worker thread hands back to settle a promise with.
 pub enum Settlement {
    Bool(Result<bool, String>),
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   FavoriteGifs(super::favorite_gifs::FavoriteGifsRead),
    Fetch(Result<fetch::Response, fetch::FetchError>),
    Discord(Result<fetch::Response, discord::DiscordError>),
    Text(Result<String, discord::DiscordError>),

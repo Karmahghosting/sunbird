@@ -180,6 +180,8 @@ pub fn discord_object<'js>(
 ) -> rquickjs::Result<Object<'js>> {
    let object = Object::new(ctx.clone())?;
    add_discord_hooks(ctx, plugin, &object, permissions)?;
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   super::favorite_gifs::add(ctx, plugin, &object, permissions)?;
    let granted = Arc::clone(permissions);
    let owner = plugin.to_owned();
    object.set(

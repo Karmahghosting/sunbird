@@ -26,6 +26,7 @@ use crate::{
    MenuTarget,
    PickedGif,
    TapModifiers,
+   UiRefusal,
    WasmAction,
    WasmGifAction,
    wasm::{
@@ -75,10 +76,50 @@ impl ui::HostAction for Guest {
    }
 }
 
-static GIF_REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
+#[derive(Clone)]
+enum GifHandler {
+   Wasm { session: Weak<Session>, tag: u32 },
+   Js(fn(u64, PickedGif)),
+}
+
+struct GifRegistration {
+   id:      u64,
+   handler: GifHandler,
+}
+
+static GIF_REGISTRATIONS: Mutex<Vec<GifRegistration>> = Mutex::new(Vec::new());
 
 /// A plugin's row in the GIF picker's menu, which it takes down when dropped.
 pub struct GifAction(WasmGifAction);
+
+impl GifAction {
+   fn register(plugin: &str, row: ChoiceSpec, handler: GifHandler) -> Result<Self, UiRefusal> {
+      let platform = crate::platform().ok_or(UiRefusal::NotOnThisPlatform)?;
+      let action = WasmGifAction {
+         id: next_id(),
+         plugin: plugin.to_owned(),
+         row,
+      };
+      platform.gif_action_added(&action)?;
+      lock(&GIF_REGISTRATIONS).push(GifRegistration { id: action.id, handler });
+      Ok(Self(action))
+   }
+
+   /// Registers a JS row in the same picker as WIT rows. Its callback is routed
+   /// to the platform's JS registry by id.
+   pub fn register_js(
+      plugin: &str,
+      row: ChoiceSpec,
+      press: fn(u64, PickedGif),
+   ) -> Result<Self, UiRefusal> {
+      Self::register(plugin, row, GifHandler::Js(press))
+   }
+
+   #[must_use]
+   pub fn id(&self) -> u64 {
+      self.0.id
+   }
+}
 
 impl Drop for GifAction {
    fn drop(&mut self) {
@@ -169,25 +210,16 @@ impl Guest {
       tag: u32,
       row: ui::Choice,
    ) -> Result<Resource<GifAction>, ui::UiError> {
-      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       if !self.gif_handler {
          return Err(ui::UiError::Refused);
       }
-      let action = WasmGifAction {
-         id:     next_id(),
-         plugin: self.plugin.name.clone(),
-         row:    self.choice(row)?,
-      };
-      platform.gif_action_added(&action).map_err(refusal)?;
-      lock(&GIF_REGISTRATIONS).push(Registration {
-         id:      action.id,
-         session: self.session.clone(),
-         tag,
-      });
-      self
-         .table
-         .push(GifAction(action))
-         .map_err(|_| ui::UiError::Failed)
+      let action = GifAction::register(
+         &self.plugin.name,
+         self.choice(row)?,
+         GifHandler::Wasm { session: self.session.clone(), tag },
+      )
+      .map_err(refusal)?;
+      self.table.push(action).map_err(|_| ui::UiError::Failed)
    }
 
    pub(crate) fn choices(&self, options: Vec<ui::Choice>) -> Result<Vec<ChoiceSpec>, ui::UiError> {
@@ -510,13 +542,19 @@ pub fn press(id: u64, child: Option<u32>, message: &str) {
 }
 
 pub fn gif_press(id: u64, gif: PickedGif) {
-   let Some((session, tag)) = lock(&GIF_REGISTRATIONS)
+   let handler = lock(&GIF_REGISTRATIONS)
       .iter()
       .find(|registration| registration.id == id)
-      .and_then(|registration| Some((registration.session.upgrade()?, registration.tag)))
-   else {
-      return;
+      .map(|registration| registration.handler.clone());
+   let (session, tag) = match handler {
+      Some(GifHandler::Js(press)) => {
+         press(id, gif);
+         return;
+      },
+      Some(GifHandler::Wasm { session, tag }) => (session, tag),
+      None => return,
    };
+   let Some(session) = session.upgrade() else { return };
    let gif = ui::PickedGif {
       url:    gif.url,
       src:    gif.src,
@@ -531,4 +569,35 @@ pub fn gif_press(id: u64, gif: PickedGif) {
          }
       })
    }));
+}
+
+#[cfg(test)]
+mod tests {
+   use std::sync::atomic::{AtomicU32, Ordering};
+
+   use super::*;
+
+   #[test]
+   fn a_registered_gif_row_delivers_the_pick_and_is_revoked_when_removed() {
+      static WIDTH: AtomicU32 = AtomicU32::new(0);
+      fn received(_id: u64, gif: PickedGif) {
+         WIDTH.store(gif.width, Ordering::Relaxed);
+      }
+
+      let id = next_id();
+      lock(&GIF_REGISTRATIONS).push(GifRegistration { id, handler: GifHandler::Js(received) });
+      let row = GifAction(WasmGifAction {
+         id, plugin: "fixture".to_owned(),
+         row: ChoiceSpec { label: "Example".to_owned(), icon: None, danger: false },
+      });
+      let mut gif = PickedGif {
+         url: "https://tenor.com/view/fixture".to_owned(), src: None, width: 120, height: 96,
+      };
+      gif_press(id, gif.clone());
+      assert_eq!(WIDTH.load(Ordering::Relaxed), 120);
+      drop(row);
+      gif.width = 240;
+      gif_press(id, gif);
+      assert_eq!(WIDTH.load(Ordering::Relaxed), 120);
+   }
 }

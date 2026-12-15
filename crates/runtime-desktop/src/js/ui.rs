@@ -3597,6 +3597,8 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       )?;
    }
 
+   super::gif_actions::bind(ctx, &ui, plugin)?;
+
    let page_owner = plugin.to_owned();
    ui.set(
       "openPage",

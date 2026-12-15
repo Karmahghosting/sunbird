@@ -1383,6 +1383,16 @@ declare namespace Phoenix {
     currentUserId: string | null;
   }
 
+  /// The GIF a picker menu action was pressed on.
+  interface PickedGif {
+    /// What sending it posts, like a Tenor page.
+    url: string;
+    /// The animated picture the picker draws, when the platform saw it drawn.
+    src?: string;
+    width: number;
+    height: number;
+  }
+
   type NodeMatch = string | { exact: string } | { prefix: string };
 
   interface NodeInfo {
@@ -1862,6 +1872,9 @@ declare namespace Phoenix {
       /// one entry per `children` row; anything else leaves them as registered.
       relabel?(ctx: MenuContext): (string | { label: string; icon?: Icon; danger?: boolean })[];
     }): Remover;
+    /// Adds a row to the context menu of a GIF in the desktop GIF picker.
+    /// Available on builds with the native menu. Requires a loaded plugin.
+    addGifAction?(options: { label: string; onPress(gif: PickedGif): void }): Remover;
     /// A section at the end of a profile's main tab.
     addProfileSection(options: {
       title: string;

@@ -142,6 +142,9 @@ names! {
       /// Android.
       FavoriteMedia = "favorite-media",
       CollapseChannels = "collapse-channels",
+      /// Open server folders show in a column beside the server rail, each under its own
+      /// tile, and the rail keeps only the tiles. Desktop only.
+      FolderColumn = "folder-column",
       /// Profile popouts draw every role in their list, not just the ones that fit.
       ExpandProfileRoles = "expand-profile-roles",
       /// Forwarding to one destination keeps the current channel open.
@@ -175,6 +178,22 @@ names! {
       /// A GIF chosen in the picker goes into the message box as its link instead of being
       /// sent. Desktop.
       GifPaste = "gif-paste",
+      /// A collapsed server folder shows the folder glyph an open one shows, in the folder's
+      /// colour, in place of its servers' icons, and without its mention and voice badges.
+      /// Desktop.
+      PlainFolderIcons = "plain-folder-icons",
+      /// Selecting a server outside every folder, or Home or a DM, closes every server folder.
+      /// Desktop.
+      FolderCloseOutside = "folder-close-outside",
+      /// Pressing Home closes every server folder. Desktop.
+      FolderCloseHome = "folder-close-home",
+      /// Opening a server folder closes the others. Desktop.
+      FolderCloseOthers = "folder-close-others",
+      /// Selecting a server in an open folder closes that folder. Desktop.
+      FolderCloseSelected = "folder-close-selected",
+      /// Selecting a server in a closed folder, as switching channels does, opens that folder.
+      /// Desktop.
+      FolderForceOpen = "folder-force-open",
    }
 }
 

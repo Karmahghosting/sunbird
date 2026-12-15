@@ -111,7 +111,10 @@ use crate::{
       UrlHost,
       url_host,
    },
-   update::outdated,
+   update::{
+      discord_outdated,
+      outdated,
+   },
 };
 
 /// How long one plugin callback or promise job runs before `QuickJS`
@@ -530,6 +533,16 @@ impl Engine {
             if let Some(min) = loaded.header.min_sunbird.as_deref().filter(|min| outdated(min)) {
                return Err(Error::Js(format!(
                   "needs Sunbird {min}, update Sunbird first"
+               )));
+            }
+            if let Some(min) = loaded
+               .header
+               .min_discord
+               .as_deref()
+               .filter(|min| discord_outdated(min))
+            {
+               return Err(Error::Js(format!(
+                  "needs a Discord build from {min} or later, update Discord first"
                )));
             }
             source

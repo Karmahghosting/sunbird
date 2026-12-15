@@ -1167,6 +1167,21 @@ impl Style {
       }
    }
 
+   /// The `T` at `field`, as the `Div` has it.
+   pub fn read<T: Copy>(&self, field: usize) -> Option<T> {
+      (field + size_of::<T>() <= self.at.bytes).then(|| {
+         // SAFETY: `ptr` is the live `StyleRefinement` of `at.bytes` bytes,
+         // and the read is inside it.
+         unsafe { self.ptr.add(field).cast::<T>().read_unaligned() }
+      })
+   }
+
+   /// A field's bytes as [`Style::read`] took them from another `Div`, for
+   /// fields that own nothing.
+   pub fn raw<const N: usize>(&self, field: usize, bytes: [u8; N]) {
+      self.put(field, bytes);
+   }
+
    /// A one-byte enum field.
    pub fn set(&self, field: usize, value: u8) {
       self.put(field, value);

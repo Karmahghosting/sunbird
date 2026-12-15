@@ -88,6 +88,8 @@ struct Manifest {
    platform:    Option<Vec<String>>,
    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
    unlisted:    bool,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   min_discord: Option<String>,
 }
 
 /// One line of output per plugin.

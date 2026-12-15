@@ -70,6 +70,7 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::NoAfkMove
          | Tweak::SaveAvatars
          | Tweak::CollapseChannels
+         | Tweak::FolderColumn
          | Tweak::ExpandProfileRoles
          | Tweak::StayAfterForward
          | Tweak::NoF1
@@ -83,7 +84,9 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::WheelLineHeight
          | Tweak::NoAnimationMessageFade
          | Tweak::CtrlEnterSend
-         | Tweak::GifPaste => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::GifPaste
+         | Tweak::PlainFolderIcons
+         | Tweak::Folders(_) => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 }

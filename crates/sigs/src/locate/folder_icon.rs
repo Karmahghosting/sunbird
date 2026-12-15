@@ -41,10 +41,10 @@ const GRID_SITES: usize = 2;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FolderGrid {
-   /// `fn(out: &mut BlobMask, id: &ElementId, color: &(u32, Hsla), guilds:
+   /// `fn(out: &mut AnyElement, id: &ElementId, color: &(u32, Hsla), guilds:
    /// *const Arc<Guild>, count: usize, badge: &Badge, slide: f32, usize,
    /// usize, [name: &str,] cx) -> out`, with `name` where
-   /// [`Self::takes_name`].
+   /// [`Self::takes_name`]. It builds its mask in its own frame.
    pub grid:      usize,
    /// `BlobMask::layer(out: &mut BlobMask, self: &mut BlobMask, layer:
    /// &Layer) -> out`, moving `self` into `out`.
@@ -65,6 +65,28 @@ pub struct FolderGrid {
    /// Whether [`Self::grid`] takes [`MEDIA_BADGE`] as a `&str` just before
    /// `cx`, which the folder hands it since 2.0.100825.
    pub takes_name: bool,
+   /// `fn(out: &mut AnyElement, badge: &Badge, mask: &mut BlobMask, cx) ->
+   /// out`, which the grid of a closed folder hands its finished mask, moving
+   /// it, to add the badges and wrap it into the element the grid returns.
+   pub badged:    usize,
+   /// `fn(out: &mut AnyElement, mask: &mut BlobMask, caller: &Location) ->
+   /// out`, which wraps the mask alone, moving it. The grid of a sliding
+   /// folder ends in it, and [`Self::badged`] wraps through it. `None` where
+   /// it was not found or cannot be hooked, which leaves the rest usable.
+   pub wrap:      Option<usize>,
+}
+
+/// The tile an open folder shows in place of its grid: the folder glyph in
+/// the folder's colour, with no badges.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct OpenTile {
+   /// `fn(out: &mut AnyElement, ctx: &TileCx, cx: &&mut App) -> out`, where
+   /// `TileCx` starts with the folder's `&ElementId`. [`FolderGrid::grid`]
+   /// fills the same kind of slot.
+   pub tile: usize,
+   /// Where the folder keeps the `TileCx` from the `ElementId` it hands
+   /// [`FolderGrid::grid`]. The folder fills it before either is drawn.
+   pub ctx:  isize,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -256,6 +278,11 @@ pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
    if let FolderId::Ctor(ctor) = folder_id {
       Abi::sret(&[Ptr, Scalar, Scalar]).check(ix, "folder id", ctor)?;
    }
+   let (badged, wrap) = badged(ix, grid, mask_size)?;
+   crate::locate::entry_hookable(ix, badged)?;
+   let wrap = wrap
+      .and_then(|wrap| crate::locate::entry_hookable(ix, wrap).map(|()| wrap))
+      .ok();
    Ok(FolderGrid {
       grid,
       args: crate::locate::stack_arity(ix, &ix.func(grid)?),
@@ -270,7 +297,115 @@ pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
          FolderId::Ctor(ctor) => Some(id_layout(ix, ctor)?),
       },
       takes_name,
+      badged,
+      wrap,
    })
+}
+
+/// The grid ends in one of two calls handed its own return slot: a plain wrap
+/// of the mask while the folder opens, or one adding the badges, which then
+/// wraps through the first. The second takes the mask from a frame slot and
+/// copies `mask_size` bytes out of it. Both, the badge wrap first, the plain
+/// one only as far as it was found.
+fn badged(ix: &Index<'_>, grid: usize, mask_size: usize) -> Found<(usize, Found<usize>)> {
+   const RSI: Reg = 6;
+   let isa = ix.isa;
+   let (Some(out), Some(mask), Some(src)) = (isa.slot(), isa.slot_arg(1), isa.arg(1)) else {
+      return Err("no registers for a badge wrap".to_owned());
+   };
+   let returns = |func: usize| -> Found<Vec<(usize, usize)>> {
+      let func = ix.func(func)?;
+      let steps = func.flat_steps();
+      let mut at = Vec::new();
+      flow::follow(isa, &steps, out, |step, holds| {
+         let callee = match step.op {
+            Op::Call(callee) => callee,
+            Op::Jump(target) if !(func.start..func.end).contains(&target) => target,
+            _ => return,
+         };
+         if holds(out) {
+            at.push((step.at, callee));
+         }
+      });
+      Ok(at)
+   };
+   let ends = returns(grid)?;
+   let mut callees = ends.iter().map(|&(_, callee)| callee).collect::<Vec<_>>();
+   callees.sort_unstable();
+   callees.dedup();
+   // The walk runs on past the return into the unwind path, where the slot's
+   // register comes back as the exception and reaches the unwinder.
+   let badged = callees
+      .iter()
+      .filter(|&&outer| {
+         returns(outer).is_ok_and(|ends| {
+            ends
+               .iter()
+               .any(|&(_, inner)| inner != outer && callees.contains(&inner))
+         })
+      })
+      .copied()
+      .collect::<Vec<_>>();
+   let badged = one(
+      &format!("the call {grid:#x} hands its return slot that wraps through another"),
+      &badged,
+   )?;
+   let sites = ends
+      .iter()
+      .filter(|&&(_, callee)| callee == badged)
+      .map(|&(site, _)| site)
+      .collect::<Vec<_>>();
+   let mut masks = Vec::new();
+   flow::walk(isa, &ix.func(grid)?.flat_steps(), |_, step, regs| {
+      if sites.contains(&step.at) {
+         masks.push(regs[usize::from(mask)]);
+      }
+   });
+   let handed = one(&format!("the call of {badged:#x} in {grid:#x}"), &masks)?;
+   if !matches!(handed, Val::Stack(_)) {
+      return Err(format!(
+         "{grid:#x} hands {badged:#x} {handed:?}, not a frame slot"
+      ));
+   }
+   let inner = returns(badged)?
+      .into_iter()
+      .map(|(_, inner)| inner)
+      .filter(|&inner| inner != badged && callees.contains(&inner))
+      .collect::<Vec<_>>();
+   // Each detour forwards the return slot and three more. Only Win64 puts a
+   // fifth on the stack where this sees it; elsewhere it would ride in a
+   // register.
+   let forwards = |func: usize| -> Found<usize> {
+      match crate::locate::stack_arity(ix, &ix.func(func)?) {
+         Some(args) if args > 4 => {
+            Err(format!(
+               "{func:#x} reads {args} arguments, past the 4 its detour forwards"
+            ))
+         },
+         _ => Ok(func),
+      }
+   };
+   forwards(badged)?;
+   let wrap = crate::only(inner, &format!("the wrap {badged:#x} wraps through")).and_then(forwards);
+   let func = ix.func(badged)?;
+   let steps = func.flat_steps();
+   let mut from_mask = Vec::with_capacity(steps.len());
+   flow::follow(isa, &steps, mask, |step, holds| {
+      let from = if crate::locate::rep_movsb(ix, step) {
+         RSI
+      } else {
+         src
+      };
+      from_mask.push(holds(from));
+   });
+   let copies = crate::locate::copies(ix, &steps, &crate::locate::regs_of(ix, &steps));
+   if !copies
+      .iter()
+      .any(|copy| copy.len == mask_size && from_mask.get(copy.step) == Some(&true))
+   {
+      return Err(format!("{badged:#x} copies no {mask_size:#x} byte mask"));
+   }
+   Ok((badged, wrap))
 }
 
 /// The one call in `grid` taking a frame slot that holds a layer.
@@ -890,6 +1025,132 @@ fn passes_first_word(ix: &Index<'_>, write: usize) -> Vec<isize> {
       index += 1;
    });
    found
+}
+
+/// The open folder's tile and where the folder keeps its context.
+///
+/// The tile is what the folder calls from [`GRID_SITES`] places with a frame
+/// slot whose first word it set to the address of the `ElementId` it hands
+/// `grid`. 2.0.100825 names the tile `open-folder-icon`, which 2498 does not.
+pub fn open_tile(ix: &Index<'_>, grid: usize) -> Found<OpenTile> {
+   let isa = ix.isa;
+   let arg = isa.slot_arg(0).ok_or("no register for a first argument")?;
+   let folders = rail::loader(ix, rail::FOLDER)?;
+   let steps = ix.func(folders)?.flat_steps();
+   let mut calls = Vec::new();
+   let mut ids = Vec::new();
+   // `(at, held)` of each frame word set to the address of frame slot `held`.
+   let mut points = Vec::new();
+   flow::walk(isa, &steps, |_, step, regs| {
+      let val = |reg: Reg| regs[usize::from(reg)];
+      match step.op {
+         Op::Call(callee) => {
+            if let Val::Stack(slot) = val(arg) {
+               if callee == grid {
+                  ids.push(slot);
+               } else {
+                  calls.push((callee, slot));
+               }
+            }
+         },
+         Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset,
+            size: 8,
+         } => {
+            if let (Val::Stack(at), Val::Stack(held)) = (val(base), val(reg)) {
+               points.push((at + offset, held));
+            }
+         },
+         Op::StorePair {
+            values,
+            base,
+            offset,
+            size: 8,
+         } => {
+            if let Val::Stack(at) = val(base) {
+               for (reg, past) in values.into_iter().zip([0, 8]) {
+                  if let Val::Stack(held) = val(reg) {
+                     points.push((at + offset + past, held));
+                  }
+               }
+            }
+         },
+         _ => {},
+      }
+   });
+   let id = crate::only(ids, &format!("the id {folders:#x} hands {grid:#x}"))?;
+   let mut tiles = calls
+      .into_iter()
+      .filter(|&(_, slot)| points.contains(&(slot, id)))
+      .collect::<Vec<_>>();
+   tiles.sort_unstable();
+   tiles.dedup();
+   let (tile, ctx) = one(
+      &format!("the call {folders:#x} hands a context holding the grid's id"),
+      &tiles,
+   )?;
+   let sites = ix.func(tile)?.flat_call_sites();
+   if sites.len() != GRID_SITES
+      || !sites
+         .iter()
+         .all(|&site| ix.function(site).is_some_and(|func| func.start == folders))
+   {
+      return Err(format!(
+         "{tile:#x} is called from {} places, not {GRID_SITES} in {folders:#x}",
+         sites.len()
+      ));
+   }
+   Ok(OpenTile {
+      tile,
+      ctx: ctx - id,
+   })
+}
+
+/// Where in its mask the open folder's tile keeps whether the folder is
+/// hovered, which lights the tile's own background.
+///
+/// It is the one byte the tile stores from a register into the mask the call
+/// before returned, its builders moving the mask between frame slots on its
+/// way to `wrap`.
+pub fn tile_hover(ix: &Index<'_>, tile: usize, wrap: usize, mask_size: usize) -> Found<usize> {
+   let isa = ix.isa;
+   let out = isa.slot().ok_or("no return slot register")?;
+   let steps = ix.func(tile)?.flat_steps();
+   let mut wrapped = false;
+   let mut built = None;
+   let mut hover = Vec::new();
+   flow::walk(isa, &steps, |_, step, regs| {
+      let val = |reg: Reg| regs[usize::from(reg)];
+      if let Op::Store {
+         value: value @ Value::Reg(reg),
+         base,
+         offset,
+         size: 1,
+      } = step.op
+         && let (Some(mask), Val::Stack(at)) = (built, val(base))
+         && !isa.is_zero(value)
+         && !matches!(val(reg), Val::Imm(_))
+         && let Ok(at) = usize::try_from(at + offset - mask)
+         && at < mask_size
+      {
+         hover.push(at);
+      }
+      if flow::calls(step) {
+         wrapped |= step.op == Op::Call(wrap);
+         built = match val(out) {
+            Val::Stack(slot) => Some(slot),
+            _ => None,
+         };
+      }
+   });
+   if !wrapped {
+      return Err(format!("{tile:#x} never calls {wrap:#x}"));
+   }
+   hover.sort_unstable();
+   hover.dedup();
+   one(&format!("the byte {tile:#x} stores into its mask"), &hover)
 }
 
 /// The tag is the one constant byte `ctor` writes through its slot, and the

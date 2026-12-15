@@ -868,6 +868,15 @@ fn check(
          checks.report("wayland frame", || {
             locate::wayland_frame(ix).map(|found| format!("{found:x?}"))
          });
+         checks.report("x11 frame", || {
+            let found = locate::x11_frame(ix)?;
+            Ok(format!(
+               "refresh {}, state arg {}, force_render {:#x}",
+               locate::hookable(ix, found.refresh)?,
+               found.state_arg,
+               found.force_render
+            ))
+         });
          checks.report("primary display", || {
             locate::linux_primary_display(ix).map(|found| format!("{found:x?}"))
          });

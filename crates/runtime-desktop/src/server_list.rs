@@ -149,6 +149,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    } {
       let _ = ORIGINAL.set(original);
       log::info!("server list: hooked the entries @ {entries:#x}");
+      crate::folder_column::install(image, ix);
+      crate::folder_toggle::install(ix);
    }
 }
 
@@ -180,6 +182,12 @@ pub fn remove(ids: &[u64]) {
       REMEASURE.store(true, Ordering::Release);
       invalidate();
    }
+}
+
+/// Has the list measure every entry again at its next render, and redraws.
+pub fn remeasure() {
+   REMEASURE.store(true, Ordering::Release);
+   invalidate();
 }
 
 pub fn invalidate() {
@@ -218,8 +226,36 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
          }
       }
    }
+   let _ = panic::catch_unwind(AssertUnwindSafe(|| crate::folder_toggle::apply(rail, cx)));
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
-   unsafe { (heights.render)(out, rail, window, cx) }
+   let out = unsafe { (heights.render)(out, rail, window, cx) };
+   if crate::folder_column::ready() {
+      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+         crate::folder_column::wrap(out, rail, window, cx, |slot, index| {
+            draw(slot, rail, index, window, cx)
+         });
+      }));
+   }
+   out
+}
+
+/// Draws entry `index` into `slot` as the list does, with the render's own
+/// window and `cx`.
+fn draw(
+   slot: *mut RawAnyElement,
+   rail: *mut u8,
+   index: usize,
+   window: *mut c_void,
+   cx: *mut c_void,
+) -> bool {
+   let Some(original) = ORIGINAL.get() else {
+      return false;
+   };
+   // SAFETY: the list calls the drawer with its `Rail`, the window, `cx` and
+   // zero for the three small arguments between, as here inside the list's
+   // render.
+   let returned = unsafe { original(slot, rail, index, 0, 0, 0, window as usize, cx as usize) };
+   !returned.is_null()
 }
 
 extern "C" fn item(
@@ -235,10 +271,19 @@ extern "C" fn item(
    // The jump is written just before `ORIGINAL` is set, all before Discord
    // runs.
    let original = *ORIGINAL.wait();
+   let hidden = panic::catch_unwind(|| crate::folder_column::hide(rail, index))
+      .ok()
+      .flatten();
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
    let returned = unsafe { original(out, rail, index, a3, a4, a5, a6, a7) };
+   drop(hidden);
    if index == HOME && !returned.is_null() {
-      let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(returned)));
+      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+         if crate::folder_toggle::wants_home() {
+            crate::folder_toggle::listen_home(returned);
+         }
+         decorate(returned);
+      }));
    }
    returned
 }

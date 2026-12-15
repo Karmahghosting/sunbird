@@ -42,6 +42,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "better-folders"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "bigger-stream-preview"
 version = "1.0.0"
 dependencies = [
@@ -106,6 +113,13 @@ dependencies = [
 [[package]]
 name = "ctrl-enter-send"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "custom-folder-icons"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -425,6 +439,13 @@ dependencies = [
 
 [[package]]
 name = "notification-volume"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "plain-folder-icons"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk",

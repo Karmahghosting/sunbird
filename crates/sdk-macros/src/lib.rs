@@ -112,6 +112,10 @@ struct Manifest {
    unlisted:    bool,
    #[serde(skip_serializing_if = "Option::is_none")]
    min_sunbird: Option<String>,
+   /// The oldest Discord build it runs on, by the UTC day its source was
+   /// committed.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   min_discord: Option<String>,
    /// Offers a restart after its switch or settings change.
    #[serde(skip_serializing_if = "std::ops::Not::not")]
    restart:     bool,
@@ -159,6 +163,16 @@ impl Parse for Plugin {
                manifest.platform = Some(values.iter().map(LitStr::value).collect());
             },
             "min_sunbird" => manifest.min_sunbird = Some(input.parse::<LitStr>()?.value()),
+            "min_discord" => {
+               let date = input.parse::<LitStr>()?;
+               if !is_day(&date.value()) {
+                  return Err(syn::Error::new(
+                     date.span(),
+                     "min_discord is the UTC day Discord's source was committed, \"YYYY-MM-DD\"",
+                  ));
+               }
+               manifest.min_discord = Some(date.value());
+            },
             "warning" => manifest.warning = Some(input.parse::<LitStr>()?.value()),
             "enabled" => manifest.enabled = Some(input.parse::<LitBool>()?.value),
             "unlisted" => manifest.unlisted = input.parse::<LitBool>()?.value,
@@ -169,7 +183,7 @@ impl Parse for Plugin {
                return Err(syn::Error::new(
                   key.span(),
                   "expected tags, settings, grants, description, version, author, enabled, \
-                   platform, warning, unlisted, restart or min_sunbird",
+                   platform, warning, unlisted, restart, min_sunbird or min_discord",
                ));
             },
          }
@@ -184,6 +198,23 @@ impl Parse for Plugin {
          tags,
          settings,
       })
+   }
+}
+
+/// Whether `date` is a `YYYY-MM-DD` day, which the runtime compares as text.
+fn is_day(date: &str) -> bool {
+   let number = |part: &str, len: usize| {
+      (part.len() == len && part.bytes().all(|b| b.is_ascii_digit()))
+         .then(|| part.parse::<u16>().ok())
+         .flatten()
+   };
+   match date.split('-').collect::<Vec<_>>()[..] {
+      [year, month, day] => {
+         number(year, 4).is_some()
+            && number(month, 2).is_some_and(|month| (1..=12).contains(&month))
+            && number(day, 2).is_some_and(|day| (1..=31).contains(&day))
+      },
+      _ => false,
    }
 }
 

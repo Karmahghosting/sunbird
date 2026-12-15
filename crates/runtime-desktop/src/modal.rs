@@ -4033,7 +4033,6 @@ pub fn supports_div_id() -> bool {
 }
 
 /// Assigns a stable GPUI element ID so it can keep interaction state across frames.
-#[cfg(x86_desktop)]
 pub fn set_div_id(div: &mut RawDiv, id: &str) -> bool {
    let Some(symbols) = MODAL_SYM.get() else {
       return false;

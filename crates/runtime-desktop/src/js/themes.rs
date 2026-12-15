@@ -107,6 +107,8 @@ pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
          },
       )?,
    )?;
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   super::install_theme::bind(ctx, &themes, plugin)?;
    themes.set(
       "openThemesDir",
       Function::new(ctx.clone(), || {
@@ -118,7 +120,7 @@ pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn parse_account(text: &str) -> Option<u64> {
+pub(super) fn parse_account(text: &str) -> Option<u64> {
    let account = text.parse::<u64>().ok()?;
    (account != 0 && account.to_string() == text).then_some(account)
 }

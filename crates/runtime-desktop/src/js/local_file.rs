@@ -34,10 +34,12 @@ const REPARSE_POINT: u32 = 0x400;
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const SHARE_READ: u32 = 1;
+const SHARE_WRITE: u32 = 2;
 const LIST_DIRECTORY: u32 = 1;
 const READ_ATTRIBUTES: u32 = 0x80;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const DELETE: u32 = 0x0001_0000;
+const FILE_RENAME_INFO: u32 = 3;
 const FILE_DISPOSITION_INFO: u32 = 4;
 const FILE_TYPE_DISK: u32 = 1;
 const FILE_NAME_NORMALIZED: u32 = 0;
@@ -88,7 +90,7 @@ impl Drop for OpenDialog {
    }
 }
 
-fn live_scope(scope: &LocalFileScope) -> bool {
+pub(super) fn live_scope(scope: &LocalFileScope) -> bool {
    phoenix_runtime::engine().is_some_and(|engine| engine.with(|ctx| scope.is_current(&ctx)))
 }
 
@@ -137,7 +139,7 @@ fn bind_open<'js>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SaveResult {
+pub(super) enum SaveResult {
    Saved,
    Cancelled,
    Exists,
@@ -347,7 +349,7 @@ const fn unsafe_label(character: char) -> bool {
       || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-fn valid_file_name(name: &str, max_length: usize) -> bool {
+pub(super) fn valid_file_name(name: &str, max_length: usize) -> bool {
    !name.is_empty()
       && name.trim() == name
       && !name.ends_with('.')
@@ -356,10 +358,10 @@ fn valid_file_name(name: &str, max_length: usize) -> bool {
       && local_part(OsStr::new(name))
 }
 
-fn pin_directory(path: &Path) -> Result<File, SaveResult> {
+fn pin_directory(path: &Path, share: u32) -> Result<File, SaveResult> {
    let directory = OpenOptions::new()
       .access_mode(LIST_DIRECTORY | READ_ATTRIBUTES)
-      .share_mode(SHARE_READ)
+      .share_mode(share)
       .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
       .open(path)
       .map_err(|_| SaveResult::InvalidLocation)?;
@@ -370,35 +372,182 @@ fn pin_directory(path: &Path) -> Result<File, SaveResult> {
    Ok(directory)
 }
 
-fn locked_save_target(path: &Path) -> Result<(PathBuf, Vec<File>), SaveResult> {
-   let (drive, mut parent, parts) = drive_path(path).ok_or(SaveResult::InvalidLocation)?;
-   let (leaf, directories) = parts.split_last().ok_or(SaveResult::InvalidLocation)?;
-   if !leaf.to_str().is_some_and(|name| valid_file_name(name, MAX_FILE_COMPONENT)) || !local_drive(drive) {
+fn locked_local_directory(path: &Path, share_leaf: u32) -> Result<(PathBuf, Vec<File>), SaveResult> {
+   let (drive, mut parent, directories) =
+      split_drive_path(path).ok_or(SaveResult::InvalidLocation)?;
+   if !local_drive(drive) {
       return Err(SaveResult::InvalidLocation);
    }
    // Keep the traversed directories open without delete sharing until the
    // file is closed, so another process cannot replace them during the save.
-   let mut handles = vec![pin_directory(&parent)?];
-   for directory in directories {
+   let root_share = if directories.is_empty() { share_leaf } else { SHARE_READ };
+   let mut handles = vec![pin_directory(&parent, root_share)?];
+   for (index, directory) in directories.iter().enumerate() {
       parent.push(directory);
-      handles.push(pin_directory(&parent)?);
+      let share = if index + 1 == directories.len() { share_leaf } else { SHARE_READ };
+      handles.push(pin_directory(&parent, share)?);
    }
    let current = handles.last().ok_or(SaveResult::InvalidLocation)?;
-   let normalized = normalized_local_path(current, drive, directories).ok_or(SaveResult::InvalidLocation)?;
-   Ok((normalized.join(leaf), handles))
+   let normalized =
+      normalized_local_path(current, drive, &directories).ok_or(SaveResult::InvalidLocation)?;
+   Ok((normalized, handles))
+}
+
+fn locked_save_target(path: &Path, share_leaf: u32) -> Result<(PathBuf, Vec<File>), SaveResult> {
+   let leaf = path.file_name().and_then(OsStr::to_str).ok_or(SaveResult::InvalidLocation)?;
+   if !valid_file_name(leaf, MAX_FILE_COMPONENT) {
+      return Err(SaveResult::InvalidLocation);
+   }
+   // Validate all original segments before splitting off the leaf.
+   drive_path(path).ok_or(SaveResult::InvalidLocation)?;
+   let parent = path.parent().ok_or(SaveResult::InvalidLocation)?;
+   let (directory, handles) = locked_local_directory(parent, share_leaf)?;
+   Ok((directory.join(leaf), handles))
+}
+
+/// Atomically publishes a synced new file under the application-managed themes
+/// directory. The caller supplies the last scope check at publication.
+pub(super) fn install_theme_file(
+   path: &Path,
+   bytes: &[u8],
+   live: impl Fn() -> bool,
+   selected: impl Fn() -> Option<String>,
+) -> SaveResult {
+   let result = (|| {
+      if !live() {
+         return Err(SaveResult::Cancelled);
+      }
+      let (_, _, parts) = drive_path(path).ok_or(SaveResult::InvalidLocation)?;
+      let leaf = parts.last().and_then(|leaf| leaf.to_str()).ok_or(SaveResult::InvalidLocation)?;
+      if !valid_file_name(leaf, MAX_FILE_COMPONENT) {
+         return Err(SaveResult::InvalidLocation);
+      }
+      let parent = path.parent().ok_or(SaveResult::InvalidLocation)?;
+      let directory = parent.file_name().ok_or(SaveResult::InvalidLocation)?;
+      if directory != OsStr::new("themes") {
+         return Err(SaveResult::InvalidLocation);
+      }
+      let home = parent.parent().ok_or(SaveResult::InvalidLocation)?;
+      let (home, _home_handles) = locked_local_directory(home, SHARE_READ)?;
+      if !live() {
+         return Err(SaveResult::Cancelled);
+      }
+      match std::fs::create_dir(home.join(directory)) {
+         Ok(()) => (),
+         Err(err) if err.kind() == ErrorKind::AlreadyExists => (),
+         Err(_) => return Err(SaveResult::Failed),
+      }
+      // Renaming by handle needs write sharing on the destination directory.
+      // No visited directory permits deletion or renaming.
+      let (target, _directory_handles) = locked_save_target(path, SHARE_READ | SHARE_WRITE)?;
+      let leaf = target.file_name().ok_or(SaveResult::InvalidLocation)?;
+      let parent = target.parent().ok_or(SaveResult::InvalidLocation)?;
+      if !live() {
+         return Err(SaveResult::Cancelled);
+      }
+      if let Some(status) = existing_destination(&target) {
+         return Err(status);
+      }
+      let (mut tmp, stage) = open_theme_staging(parent).map_err(|_| SaveResult::Failed)?;
+      let published = if !regular_local_handle(&tmp, &stage) {
+         SaveResult::InvalidLocation
+      } else if tmp.write_all(bytes).and_then(|()| tmp.sync_all()).is_err() {
+         SaveResult::Failed
+      } else if selected().is_some_and(|id| same_component(leaf, OsStr::new(&id))) {
+         // A missing file still selected in themes.json could otherwise turn
+         // back on at the next start, without the user applying it.
+         SaveResult::Failed
+      } else if !live() {
+         SaveResult::Cancelled
+      } else if rename_new_theme(&tmp, &target) {
+         SaveResult::Saved
+      } else {
+         existing_destination(&target).unwrap_or(SaveResult::Failed)
+      };
+      if published != SaveResult::Saved && !discard_file(&tmp) {
+         return Err(SaveResult::Failed);
+      }
+      Ok(published)
+   })();
+   result.unwrap_or_else(|status| status)
+}
+
+fn existing_destination(target: &Path) -> Option<SaveResult> {
+   match symlink_metadata(target) {
+      Ok(metadata) if metadata.is_file() && !reparse(&metadata) => Some(SaveResult::Exists),
+      Ok(_) => Some(SaveResult::InvalidLocation),
+      Err(err) if err.kind() == ErrorKind::NotFound => None,
+      Err(_) => Some(SaveResult::Failed),
+   }
+}
+
+fn open_theme_staging(parent: &Path) -> std::io::Result<(File, PathBuf)> {
+   use std::sync::atomic::AtomicU64;
+   static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+
+   for _ in 0..16 {
+      let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+      let stage = parent.join(format!(".sunbird-theme-{}-{sequence}.tmp", std::process::id()));
+      match OpenOptions::new()
+         .write(true)
+         .create_new(true)
+         .access_mode(GENERIC_WRITE | DELETE | READ_ATTRIBUTES)
+         .share_mode(0)
+         .custom_flags(OPEN_REPARSE_POINT)
+         .open(&stage)
+      {
+         Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+         result => return result.map(|file| (file, stage)),
+      }
+   }
+   Err(std::io::Error::from(ErrorKind::AlreadyExists))
+}
+
+fn rename_new_theme(file: &File, target: &Path) -> bool {
+   use std::mem::offset_of;
+
+   // Mirrors FileRenameInfo with a trailing WCHAR array for the absolute name.
+   #[repr(C)]
+   struct FileRenameInformation {
+      replace:   u32,
+      directory: *mut c_void,
+      name_size: u32,
+      name:      [u16; 32_768],
+   }
+   let mut info = FileRenameInformation {
+      replace: 0,
+      directory: std::ptr::null_mut(),
+      name_size: 0,
+      name: [0; 32_768],
+   };
+   let name = target.as_os_str().encode_wide().collect::<Vec<_>>();
+   let Some(output) = info.name.get_mut(..name.len()) else {
+      return false;
+   };
+   output.copy_from_slice(&name);
+   let Ok(name_size) = u32::try_from(std::mem::size_of_val(output)) else {
+      return false;
+   };
+   info.name_size = name_size;
+   let Ok(size) = u32::try_from(offset_of!(FileRenameInformation, name) + name_size as usize) else {
+      return false;
+   };
+   // SAFETY: the live file handle has DELETE access, and info contains size
+   // readable bytes with the layout required by FileRenameInfo. ReplaceIfExists
+   // is false, so a concurrent file creation cannot be overwritten.
+   (unsafe {
+      SetFileInformationByHandle(file.as_raw_handle(), FILE_RENAME_INFO, (&raw const info).cast(), size)
+   }) != 0
 }
 
 fn write_new_file(path: &Path, bytes: &[u8], live: impl Fn() -> bool) -> SaveResult {
-   let (target, _directory_handles) = match locked_save_target(path) {
+   let (target, _directory_handles) = match locked_save_target(path, SHARE_READ) {
       Ok(target) => target,
       Err(status) => return status,
    };
    if !live() {
       return SaveResult::Cancelled;
    }
-   let Some((drive, _, parts)) = drive_path(&target) else {
-      return SaveResult::InvalidLocation;
-   };
    let open = OpenOptions::new()
       .write(true)
       .create_new(true)
@@ -411,10 +560,7 @@ fn write_new_file(path: &Path, bytes: &[u8], live: impl Fn() -> bool) -> SaveRes
       Err(error) if error.kind() == ErrorKind::AlreadyExists => return SaveResult::Exists,
       Err(_) => return SaveResult::Failed,
    };
-   let expected = disk_handle(&file)
-      && file.metadata().is_ok_and(|metadata| metadata.is_file() && !reparse(&metadata))
-      && normalized_local_path(&file, drive, &parts).as_ref() == Some(&target);
-   let result = if expected {
+   let result = if regular_local_handle(&file, &target) {
       write_verified(&mut file, bytes, live)
    } else {
       SaveResult::InvalidLocation
@@ -423,6 +569,15 @@ fn write_new_file(path: &Path, bytes: &[u8], live: impl Fn() -> bool) -> SaveRes
       return SaveResult::Failed;
    }
    result
+}
+
+fn regular_local_handle(file: &File, expected: &Path) -> bool {
+   let Some((drive, _, parts)) = drive_path(expected) else {
+      return false;
+   };
+   disk_handle(file)
+      && file.metadata().is_ok_and(|metadata| metadata.is_file() && !reparse(&metadata))
+      && normalized_local_path(file, drive, &parts).as_deref() == Some(expected)
 }
 
 fn write_verified(file: &mut File, bytes: &[u8], live: impl Fn() -> bool) -> SaveResult {

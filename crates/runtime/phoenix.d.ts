@@ -1142,6 +1142,13 @@ declare namespace Phoenix {
     /// Returns false on an overlay or account mismatch and throws on invalid input or save errors.
     /// An empty string clears the overlay.
     setQuickCss?(css: string, expected: string, expectedAccount?: string): boolean;
+    /// On supported Windows x64 desktops, installs a compatible UTF-8 CSS theme of at most
+    /// 1 MiB for the verified foreground account. Use a single local filename, such as
+    /// "Garden.theme.css". An ordinary ".css" name gains the ".theme.css" extension.
+    /// Existing names are kept and the theme is never applied by this method.
+    installLocalCssForForeground?(
+      accountId: string, filename: string, css: Uint8Array
+    ): Promise<"installed" | "exists" | "cancelled" | "invalid" | "failed">;
     clear(): void;
     /// Opens the themes folder in the file manager. Throws on phones, which have none.
     openThemesDir(): void;

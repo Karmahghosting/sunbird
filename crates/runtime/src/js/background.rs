@@ -108,6 +108,15 @@ impl Engine {
                };
                rquickjs::String::from_str(ctx.clone(), status).map(|status| Ok(status.into_value()))
             },
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Settlement::LocalThemeInstall { scope, status } => {
+               let status = if status == "cancelled" || scope.is_current(&ctx) {
+                  status
+               } else {
+                  "cancelled"
+               };
+               rquickjs::String::from_str(ctx.clone(), status).map(|status| Ok(status.into_value()))
+            },
             Settlement::Fetch(Err(err)) => Ok(Err(err.to_string())),
             Settlement::Unit(Ok(())) => Ok(Ok(Value::new_undefined(ctx.clone()))),
             Settlement::Discord(Err(err))
@@ -158,6 +167,11 @@ pub enum Settlement {
       scope:  LocalFileScope,
       status: &'static str,
    },
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   LocalThemeInstall {
+      scope:  LocalFileScope,
+      status: &'static str,
+   },
 }
 
 /// The exact foreground selection and loaded plugin that initiated a local picker.
@@ -185,6 +199,11 @@ impl LocalFileScope {
          grant: active,
          selection: Self::foreground_selection()?,
       })
+   }
+
+   #[must_use]
+   pub fn account(&self) -> u64 {
+      self.selection.account
    }
 
    #[must_use]

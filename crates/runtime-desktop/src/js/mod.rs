@@ -5,6 +5,8 @@ pub mod commands;
 pub mod fonts;
 mod gif_actions;
 #[cfg(all(windows, target_arch = "x86_64"))]
+mod install_theme;
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod local_file;
 pub mod native;
 pub mod themes;

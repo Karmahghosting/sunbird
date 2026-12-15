@@ -1603,6 +1603,18 @@ declare namespace Phoenix {
     close(): void;
   }
 
+  type RevocablePageSection =
+    | PageSection
+    | {
+        type: "input";
+        title?: string;
+        label: string;
+        initial?: string;
+        /// A limit from 1 to 2,048 UTF-16 code units, defaulting to 256.
+        maxLength?: number;
+        onSubmit(text: string): void;
+      };
+
   interface NotifyOptions {
     title: string;
     body?: string;
@@ -1759,6 +1771,19 @@ declare namespace Phoenix {
     /// Pushes a full-screen native Phoenix page onto the active navigator with a header,
     /// working Back button/gesture, scrollable syntax-highlighted code sections, and action buttons.
     openPage(options: { title: string; sections: PageSection[] }): PageHandle;
+    /// Opens a page for the current foreground desktop session. revoke() also removes
+    /// a covered or closing page. onClose runs once after a user dismissal while that
+    /// session and plugin remain current.
+    /// Call revoke() when an account switch should retire the open view.
+    openRevocablePage?(options: {
+      title: string;
+      sections: RevocablePageSection[];
+      onClose?(): void;
+    }): PageHandle & { revoke(): void };
+    /// Present on Windows x86-64 when a revocable page can accept "input" sections.
+    readonly supportsRevocablePageInput?: true;
+    /// Present on Windows x86-64 when a revocable page can notify onClose.
+    readonly supportsRevocablePageOnClose?: true;
     /// Hides every Phoenix view matching `accessibilityId` (e.g. `"composer.gift"` or
     /// `"Record Voice Message"`) by omitting it from its parent's child list. Call the returned
     /// function to restore it. Desktop only knows `"composer.gift"`, `"dm.call"` (which there

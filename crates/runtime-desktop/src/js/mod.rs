@@ -4,6 +4,8 @@
 pub mod commands;
 pub mod fonts;
 pub mod native;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod scoped_pages;
 pub mod themes;
 pub mod ui;
 
@@ -62,6 +64,8 @@ pub struct Desktop<'js> {
    pub actions:          RefCell<Vec<DesktopAction<'js>>>,
    /// Active `phoenix.ui.openPage` button callbacks, keyed by button ID.
    pub page_buttons:     RefCell<HashMap<u64, (u64, String, Function<'js>)>>,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   scoped_pages:         RefCell<HashMap<u64, scoped_pages::ScopedPage<'js>>>,
    /// `phoenix.ui.notify` `onPress` callbacks, keyed by banner ID.
    pub notices:          RefCell<HashMap<u64, (String, Function<'js>)>>,
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
@@ -160,6 +164,8 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       .page_buttons
       .borrow_mut()
       .retain(|_, (_, plugin, _)| plugin != name);
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   scoped_pages::unload(&registry, name);
    registry
       .notices
       .borrow_mut()

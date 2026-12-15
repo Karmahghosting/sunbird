@@ -1107,7 +1107,7 @@ fn add_menu_action<'js>(
 }
 
 static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
-static NEXT_BTN: AtomicU64 = AtomicU64::new(1);
+pub(super) static NEXT_BTN: AtomicU64 = AtomicU64::new(1);
 
 /// Runs a page button's callback, with the submitted text for an input.
 fn invoke_page_button(button_id: u64, text: Option<String>) {
@@ -1128,12 +1128,13 @@ fn invoke_page_button(button_id: u64, text: Option<String>) {
    });
 }
 
-fn open_page<'js>(
+pub(super) type PageCallbacks<'js> = Vec<(u64, Function<'js>)>;
+
+pub(super) fn parse_page<'js>(
    ctx: &Ctx<'js>,
-   plugin: &str,
    options: &Object<'js>,
-) -> rquickjs::Result<Object<'js>> {
-   let page_id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
+   #[cfg(all(windows, target_arch = "x86_64"))] scoped_id: Option<u64>,
+) -> rquickjs::Result<(PageModalSpec, PageCallbacks<'js>)> {
    let title = options
       .get::<_, Option<String>>("title")?
       .unwrap_or_else(|| "Sunbird".to_owned());
@@ -1169,7 +1170,14 @@ fn open_page<'js>(
                         label,
                         danger,
                         primary: false,
-                        on_press: Arc::new(move || invoke_page_button(btn_id, None)),
+                        on_press: Arc::new(move || {
+                           #[cfg(all(windows, target_arch = "x86_64"))]
+                           if let Some(page) = scoped_id {
+                              super::scoped_pages::invoke(page, btn_id, None);
+                              return;
+                           }
+                           invoke_page_button(btn_id, None);
+                        }),
                      });
                   }
                }
@@ -1196,11 +1204,33 @@ fn open_page<'js>(
                   text,
                });
             },
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            "input" if scoped_id.is_some() => {
+               if let Some(page) = scoped_id {
+                  sections.push(super::scoped_pages::parse_input(
+                     ctx, &sec, sec_title, page, &mut new_buttons,
+                  )?);
+               }
+            },
             _ => {},
          }
       }
    }
+   Ok((PageModalSpec { title, sections }, new_buttons))
+}
 
+fn open_page<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Object<'js>> {
+   let page_id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
+   let (spec, new_buttons) = parse_page(
+      ctx,
+      options,
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      None,
+   )?;
    if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
       let mut map = registry.page_buttons.borrow_mut();
       for (btn_id, func) in new_buttons {
@@ -1208,7 +1238,7 @@ fn open_page<'js>(
       }
    }
 
-   let modal_id = modal::open_page(PageModalSpec { title, sections });
+   let modal_id = modal::open_page(spec);
    let obj = Object::new(ctx.clone())?;
    obj.set(
       "close",
@@ -2656,6 +2686,8 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          open_page(&ctx, &page_owner, &options)
       })?,
    )?;
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   super::scoped_pages::bind(ctx, &ui, plugin)?;
 
    let tab_owner = plugin.to_owned();
    ui.set(

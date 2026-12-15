@@ -404,12 +404,49 @@ pub struct Prompt {
    pub on_submit: Arc<dyn Fn(String) + Send + Sync>,
 }
 
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+pub const MAX_PAGE_INPUT: usize = 2048;
+
+pub struct ScopedInput {
+   title:      String,
+   max_length: usize,
+   on_submit:  Arc<dyn Fn(String) + Send + Sync>,
+   ready:      AtomicBool,
+}
+
+impl ScopedInput {
+   #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+   pub(crate) fn new(
+      title: String,
+      max_length: usize,
+      on_submit: impl Fn(String) + Send + Sync + 'static,
+   ) -> Self {
+      Self {
+         title,
+         max_length,
+         on_submit: Arc::new(on_submit),
+         ready: AtomicBool::new(false),
+      }
+   }
+}
+
+pub fn valid_page_input(text: &str, limit: usize) -> bool {
+   text.len() <= limit.saturating_mul(3)
+      && text.encode_utf16().count() <= limit
+      && !text.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+}
+
 /// What the one-line field modal's text goes to.
 #[derive(Clone)]
 enum FieldTarget {
    Install,
    Setting(SettingField),
    Prompt(Prompt),
+   #[cfg_attr(
+      not(any(test, all(windows, target_arch = "x86_64"))),
+      expect(dead_code, reason = "only Windows x86-64 opens scoped page fields")
+   )]
+   ScopedInput { page: u64, input: Arc<ScopedInput> },
 }
 
 /// The one-line field modal: a plugin URL to install, a setting, or a prompt.
@@ -441,7 +478,7 @@ enum ActiveModal {
 /// The active modal copied out of the state lock for one render pass. A choose
 /// dialog draws as the page it is.
 enum Snapshot {
-   Page(PageModalSpec),
+   Page(u64, PageModalSpec),
    Choice(PageModalSpec),
    CodeEditor(CodeEditorModal),
    InstallUrl(InstallUrlModal),
@@ -788,6 +825,7 @@ struct RenderFrame {
    animating:   bool,
    interactive: bool,
    instance_id: u64,
+   scoped_page: Option<u64>,
 }
 
 struct ModalState {
@@ -795,6 +833,7 @@ struct ModalState {
    closing:     Option<ActiveModal>,
    transition:  Option<Transition>,
    instance_id: u64,
+   scoped_page: Option<(u64, OnClose)>,
 }
 
 impl ModalState {
@@ -804,11 +843,29 @@ impl ModalState {
          closing:     None,
          transition:  None,
          instance_id: 0,
+         scoped_page: None,
       }
    }
 
    const fn is_visible(&self) -> bool {
       self.active.is_some() || self.closing.is_some()
+   }
+
+   fn scoped_id(&self) -> Option<u64> {
+      self.scoped_page.as_ref().map(|(id, _)| *id)
+   }
+
+   fn take_scoped_close(&mut self, page: u64) -> Option<OnClose> {
+      if self.scoped_id() == Some(page) {
+         self.scoped_page.take().map(|(_, close)| close)
+      } else {
+         None
+      }
+   }
+
+   fn take_visible_scoped_close(&mut self) -> Option<OnClose> {
+      let Some(ActiveModal::Page { id, .. }) = &self.active else { return None };
+      self.take_scoped_close(*id)
    }
 
    fn sample_current(&self, now: Instant) -> (f32, f32) {
@@ -851,7 +908,38 @@ impl ModalState {
       true
    }
 
+   #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+   fn revoke_page(&mut self, id: u64) -> bool {
+      let active = remove_page_reference(&mut self.active, id);
+      let closing = remove_page_reference(&mut self.closing, id);
+      drop(self.take_scoped_close(id));
+      if (active || closing) && !self.is_visible() {
+         self.transition = None;
+      }
+      active || closing
+   }
+
+   #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+   fn open_scoped_input(&mut self, page: u64, initial: String, input: Arc<ScopedInput>, now: Instant) -> bool {
+      if self.scoped_id() != Some(page) || !valid_page_input(&initial, input.max_length) {
+         return false;
+      }
+      let Some(ActiveModal::Page { id, spec }) = self.active.as_ref() else { return false };
+      if *id != page {
+         return false;
+      }
+      let under = Some((page, spec.clone()));
+      self.open(ActiveModal::InstallUrl(InstallUrlModal {
+         target:       FieldTarget::ScopedInput { page, input },
+         pending_init: Some(initial),
+         status:       FieldStatus::Idle,
+         under,
+      }), now);
+      true
+   }
+
    fn render_frame(&mut self, now: Instant) -> Option<RenderFrame> {
+      let scoped_page = self.scoped_id();
       if let Some(active) = self.active.as_mut() {
          let (progress, animating) = match self.transition {
             Some(tr) => {
@@ -871,6 +959,7 @@ impl ModalState {
             animating,
             interactive: true,
             instance_id: self.instance_id,
+            scoped_page,
          });
       }
       let closing = self.closing.as_mut()?;
@@ -889,13 +978,52 @@ impl ModalState {
          animating: true,
          interactive: false,
          instance_id: self.instance_id,
+         scoped_page,
       })
    }
 }
 
+fn modal_page(modal: &ActiveModal) -> Option<u64> {
+   match modal {
+      ActiveModal::Page { id, .. } => Some(*id),
+      ActiveModal::Choice { under, .. }
+      | ActiveModal::CodeEditor(CodeEditorModal { under, .. })
+      | ActiveModal::InstallUrl(InstallUrlModal { under, .. }) => {
+         under.as_ref().map(|(id, _)| *id)
+      },
+   }
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn remove_page_reference(modal: &mut Option<ActiveModal>, id: u64) -> bool {
+   let under = match modal {
+      Some(
+         ActiveModal::Page { id: current, .. }
+         | ActiveModal::InstallUrl(InstallUrlModal {
+            target: FieldTarget::ScopedInput { page: current, .. },
+            ..
+         }),
+      ) if *current == id => {
+         *modal = None;
+         return true;
+      },
+      Some(
+         ActiveModal::Choice { under, .. }
+         | ActiveModal::CodeEditor(CodeEditorModal { under, .. })
+         | ActiveModal::InstallUrl(InstallUrlModal { under, .. }),
+      ) => under,
+      _ => return false,
+   };
+   if under.as_ref().is_some_and(|(current, _)| *current == id) {
+      under.take();
+      return true;
+   }
+   false
+}
+
 fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
    match modal {
-      ActiveModal::Page { spec, .. } => Snapshot::Page(spec.clone()),
+      ActiveModal::Page { id, spec } => Snapshot::Page(*id, spec.clone()),
       ActiveModal::Choice { spec, .. } => Snapshot::Choice(spec.clone()),
       ActiveModal::CodeEditor(ed) => {
          Snapshot::CodeEditor(CodeEditorModal {
@@ -1043,6 +1171,7 @@ struct FieldEntities {
    url:    Option<RawEntity>,
    code:   Option<RawEntity>,
    search: Option<RawEntity>,
+   scoped: Option<RawEntity>,
 }
 
 impl FieldEntities {
@@ -1051,6 +1180,7 @@ impl FieldEntities {
          FieldSlot::Url => &mut self.url,
          FieldSlot::Code => &mut self.code,
          FieldSlot::Search => &mut self.search,
+         FieldSlot::Scoped => &mut self.scoped,
       }
    }
 }
@@ -1060,6 +1190,7 @@ static FIELD_ENTITIES: LazyLock<Mutex<FieldEntities>> = LazyLock::new(|| {
       url:    None,
       code:   None,
       search: None,
+      scoped: None,
    })
 });
 
@@ -1119,7 +1250,7 @@ type PageJob = Box<dyn FnOnce() + Send>;
 
 /// Runs page text box edits and presses on one thread in the order the frames
 /// saw them, so a page never rebuilds from two threads at once.
-fn page_work(job: impl FnOnce() + Send + 'static) {
+pub fn page_work(job: impl FnOnce() + Send + 'static) {
    static WORKER: OnceLock<Option<mpsc::Sender<PageJob>>> = OnceLock::new();
    let worker = WORKER.get_or_init(|| {
       let (tx, rx) = mpsc::channel::<PageJob>();
@@ -1223,6 +1354,7 @@ enum FieldSlot {
    Url,
    Code,
    Search,
+   Scoped,
 }
 
 /// A text box drawn on a page, and what it holds.
@@ -1250,6 +1382,8 @@ pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField> 
 #[derive(Clone)]
 enum ModalAction {
    Close,
+   CloseScopedPage(u64),
+   CloseScopedInput(u64, Arc<ScopedInput>),
    PageButton(Arc<dyn Fn() + Send + Sync>),
    Switch(Arc<dyn Fn(bool) + Send + Sync>),
    /// A native `Select`'s options, picked by index.
@@ -1258,22 +1392,43 @@ enum ModalAction {
    CopyCode,
    TogglePreview,
    SubmitInstallUrl,
+   SubmitScopedInput(u64, Arc<ScopedInput>),
 }
 
-static MODAL_ACTIONS: LazyLock<Mutex<Vec<ModalAction>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+#[derive(Default)]
+struct ModalActions {
+   first: u64,
+   actions: Vec<ModalAction>,
+}
+
+impl ModalActions {
+   fn clear(&mut self) {
+      // Listeners from a previous frame must not acquire a replacement's action.
+      self.first = self.first.wrapping_add(self.actions.len() as u64);
+      self.actions.clear();
+   }
+
+   fn register(&mut self, action: ModalAction) -> u64 {
+      let id = self.first.wrapping_add(self.actions.len() as u64);
+      self.actions.push(action);
+      id
+   }
+
+   fn lookup(&self, id: u64) -> Option<ModalAction> {
+      usize::try_from(id.wrapping_sub(self.first)).ok()
+         .and_then(|index| self.actions.get(index).cloned())
+   }
+}
+
+static MODAL_ACTIONS: LazyLock<Mutex<ModalActions>> =
+   LazyLock::new(|| Mutex::new(ModalActions::default()));
 
 fn register_modal_action(action: ModalAction) -> u64 {
-   let mut list = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-   let id = list.len() as u64;
-   list.push(action);
-   id
+   MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner).register(action)
 }
 
 fn lookup_modal_action(id: u64) -> Option<ModalAction> {
-   let list = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-   usize::try_from(id)
-      .ok()
-      .and_then(|idx| list.get(idx).cloned())
+   MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner).lookup(id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1392,7 +1547,7 @@ pub fn install_dismiss(ix: &crate::located::LazyIndex<'_>) {
 /// Linux `extern "C"` would assume the caller widened `phase`, which Rust
 /// callers do not.
 unsafe fn scrim_press(
-   _data: *const u8,
+   data: *const u8,
    _event: *const c_void,
    phase: u8,
    hitbox: *const c_void,
@@ -1416,7 +1571,7 @@ unsafe fn scrim_press(
       // SAFETY: `propagate_event` is a `bool` in `App`, located by `sigs`.
       unsafe { app.add(sym.propagate_event).write(0) };
       if !PRESS_IN_CARD.swap(false, Ordering::Relaxed) {
-         close_active();
+         dismiss_drawn(data.addr().saturating_sub(1) as u64);
       }
    });
 }
@@ -1571,11 +1726,27 @@ pub fn listen_mouse_down(div: &mut RawDiv, data: *mut u8, vtbl: &'static RcFnVtb
 /// `Modal::on_close` invokes `Fn::call(&self, window, cx)` — 3 arguments, no
 /// click event argument.
 unsafe extern "C" fn modal_close_callback(
-   _self_ptr: *const u64,
+   self_ptr: *const u64,
    _window: *mut c_void,
    _cx: *mut c_void,
 ) {
-   let _ = std::panic::catch_unwind(close_active);
+   if !self_ptr.is_null() {
+      // SAFETY: GPUI passes the action token carried by this modal's close button.
+      let token = unsafe { *self_ptr };
+      let _ = std::panic::catch_unwind(|| dismiss_drawn(token));
+   }
+}
+
+fn dismiss_drawn(token: u64) {
+   if token == 0 {
+      close_active();
+      return;
+   }
+   match lookup_modal_action(token - 1) {
+      Some(ModalAction::CloseScopedPage(page)) => close_scoped_page(page),
+      Some(ModalAction::CloseScopedInput(page, input)) => close_scoped_input(page, &input),
+      _ => {},
+   }
 }
 
 /// A modal `Switch`'s `on_change`, with the Rust ABI of the `Fn::call` slot
@@ -1656,7 +1827,7 @@ unsafe extern "C" fn modal_button_callback(
 pub fn submit_on_enter(app: *mut c_void) -> bool {
    let action = match active_modal().active.as_ref() {
       Some(ActiveModal::InstallUrl(inst)) if !matches!(inst.status, FieldStatus::Working(_)) => {
-         ModalAction::SubmitInstallUrl
+         submit_field_action(&inst.target)
       },
       Some(ActiveModal::Page { spec, .. }) if !spec.sections.iter().any(multiline) => {
          let Some(primary) = spec.sections.iter().find_map(|section| {
@@ -1695,6 +1866,8 @@ fn multiline(section: &ModalSection) -> bool {
 fn run_action(action: ModalAction, app: *mut c_void) {
    match action {
       ModalAction::Close => close_active(),
+      ModalAction::CloseScopedPage(page) => close_scoped_page(page),
+      ModalAction::CloseScopedInput(page, input) => close_scoped_input(page, &input),
       ModalAction::PageButton(cb) => page_work(move || cb()),
       ModalAction::Switch(_) | ModalAction::Select(_) => {},
       ModalAction::CopyCode => {
@@ -1713,6 +1886,7 @@ fn run_action(action: ModalAction, app: *mut c_void) {
          save_code(&plugin, &code);
       },
       ModalAction::TogglePreview => toggle_preview(app),
+      ModalAction::SubmitScopedInput(page, input) => submit_scoped_input(app, page, input),
       ModalAction::SubmitInstallUrl => {
          let target = match active_modal().active.as_ref() {
             Some(ActiveModal::InstallUrl(inst)) => inst.target.clone(),
@@ -1720,6 +1894,7 @@ fn run_action(action: ModalAction, app: *mut c_void) {
          };
          match target {
             FieldTarget::Install => {},
+            FieldTarget::ScopedInput { .. } => return,
             FieldTarget::Setting(field) => {
                save_setting(app, &field);
                return;
@@ -1769,6 +1944,49 @@ fn run_action(action: ModalAction, app: *mut c_void) {
    }
 }
 
+fn submit_field_action(target: &FieldTarget) -> ModalAction {
+   match target {
+      FieldTarget::ScopedInput { page, input } => {
+         ModalAction::SubmitScopedInput(*page, Arc::clone(input))
+      },
+      _ => ModalAction::SubmitInstallUrl,
+   }
+}
+
+fn scoped_input<'a>(
+   state: &'a mut ModalState,
+   page: u64,
+   input: &Arc<ScopedInput>,
+) -> Option<&'a mut InstallUrlModal> {
+   let Some(ActiveModal::InstallUrl(field)) = state.active.as_mut() else { return None };
+   matches!(&field.target, FieldTarget::ScopedInput { page: owner, input: current }
+      if *owner == page && Arc::ptr_eq(current, input)).then_some(field)
+}
+
+fn submit_scoped_input(app: *mut c_void, page: u64, input: Arc<ScopedInput>) {
+   if !input.ready.load(Ordering::Acquire) || scoped_input(&mut active_modal(), page, &input).is_none() {
+      return;
+   }
+   let raw = read_field(app, FieldSlot::Scoped);
+   let mut guard = active_modal();
+   let Some(field) = scoped_input(&mut guard, page, &input) else {
+      return;
+   };
+   let Some(text) = raw.filter(|text| valid_page_input(text, input.max_length)) else {
+      field.status = FieldStatus::Failed(format!(
+         "Enter one line of up to {} UTF-16 code units",
+         input.max_length,
+      ));
+      drop(guard);
+      refresh_overlays();
+      return;
+   };
+   guard.close(Instant::now());
+   drop(guard);
+   refresh_overlays();
+   page_work(move || (input.on_submit)(text));
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -1791,11 +2009,40 @@ static ON_CLOSE: Mutex<Option<(u64, OnClose)>> = Mutex::new(None);
 /// [`open_page`], running `on_close` on a worker thread when the user closes
 /// it. Only the newest page keeps its `on_close`.
 pub fn open_page_closing(spec: PageModalSpec, on_close: Option<OnClose>) -> u64 {
-   resolve_pending_choice();
-   let id = NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed);
-   *ON_CLOSE.lock().unwrap_or_else(PoisonError::into_inner) = on_close.map(|run| (id, run));
-   set_active(ActiveModal::Page { id, spec });
+   let id = next_page_id();
+   open_registered_page(id, spec, on_close, false);
    id
+}
+
+pub fn next_page_id() -> u64 {
+   NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn open_scoped_page(id: u64, spec: PageModalSpec, on_close: OnClose) {
+   open_registered_page(id, spec, Some(on_close), true);
+}
+
+fn open_registered_page(id: u64, spec: PageModalSpec, on_close: Option<OnClose>, scoped: bool) {
+   let mut guard = active_modal();
+   if let Some(ActiveModal::Choice { choice, .. }) = &guard.active {
+      choice.pick(-1);
+   }
+   let (next_legacy, next_scoped) = if scoped {
+      (None, on_close)
+   } else {
+      (on_close, None)
+   };
+   let previous = std::mem::replace(
+      &mut *ON_CLOSE.lock().unwrap_or_else(PoisonError::into_inner),
+      next_legacy.map(|run| (id, run)),
+   );
+   let previous_scoped = std::mem::replace(&mut guard.scoped_page, next_scoped.map(|run| (id, run)));
+   guard.open(ActiveModal::Page { id, spec }, Instant::now());
+   drop(guard);
+   drop(previous);
+   drop(previous_scoped);
+   refresh_overlays();
 }
 
 /// Takes page `id`'s `on_close`, if it still has one.
@@ -1834,8 +2081,11 @@ pub fn rendered() -> bool {
 
 fn set_active(modal: ActiveModal) {
    let mut guard = active_modal();
+   let superseded = guard.scoped_id().filter(|id| modal_page(&modal) != Some(*id));
+   let cleanup = superseded.and_then(|id| guard.take_scoped_close(id));
    guard.open(modal, Instant::now());
    drop(guard);
+   drop(cleanup);
    refresh_overlays();
 }
 
@@ -1995,6 +2245,30 @@ pub fn close_page(id: u64) {
    }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn scoped_page_active(id: u64) -> bool {
+   let state = active_modal();
+   state.scoped_id() == Some(id)
+      && matches!(&state.active, Some(ActiveModal::Page { id: current, .. }) if *current == id)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn open_scoped_input(id: u64, initial: String, input: Arc<ScopedInput>) {
+   if active_modal().open_scoped_input(id, initial, input, Instant::now()) {
+      refresh_overlays();
+   }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn revoke_scoped_page(id: u64) {
+   let mut guard = active_modal();
+   let removed = guard.revoke_page(id);
+   drop(guard);
+   if removed {
+      refresh_overlays();
+   }
+}
+
 /// Opens a native GPUI multiline code editor modal for `plugin`.
 pub fn open_code_editor(plugin: String, initial_source: String) {
    resolve_pending_choice();
@@ -2074,16 +2348,41 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
 
 fn close_active() {
    resolve_pending_choice();
-   let mut guard = active_modal();
-   if let Some(ActiveModal::Page { id, .. }) = guard.active.as_ref()
-      && let Some(on_close) = take_on_close(*id)
+   close_native(active_modal());
+}
+
+fn close_scoped_page(page: u64) {
+   let guard = active_modal();
+   if guard.scoped_id() == Some(page)
+      && matches!(&guard.active, Some(ActiveModal::Page { id, .. }) if *id == page)
    {
-      std::thread::spawn(move || on_close());
+      close_native(guard);
    }
+}
+
+fn close_scoped_input(page: u64, input: &Arc<ScopedInput>) {
+   let mut guard = active_modal();
+   if scoped_input(&mut guard, page, input).is_some() {
+      close_native(guard);
+   }
+}
+
+fn close_native(mut guard: ActiveGuard) {
+   let scoped = guard.take_visible_scoped_close();
+   let legacy = match &guard.active {
+      Some(ActiveModal::Page { id, .. }) if scoped.is_none() => take_on_close(*id),
+      _ => None,
+   };
    let changed = guard.close(Instant::now());
    drop(guard);
    if changed {
       refresh_overlays();
+   }
+   if let Some(callback) = scoped {
+      page_work(move || callback());
+   }
+   if let Some(callback) = legacy {
+      std::thread::spawn(move || callback());
    }
 }
 
@@ -4377,6 +4676,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       animating,
       interactive,
       instance_id,
+      scoped_page,
    } = active_modal().render_frame(Instant::now())?;
    if animating {
       schedule_next_frame(window, app);
@@ -4392,6 +4692,19 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    let footer_button = |id: &str, label: &str, variant: BtnVariant, action: ModalAction| {
       make_modal_button(id, label, variant, BtnSize::Medium, action)
    };
+   let close_action = match &modal_snapshot {
+      Snapshot::Page(id, _) if scoped_page == Some(*id) => ModalAction::CloseScopedPage(*id),
+      Snapshot::InstallUrl(InstallUrlModal {
+         target: FieldTarget::ScopedInput { page, input },
+         ..
+      }) => ModalAction::CloseScopedInput(*page, Arc::clone(input)),
+      _ => ModalAction::Close,
+   };
+   let close_token = if matches!(close_action, ModalAction::Close) {
+      0
+   } else {
+      register_modal_action(close_action.clone()).wrapping_add(1)
+   };
 
    let (title, subtitle, size_code, body_opt, footer_buttons): (
       String,
@@ -4400,7 +4713,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       Option<RawDiv>,
       Vec<RawButton>,
    ) = match modal_snapshot {
-      Snapshot::Page(spec) => {
+      Snapshot::Page(_, spec) => {
          let body = build_page_body(msym, &spec, instance_id, window, app);
          let buttons = spec.sections.iter().filter_map(|section| {
             match section {
@@ -4426,7 +4739,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                "sunbird-modal-close",
                "Cancel",
                BtnVariant::Secondary,
-               ModalAction::Close,
+               close_action.clone(),
             ));
          }
          for (index, button) in buttons.into_iter().enumerate() {
@@ -4449,7 +4762,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                "sunbird-modal-close",
                "Close",
                BtnVariant::Secondary,
-               ModalAction::Close,
+               close_action,
             ));
          }
          // Mana's `ModalSize`: Choice dialogs are medium and pages large.
@@ -4598,21 +4911,27 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       },
       Snapshot::InstallUrl(inst) => {
          let mut body = gpui::v_stack(10.0);
+         let (slot, placeholder) = match &inst.target {
+            FieldTarget::Install => (FieldSlot::Url, "https://example.com/plugin.js"),
+            FieldTarget::Setting(_) => (FieldSlot::Url, "Leave empty to clear"),
+            FieldTarget::Prompt(_) => (FieldSlot::Url, ""),
+            FieldTarget::ScopedInput { .. } => (FieldSlot::Scoped, ""),
+         };
          if let Some(ref mut b) = body {
             gpui::style_div(b, |s| s.length(s.at.size[0], W_FULL));
-            let placeholder = match &inst.target {
-               FieldTarget::Install => "https://example.com/plugin.js",
-               FieldTarget::Setting(_) => "Leave empty to clear",
-               FieldTarget::Prompt(_) => "",
-            };
             if let Some(tf) = FIELD_SYM.get()
                && let Some(ent) =
-                  unsafe { ensure_field_entity(app, window, FieldSlot::Url, placeholder) }
+                  unsafe { ensure_field_entity(app, window, slot, placeholder) }
             {
                if let Some(init) = &inst.pending_init {
                   // SAFETY: the render's live `app` and `window`, and `ent` is
                   // the one-line field, which nothing leases here.
                   unsafe { set_field_text(app, window, &ent, init) };
+                  if let FieldTarget::ScopedInput { input, .. } = &inst.target {
+                     // SAFETY: the same render owns the live input entity and app.
+                     let initialized = unsafe { read_field_text(app, &ent) }.as_deref() == Some(init);
+                     input.ready.store(initialized, Ordering::Release);
+                  }
                }
                // SAFETY: `ent` is the live URL field's entity.
                let mut ti_any = unsafe { field_element(tf, ent, None, placeholder) };
@@ -4639,24 +4958,25 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             "sunbird-url-cancel",
             "Cancel",
             BtnVariant::Secondary,
-            ModalAction::Close,
+            close_action,
          ));
          if !matches!(inst.status, FieldStatus::Working(_)) {
-            let submit = match inst.target {
+            let submit = match &inst.target {
                FieldTarget::Install => "Install Plugin",
                FieldTarget::Setting(_) => "Save",
-               FieldTarget::Prompt(_) => "Send",
+               FieldTarget::Prompt(_) | FieldTarget::ScopedInput { .. } => "Send",
             };
             footer.extend(footer_button(
                "sunbird-url-install",
                submit,
                BtnVariant::Primary,
-               ModalAction::SubmitInstallUrl,
+               submit_field_action(&inst.target),
             ));
          }
          let (title, subtitle) = match &inst.target {
             FieldTarget::Setting(field) => (field.title.clone(), Some(field.plugin.clone())),
             FieldTarget::Prompt(prompt) => (prompt.title.clone(), None),
+            FieldTarget::ScopedInput { input, .. } => (input.title.clone(), None),
             FieldTarget::Install => {
                (
                   "Install Plugin from URL".to_owned(),
@@ -4671,7 +4991,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    };
 
    let mut body_div = body_opt?;
-   let close_rc = gpui::alloc_rc_u64(0)?;
+   let close_rc = gpui::alloc_rc_u64(close_token)?;
 
    // Build `mana_html::hosted::modal::Modal`.
    let at = &msym.layout;
@@ -4735,7 +5055,8 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       return None;
    }
    if interactive {
-      on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
+      let data = ptr::without_provenance_mut(usize::try_from(close_token).ok()?.checked_add(1)?);
+      listen_mouse_down(&mut scrim, data, &SCRIM_PRESS_VTBL);
       on_mouse_down(&mut card, &CARD_PRESS_VTBL);
    }
 
@@ -4744,6 +5065,99 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
 
 #[cfg(test)]
 mod tests {
+   use super::{
+      ActiveModal, Choice, MAX_PAGE_INPUT, ModalAction, ModalActions, ModalState, PageModalSpec,
+      ScopedInput, modal_page, scoped_input, valid_page_input,
+   };
+   use std::{sync::Arc, time::Instant};
+
+   fn scoped_state(now: Instant) -> ModalState {
+      let mut state = ModalState::empty();
+      state.open(ActiveModal::Page {
+         id: 8,
+         spec: PageModalSpec { title: "Test page".to_owned(), sections: Vec::new() },
+      }, now);
+      state.scoped_page = Some((8, Arc::new(|| {})));
+      state
+   }
+
+   fn input() -> Arc<ScopedInput> {
+      Arc::new(ScopedInput::new("Draft".to_owned(), MAX_PAGE_INPUT, |_| {}))
+   }
+
+   #[test]
+   fn scoped_page_revocation_removes_a_closing_frame_for_only_its_owner() {
+      let now = Instant::now();
+      let mut state = scoped_state(now);
+      assert!(state.close(now));
+      assert!(state.is_visible());
+      assert!(!state.revoke_page(7));
+      assert!(state.revoke_page(8));
+      assert!(state.render_frame(now).is_none());
+   }
+
+   #[test]
+   fn scoped_page_revocation_preserves_an_unrelated_chooser_without_restoring_the_page() {
+      let now = Instant::now();
+      let mut state = scoped_state(now);
+      let Some(ActiveModal::Page { id, spec }) = state.active.take() else { panic!("no test page") };
+      state.open(ActiveModal::Choice {
+         spec: spec.clone(),
+         choice: Arc::new(Choice::new()),
+         under: Some((id, spec)),
+      }, now);
+      assert!(state.revoke_page(id));
+      assert!(matches!(state.active, Some(ActiveModal::Choice { under: None, .. })));
+      assert!(state.close(now));
+      assert!(state.active.is_none());
+   }
+
+   #[test]
+   fn scoped_inputs_have_a_distinct_lifetime_and_utf16_limit() {
+      let now = Instant::now();
+      let mut state = scoped_state(now);
+      let draft = "🌙".repeat(1024);
+      assert!(valid_page_input(&draft, MAX_PAGE_INPUT));
+      assert!(!valid_page_input(&format!("{draft}x"), MAX_PAGE_INPUT));
+      assert!(!valid_page_input("one\ntwo", MAX_PAGE_INPUT));
+      let first = input();
+      assert!(!state.open_scoped_input(7, draft.clone(), Arc::clone(&first), now));
+      assert!(state.open_scoped_input(8, draft, Arc::clone(&first), now));
+      assert!(scoped_input(&mut state, 8, &first).unwrap().pending_init.is_some());
+      assert!(state.render_frame(now).is_some());
+      assert!(scoped_input(&mut state, 8, &first).unwrap().pending_init.is_none());
+      assert!(!first.ready.load(std::sync::atomic::Ordering::Acquire));
+      assert!(state.close(now));
+      assert_eq!(state.active.as_ref().and_then(modal_page), Some(8));
+      let second = input();
+      assert!(state.open_scoped_input(8, String::new(), Arc::clone(&second), now));
+      assert!(scoped_input(&mut state, 8, &first).is_none());
+      assert!(scoped_input(&mut state, 8, &second).is_some());
+      assert!(state.revoke_page(8));
+      assert!(state.active.is_none());
+   }
+
+   #[test]
+   fn the_scoped_close_callback_belongs_to_the_visible_page_and_is_taken_once() {
+      let now = Instant::now();
+      let mut state = scoped_state(now);
+      assert!(state.open_scoped_input(8, String::new(), input(), now));
+      assert!(state.take_visible_scoped_close().is_none());
+      assert!(state.close(now));
+      assert!(state.take_visible_scoped_close().is_some());
+      assert!(state.take_visible_scoped_close().is_none());
+   }
+
+   #[test]
+   fn native_actions_do_not_alias_after_replacing_a_frame() {
+      let mut actions = ModalActions::default();
+      let old = actions.register(ModalAction::CloseScopedPage(8));
+      actions.clear();
+      let new = actions.register(ModalAction::CloseScopedPage(9));
+      assert!(actions.lookup(old).is_none());
+      assert!(matches!(actions.lookup(new), Some(ModalAction::CloseScopedPage(9))));
+   }
+
    #[test]
    fn coalesce_folds_whitespace_and_same_colors() {
       let tokens = [

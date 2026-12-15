@@ -15,6 +15,7 @@ use std::{
       Mutex,
       PoisonError,
    },
+   time::SystemTime,
 };
 
 #[cfg(feature = "sqlite")]
@@ -195,19 +196,23 @@ fn session_user(path: &Path) -> Option<String> {
 /// The user identified by Desktop's newest session record.
 #[must_use]
 pub fn session_account(files: &Path) -> Option<u64> {
+   session_observation(files).map(|(user, _)| user)
+}
+
+pub(crate) fn session_observation(files: &Path) -> Option<(u64, SystemTime)> {
    let local = env::var_os("LOCALAPPDATA")
       .filter(|dir| !dir.is_empty())
       .map(PathBuf::from);
    // The default roaming directory is shared by the Windows installs. Only
    // the legacy data layout pairs it with this client without an explicit override.
-   newest_session_user(session_paths(files, uses_default_session_dir(files, local.as_deref())))
+   newest_session(session_paths(files, uses_default_session_dir(files, local.as_deref())))
 }
 
 fn uses_default_session_dir(files: &Path, local: Option<&Path>) -> bool {
    local.is_some_and(|root| files == root.join("DiscordPhoenix"))
 }
 
-fn newest_session_user(paths: impl Iterator<Item = PathBuf>) -> Option<u64> {
+fn newest_session(paths: impl Iterator<Item = PathBuf>) -> Option<(u64, SystemTime)> {
    let mut newest = None;
    for path in paths {
       let written = match fs::metadata(&path) {
@@ -233,7 +238,8 @@ fn newest_session_user(paths: impl Iterator<Item = PathBuf>) -> Option<u64> {
          _ => Some((written, user)),
       };
    }
-   newest?.1
+   let (written, user) = newest?;
+   Some((user?, written))
 }
 
 /// The JSON in row `key` of Phoenix's `meta` table, like `me` or `selected`.
@@ -411,7 +417,8 @@ mod tests {
       fs::create_dir(&root).unwrap();
       let first = root.join("first.json");
       let second = root.join("second.json");
-      let check = || newest_session_user([first.clone(), second.clone()].into_iter());
+      let observe = || newest_session([first.clone(), second.clone()].into_iter());
+      let check = || observe().map(|(user, _)| user);
       let time = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
       let write = |path: &Path, text: &str, time| {
          fs::write(path, text).unwrap();
@@ -425,6 +432,7 @@ mod tests {
       assert_eq!(check(), None);
       write(&first, r#"{"user_id":"120"}"#, time);
       assert_eq!(check(), Some(120));
+      let original = observe();
       write(&second, r#"{"user_id":"340"}"#, time);
       assert_eq!(check(), None);
       write(&second, r#"{"user_id":"120"}"#, time);
@@ -436,6 +444,9 @@ mod tests {
       }
       write(&second, r#"{"user_id":"340"}"#, later);
       assert_eq!(check(), Some(340));
+      write(&second, r#"{"user_id":"120"}"#, later + Duration::from_secs(1));
+      assert_eq!(check(), Some(120));
+      assert_ne!(observe(), original);
       fs::remove_dir_all(&root).unwrap();
    }
 

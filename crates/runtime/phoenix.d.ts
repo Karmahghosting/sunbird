@@ -1345,6 +1345,15 @@ declare namespace Phoenix {
     getForForeground?(expectedAccount: string, path: string): Promise<FetchResponse>;
     /// Checks the route rules for `getForForeground` locally.
     canReadForForeground?(path: string): boolean;
+    /// Reads up to five accounts for one message reaction with the exact selected Windows
+    /// x64 session. Needs discord-read. Rejects if the account, session or grant changes.
+    reactingUsers?(query: {
+      accountId: string;
+      channelId: string;
+      messageId: string;
+      emoji: { id: string | null; name: string };
+      type: 0 | 1;
+    }): Promise<ReactionUser[]>;
     /// Applies personal notification preferences only for a recent guild membership verified
     /// through the expected Windows x64 foreground session. Requires discord-read and
     /// discord-write. Supply the joined_at from the account's own member response.
@@ -1358,6 +1367,14 @@ declare namespace Phoenix {
     post(path: string, body?: string | object, init?: FetchInit): Promise<FetchResponse>;
     put(path: string, body?: string | object, init?: FetchInit): Promise<FetchResponse>;
     patch(path: string, body?: string | object, init?: FetchInit): Promise<FetchResponse>;
+  }
+
+  interface ReactionUser {
+    id: string;
+    username: string;
+    global_name: string | null;
+    avatar: string | null;
+    discriminator: string;
   }
 
   interface NewGuildNotificationPreferences {

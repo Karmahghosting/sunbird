@@ -210,6 +210,97 @@ fn web_image(ctx: &Ctx<'_>, plugin: &str, uri: &str) -> bool {
    web && phoenix_runtime::js::image_allowed(ctx, plugin, uri)
 }
 
+fn page_image_url(url: &str) -> bool {
+   let Some(authority) = url.strip_prefix("https://").and_then(|rest| rest.split(['/', '?', '#']).next())
+   else {
+      return false;
+   };
+   url.len() <= 2048
+      && !authority.is_empty()
+      && !url.contains('\\')
+      && !url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+      && !authority.contains('@')
+      && url_host(url).is_some()
+}
+
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   reason = "exact positive pixel count bounded to 2048"
+)]
+fn page_image_dimension(section: &Object<'_>, key: &str) -> rquickjs::Result<Option<u16>> {
+   let number = section.get::<_, Value<'_>>(key)?.as_number();
+   Ok(number
+      .filter(|value| (1.0..=2048.0).contains(value) && value.fract() == 0.0)
+      .map(|value| value as u16))
+}
+
+fn page_image(
+   section: &Object<'_>,
+   title: Option<String>,
+   may_load: MayLoad<'_>,
+) -> rquickjs::Result<Option<ModalSection>> {
+   let (Some(url), Some(width), Some(height)) = (
+      section.get::<_, Option<String>>("url")?,
+      page_image_dimension(section, "width")?,
+      page_image_dimension(section, "height")?,
+   ) else {
+      return Ok(None);
+   };
+   if !page_image_url(&url) || !may_load(&url) {
+      return Ok(None);
+   }
+   Ok(Some(ModalSection::Image { title, url, width, height }))
+}
+
+#[cfg(test)]
+mod page_image_tests {
+   use rquickjs::{Context, Runtime};
+
+   use super::*;
+
+   #[test]
+   fn page_images_preserve_https_url_dimensions_and_title() {
+      let runtime = Runtime::new().unwrap();
+      Context::full(&runtime).unwrap().with(|ctx| {
+         let section = ctx
+            .eval::<Object<'_>, _>("({url:'https://gif.fxtwitter.com/tweet_video/example.webp', width:320, height:180})")
+            .unwrap();
+         let result = page_image(&section, Some("Aperçu".to_owned()), &|url| url.contains("fxtwitter.com")).unwrap();
+         assert!(matches!(result, Some(ModalSection::Image { title: Some(title), url, width: 320, height: 180 })
+            if title == "Aperçu" && url.ends_with("/example.webp")));
+         assert!(page_image(&section, None, NO_IMAGES).unwrap().is_none());
+      });
+   }
+
+   #[test]
+   fn page_images_reject_bad_bounds_and_noncanonical_sources() {
+      let runtime = Runtime::new().unwrap();
+      Context::full(&runtime).unwrap().with(|ctx| {
+         let section = Object::new(ctx).unwrap();
+         section.set("url", "https://cdn.discordapp.com/image.png").unwrap();
+         section.set("height", 120).unwrap();
+         for width in [-1.0, 0.0, 1.5, 2049.0, f64::NAN, f64::INFINITY] {
+            section.set("width", width).unwrap();
+            assert!(page_image(&section, None, &|_| true).unwrap().is_none());
+         }
+         section.set("width", 200).unwrap();
+         for url in [
+            "https:///image.png",
+            "https://name:secret@example.com/image.png",
+            "https://example.com/with space.png",
+            "https://example.com\\image.png",
+            "http://example.com/image.png",
+            "file:///image.png",
+            "res://image",
+         ] {
+            section.set("url", url).unwrap();
+            assert!(page_image(&section, None, &|_| true).unwrap().is_none());
+         }
+      });
+   }
+}
+
 /// What a render returned. Under message `message`, an object with `markup:
 /// true` has its text drawn as Discord markup.
 fn parse_rendered(
@@ -1437,6 +1528,7 @@ fn page_sections<'js>(
    let sections_js = options.get::<_, Option<Array<'js>>>("sections")?;
 
    let mut sections = Vec::new();
+   let mut images = 0;
    if let Some(arr) = sections_js {
       // Read as values, so a getter that throws fails the update rather than
       // reading as a malformed entry and dropping a section.
@@ -1514,6 +1606,12 @@ fn page_sections<'js>(
                   title: sec_title,
                   text,
                });
+            },
+            "image" if images < 32 => {
+               if let Some(image) = page_image(&sec, sec_title, &|uri| web_image(ctx, plugin, uri))? {
+                  sections.push(image);
+                  images += 1;
+               }
             },
             "notice" => {
                sections.push(ModalSection::Notice {
@@ -3461,6 +3559,9 @@ pub fn desktop_patch_api<'js>(
 )]
 pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
    let ui = Object::new(ctx.clone())?;
+   if crate::modal::page_images_ready() {
+      ui.set("supportsPageImages", true)?;
+   }
    let toast_owner = plugin.to_owned();
    ui.set(
       "toast",

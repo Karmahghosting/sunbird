@@ -198,6 +198,12 @@ pub enum ModalSection {
       title: Option<String>,
       text:  String,
    },
+   Image {
+      title:  Option<String>,
+      url:    String,
+      width:  u16,
+      height: u16,
+   },
    Notice {
       title:  String,
       text:   String,
@@ -3820,11 +3826,15 @@ fn mono_div(mut any: RawAnyElement, argb: u32) -> Option<RawDiv> {
 }
 
 /// A plugin's image from `url`, `width` by `height` pixels.
-fn image_div(url: &str, width: u32, height: u32) -> Option<RawDiv> {
-   let px = |len: u32| f32::from(u16::try_from(len).unwrap_or(u16::MAX));
-   let mut image = gpui::image_any(url, px(width), px(height), 0.0)?;
+fn image_div(url: &str, width: f32, height: f32) -> Option<RawDiv> {
+   let mut image = gpui::image_any(url, width, height, 0.0)?;
    let mut wrap = gpui::raw_div()?;
    gpui::push_any(&mut wrap, &mut image).then_some(wrap)
+}
+
+/// Whether native pages and GPUI images are both available on this build.
+pub fn page_images_ready() -> bool {
+   hooked() && MODAL_SYM.get().is_some() && gpui::image_ready()
 }
 
 /// `text` in `argb`, or without a color of its own when `None`, which takes
@@ -4243,6 +4253,14 @@ fn build_page_body(
                }
             }
             body = push_section(body, block, frame);
+         },
+         ModalSection::Image { title, url, width: image_width, height } => {
+            let image_width = f32::from(*image_width);
+            let scale = (width.within(frame.max_width).px().max(1.0) / image_width).min(1.0);
+            if let Some(image) = image_div(url, image_width * scale, (f32::from(*height) * scale).max(1.0)) {
+               let block = titled_block(6.0, None, title.as_deref())?;
+               body = push_section(body, gpui::push_div(block, image), frame);
+            }
          },
          ModalSection::Notice {
             title,
@@ -4810,8 +4828,11 @@ impl Tree<'_> {
             });
             Some(line)
          },
-         PageKind::Icon(IconSpec::Url(url)) => image_div(url, 20, 20),
-         PageKind::Image { url, width, height } => image_div(url, *width, *height),
+         PageKind::Icon(IconSpec::Url(url)) => image_div(url, 20.0, 20.0),
+         PageKind::Image { url, width, height } => {
+            let px = |len: u32| f32::from(u16::try_from(len).unwrap_or(u16::MAX));
+            image_div(url, px(*width), px(*height))
+         },
          PageKind::Select { entries, selected } => self.select(node, entries, selected.as_deref()),
          // Segmented controls, progress bars, radios, checkboxes and badges.
          _ => self.discords(node),

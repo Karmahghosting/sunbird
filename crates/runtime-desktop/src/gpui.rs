@@ -2539,6 +2539,11 @@ pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<R
    image_sized(source, gpui_px(width), gpui_px(height), gpui_px(radius))
 }
 
+/// Whether this build has the native image element builders.
+pub fn image_ready() -> bool {
+   IMG.get().is_some() && SYMBOLS.get().is_some()
+}
+
 /// [`image_any`] taking encoded [`gpui_px`] or [`gpui_rems`] lengths.
 fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;

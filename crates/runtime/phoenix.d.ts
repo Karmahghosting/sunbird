@@ -1624,6 +1624,9 @@ declare namespace Phoenix {
     ({ type: "code"; title?: string; text: string; monospace?: boolean; highlight?: boolean }
     | { type: "text"; title?: string; text: string }
     | { type: "buttons"; title?: string; buttons: PageButton[] }
+    /// An HTTPS image with integer dimensions from 1 to 2048 pixels. Off-Discord images need `http`.
+    /// Desktop only. Up to 32 images per page or panel. Check `ui.supportsPageImages`.
+    | { type: "image"; title?: string; url: string; width: number; height: number }
     /// A boxed note, red with `variant: "danger"`. Desktop only, like every kind below:
     /// mobile leaves out a kind it does not know.
     | { type: "notice"; title: string; text: string; variant?: "danger" }
@@ -1765,6 +1768,8 @@ declare namespace Phoenix {
   /// land a moment after the screen they belong to. Everything goes away when the plugin is
   /// turned off.
   interface Ui {
+    /// Present on desktop builds that support native image sections.
+    readonly supportsPageImages?: true;
     /// In the chat header, left of search. On Desktop Phoenix, in the channel toolbar after the
     /// member list button (where Discord shows one), with `label` as its tooltip and `icon` mapped
     /// to Mana's icon of that name (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.

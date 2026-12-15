@@ -173,7 +173,7 @@ pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) fn insert_scoped(
+pub fn insert_scoped(
    channel: u64,
    text: &str,
    timeout: Duration,
@@ -424,13 +424,13 @@ mod tests {
 
    #[test]
    fn unscoped_edits_keep_waiting_and_timeouts_remove_unclaimed_requests() {
+      const UNCLAIMED: u64 = u64::MAX - 2;
       let (done, _) = mpsc::channel();
       let edit = Edit { channel: 8, text: Arc::new(String::new()), done, authorize: None };
       assert!(!edit.take_on_draw(9));
       assert!(edit.take_on_draw(8));
-      const CHANNEL: u64 = u64::MAX - 2;
-      let result = request(CHANNEL, "fixture", Duration::ZERO, || {}, Some(Box::new(|_| true)));
+      let result = request(UNCLAIMED, "fixture", Duration::ZERO, || {}, Some(Box::new(|_| true)));
       assert!(matches!(result, Err(UiRefusal::Failed)));
-      assert!(!PENDING.lock().unwrap().iter().any(|edit| edit.channel == CHANNEL));
+      assert!(!PENDING.lock().unwrap().iter().any(|edit| edit.channel == UNCLAIMED));
    }
 }

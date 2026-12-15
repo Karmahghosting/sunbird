@@ -46,7 +46,10 @@ use crate::{
 };
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-use crate::discord::ForegroundSession;
+use crate::{
+   discord::ForegroundSession,
+   guild_notifications::{NewGuildNotifications, UpdateResult},
+};
 
 /// A Discord build and the `web/discord.json` `distros` key of the client
 /// running it, `linux-aarch64`.
@@ -964,6 +967,17 @@ pub trait Platform: Sync {
       _path: &str,
    ) -> Result<Response, DiscordError> {
       Err(DiscordError::NoSession)
+   }
+
+   /// Applies the personal notification settings for a verified new guild membership.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_apply_new_guild_notifications(
+      &self,
+      _session: &ForegroundSession,
+      _request: NewGuildNotifications,
+      _live: Arc<std::sync::atomic::AtomicBool>,
+   ) -> UpdateResult {
+      UpdateResult::Refused
    }
 
    /// Opens Phoenix's `OAuth2` authorize flow and returns the redirect URL.

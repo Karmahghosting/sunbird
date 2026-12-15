@@ -50,6 +50,10 @@ impl Scope {
          && current_session(self.session.selection.account).as_ref() == Some(&self.session)
    }
 
+   pub(super) const fn session(&self) -> &ForegroundSession {
+      &self.session
+   }
+
    pub(super) fn run<T>(&self, read: impl FnOnce(&ForegroundSession) -> T) -> Option<T> {
       while_current(
          || crate::engine().is_some_and(|engine| engine.with(|ctx| self.is_current(&ctx))),
@@ -68,7 +72,7 @@ fn owns(ctx: &Ctx<'_>, owner: &str, grant: &Arc<Permissions>) -> bool {
       && granted(ctx, owner).is_some_and(|current| Arc::ptr_eq(&current, grant))
 }
 
-fn account_id(input: &str) -> Option<u64> {
+pub(super) fn account_id(input: &str) -> Option<u64> {
    let account = input.parse::<u64>().ok()?;
    (account != 0 && account.to_string() == input).then_some(account)
 }

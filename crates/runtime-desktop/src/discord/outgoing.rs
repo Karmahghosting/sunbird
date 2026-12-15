@@ -526,6 +526,31 @@ pub fn send(
    headers: Vec<(String, String)>,
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
+   send_inner(method, url, headers, body, None)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn send_if_current(
+   method: &str,
+   url: &str,
+   headers: Vec<(String, String)>,
+   body: Vec<u8>,
+   allowed: impl FnOnce() -> bool + Send + 'static,
+) -> (Result<Response, DiscordError>, bool) {
+   let state = Arc::new(std::sync::atomic::AtomicU8::new(QUEUED));
+   let gate = DispatchGate { state: Arc::clone(&state), allowed: Box::new(allowed) };
+   let response = send_inner(method, url, headers, body, Some(gate));
+   // A caller that stopped waiting must not leave an unclaimed job able to dispatch.
+   (response, cancel_unclaimed(&state))
+}
+
+fn send_inner(
+   method: &str,
+   url: &str,
+   headers: Vec<(String, String)>,
+   body: Vec<u8>,
+   gate: Option<DispatchGate>,
+) -> Result<Response, DiscordError> {
    let path = api_path(url).unwrap_or(url).to_owned();
    let failed = |message: &str| {
       DiscordError::Network {
@@ -568,13 +593,14 @@ pub fn send(
    let (reply, answer) = mpsc::sync_channel(1);
    worker()
       .map_err(|why| failed(&why))?
-      .send(Message::Request(Box::new(Job { request, reply })))
+      .send(Message::Request(Box::new(Job { request, reply, gate })))
       .map_err(|_| failed("the request thread is gone"))?;
    match answer.recv_timeout(TIMEOUT + Duration::from_secs(5)) {
       Ok(Ok(response)) => Ok(response),
       Ok(Err(Failure::Timeout)) | Err(RecvTimeoutError::Timeout) => {
          Err(DiscordError::Timeout { path })
       },
+      Ok(Err(Failure::Cancelled)) => Err(DiscordError::NoSession),
       Ok(Err(Failure::Other(message))) => Err(failed(&message)),
       Err(RecvTimeoutError::Disconnected) => Err(failed("the request thread is gone")),
    }
@@ -1038,12 +1064,37 @@ unsafe fn failure(error: *const u8, runtime: &Runtime) -> Failure {
 
 enum Failure {
    Timeout,
+   Cancelled,
    Other(String),
+}
+
+const QUEUED: u8 = 0;
+const CLAIMED: u8 = 1;
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+const CANCELLED: u8 = 2;
+
+struct DispatchGate {
+   state:   Arc<std::sync::atomic::AtomicU8>,
+   allowed: Box<dyn FnOnce() -> bool + Send>,
+}
+
+impl DispatchGate {
+   fn claim(self) -> bool {
+      self.state.load(Ordering::Acquire) == QUEUED
+         && (self.allowed)()
+         && self.state.compare_exchange(QUEUED, CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+   }
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn cancel_unclaimed(state: &std::sync::atomic::AtomicU8) -> bool {
+   state.compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire) == Err(CLAIMED)
 }
 
 struct Job {
    request: Outgoing,
    reply:   mpsc::SyncSender<Result<Response, Failure>>,
+   gate:    Option<DispatchGate>,
 }
 
 enum Message {
@@ -1157,7 +1208,11 @@ fn serve(receiver: &Receiver<Message>, sender: Sender<Message>) {
 
 /// Lays `job`'s request out and hands it to Discord's `send`.
 fn start(runtime: &Runtime, job: Job) -> Option<Flight> {
-   let Job { mut request, reply } = job;
+   let Job { mut request, reply, gate } = job;
+   if !gate.is_none_or(DispatchGate::claim) {
+      let _ = reply.send(Err(Failure::Cancelled));
+      return None;
+   }
    let mut raw = match request.lay_out(runtime) {
       Ok(raw) => raw,
       Err(why) => {
@@ -1396,5 +1451,38 @@ mod tests {
       drop(ArcRef { inner: at, vtable: table });
       assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
       assert_eq!(inner[1].load(Ordering::SeqCst), 0);
+   }
+}
+
+#[cfg(test)]
+mod guarded_dispatch_tests {
+   use super::*;
+   use std::sync::atomic::AtomicU8;
+
+   #[test]
+   fn can_cancel_a_queued_write_even_while_its_scope_is_being_checked() {
+      let state = Arc::new(AtomicU8::new(QUEUED));
+      let caller = Arc::clone(&state);
+      let gate = DispatchGate {
+         state: Arc::clone(&state),
+         allowed: Box::new(move || {
+            assert!(!cancel_unclaimed(&caller));
+            true
+         }),
+      };
+      assert!(!gate.claim());
+      assert_eq!(state.load(Ordering::Acquire), CANCELLED);
+   }
+
+   #[test]
+   fn refuses_stale_scope_and_distinguishes_already_claimed_writes() {
+      let state = Arc::new(AtomicU8::new(QUEUED));
+      let stale = DispatchGate { state: Arc::clone(&state), allowed: Box::new(|| false) };
+      assert!(!stale.claim());
+      assert!(!cancel_unclaimed(&state));
+      let state = Arc::new(AtomicU8::new(QUEUED));
+      let live = DispatchGate { state: Arc::clone(&state), allowed: Box::new(|| true) };
+      assert!(live.claim());
+      assert!(cancel_unclaimed(&state));
    }
 }

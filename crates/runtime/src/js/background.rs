@@ -83,6 +83,8 @@ impl Engine {
             #[cfg(all(windows, target_arch = "x86_64"))]
             Settlement::ForegroundRead(read) => read.project(&ctx),
             #[cfg(all(windows, target_arch = "x86_64"))]
+            Settlement::NewGuildNotifications(update) => update.project(&ctx),
+            #[cfg(all(windows, target_arch = "x86_64"))]
             Settlement::LocalFile { scope, result } => {
                let live = || scope.is_current(&ctx);
                match result {
@@ -148,6 +150,8 @@ pub enum Settlement {
    FavoriteGifs(super::favorite_gifs::FavoriteGifsRead),
    #[cfg(all(windows, target_arch = "x86_64"))]
    ForegroundRead(super::foreground_read::ForegroundRead),
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   NewGuildNotifications(super::guild_notifications::SettlementUpdate),
    Fetch(Result<fetch::Response, fetch::FetchError>),
    Discord(Result<fetch::Response, discord::DiscordError>),
    Text(Result<String, discord::DiscordError>),

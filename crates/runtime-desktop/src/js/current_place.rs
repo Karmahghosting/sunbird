@@ -116,8 +116,7 @@ pub(super) fn object(ctx: Ctx<'_>) -> rquickjs::Result<Object<'_>> {
       &ctx,
       phoenix_runtime::state()
          .and_then(|state| verified_place(&state.files_dir()))
-         .map(|(_, place)| place)
-         .unwrap_or_default(),
+         .map_or_default(|(_, place)| place),
    )
 }
 

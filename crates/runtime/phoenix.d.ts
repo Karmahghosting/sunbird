@@ -1341,12 +1341,29 @@ declare namespace Phoenix {
     getForForeground?(expectedAccount: string, path: string): Promise<FetchResponse>;
     /// Checks the route rules for `getForForeground` locally.
     canReadForForeground?(path: string): boolean;
+    /// Applies personal notification preferences only for a recent guild membership verified
+    /// through the expected Windows x64 foreground session. Requires discord-read and
+    /// discord-write. Supply the joined_at from the account's own member response.
+    /// An unconfirmed request might already have applied.
+    applyNewGuildNotificationsForForeground?(
+      expectedAccount: string, guildId: string, joinedAt: string, preferences: NewGuildNotificationPreferences,
+    ): Promise<"applied" | "refused" | "unconfirmed">;
     request(path: string, init?: FetchInit): Promise<FetchResponse>;
     get(path: string, init?: FetchInit): Promise<FetchResponse>;
     delete(path: string, init?: FetchInit): Promise<FetchResponse>;
     post(path: string, body?: string | object, init?: FetchInit): Promise<FetchResponse>;
     put(path: string, body?: string | object, init?: FetchInit): Promise<FetchResponse>;
     patch(path: string, body?: string | object, init?: FetchInit): Promise<FetchResponse>;
+  }
+
+  interface NewGuildNotificationPreferences {
+    muted?: boolean;
+    suppressEveryone?: boolean;
+    suppressRoles?: boolean;
+    muteScheduledEvents?: boolean;
+    suppressHighlights?: boolean;
+    /// Omit this to leave the guild's existing/default notification level as it is.
+    messageNotifications?: "all" | "mentions" | "none";
   }
 
   interface LocalOptions {

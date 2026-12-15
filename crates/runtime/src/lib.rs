@@ -51,6 +51,8 @@ pub mod discord;
 pub mod favorites;
 pub mod fetch;
 pub mod gateway;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod guild_notifications;
 pub mod highlight;
 pub mod initial_plugins;
 pub mod installer;

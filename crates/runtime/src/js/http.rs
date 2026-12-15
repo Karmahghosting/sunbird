@@ -232,6 +232,7 @@ pub fn discord_object<'js>(
    {
       super::favorite_gifs::add(ctx, plugin, &object, permissions)?;
       super::foreground_read::add(ctx, plugin, &object, permissions)?;
+      super::guild_notifications::add(ctx, plugin, &object, permissions)?;
    }
    let granted = Arc::clone(permissions);
    let owner = plugin.to_owned();

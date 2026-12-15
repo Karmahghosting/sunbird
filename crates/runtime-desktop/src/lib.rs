@@ -917,6 +917,16 @@ impl Platform for Desktop {
       discord::read_for_session(session, path)
    }
 
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_apply_new_guild_notifications(
+      &self,
+      session: &phoenix_runtime::discord::ForegroundSession,
+      request: phoenix_runtime::guild_notifications::NewGuildNotifications,
+      live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+   ) -> phoenix_runtime::guild_notifications::UpdateResult {
+      discord::apply_new_guild_notifications(session, request, live)
+   }
+
    fn authorize(&self, request: &Authorization) -> Result<String, DiscordError> {
       discord::authorize(request)
    }

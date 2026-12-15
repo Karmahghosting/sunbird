@@ -65,6 +65,7 @@ use phoenix_runtime::{
       held_session_id,
       held_session_request,
    },
+   guild_notifications::{NewGuildNotifications, UpdateResult},
    store::{
       SessionSelection,
       session_selection,
@@ -1790,6 +1791,55 @@ pub fn read_for_session(scope: &ForegroundSession, path: &str) -> Result<Respons
       return Err(DiscordError::NoSession);
    }
    Ok(response)
+}
+
+/// Applies new-guild preferences only through the session that verified the membership.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn apply_new_guild_notifications(
+   scope: &ForegroundSession,
+   request: NewGuildNotifications,
+   live: Arc<std::sync::atomic::AtomicBool>,
+) -> UpdateResult {
+   use std::time::SystemTime;
+
+   let account = scope.selection.account;
+   if !live.load(Ordering::Acquire) || !request.is_recent(SystemTime::now()) {
+      return UpdateResult::Refused;
+   }
+   let Ok(member) = read_for_session(scope, &request.membership_path()) else {
+      return UpdateResult::Refused;
+   };
+   if !request.verifies_membership(account, member.status, &member.body, SystemTime::now())
+      || !live.load(Ordering::Acquire)
+   {
+      return UpdateResult::Refused;
+   }
+   let path = request.notification_path();
+   let Some(Ok((url, mut headers))) = with_account_credentials(account, |holds| {
+      held_session_request(scope.transport, holds, &path)
+   }) else { return UpdateResult::Refused };
+   headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+   headers.push(("content-type".to_owned(), "application/json".to_owned()));
+   let body = request.body().to_vec();
+   let expected = scope.clone();
+   let allowed = move || {
+      live.load(Ordering::Acquire)
+         && foreground_session(account).as_ref() == Some(&expected)
+         && request.is_recent(SystemTime::now())
+         && live.load(Ordering::Acquire)
+   };
+   let (response, claimed) = outgoing::send_if_current("PATCH", &url, headers, body, allowed);
+   if !claimed {
+      return UpdateResult::Refused;
+   }
+   if foreground_session(account).as_ref() != Some(scope) {
+      return UpdateResult::Unconfirmed;
+   }
+   match response {
+      Ok(reply) if (200..300).contains(&reply.status) => UpdateResult::Applied,
+      Ok(reply) if (400..500).contains(&reply.status) => UpdateResult::Refused,
+      _ => UpdateResult::Unconfirmed,
+   }
 }
 
 /// The app an authorize GET describes.

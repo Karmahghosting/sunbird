@@ -166,8 +166,8 @@ mod tests {
    use phoenix_runtime::store::session_selection;
    use std::fs;
 
-   const OWNER: u64 = 123456789012345678;
-   const CHANNEL: u64 = 123456789012345679;
+   const OWNER: u64 = 123_456_789_012_345_678;
+   const CHANNEL: u64 = 123_456_789_012_345_679;
 
    struct SessionFixture(PathBuf);
 

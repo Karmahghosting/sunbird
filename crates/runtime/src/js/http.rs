@@ -229,7 +229,10 @@ pub fn discord_object<'js>(
    let object = Object::new(ctx.clone())?;
    add_discord_hooks(ctx, plugin, &object, permissions)?;
    #[cfg(all(windows, target_arch = "x86_64"))]
-   super::favorite_gifs::add(ctx, plugin, &object, permissions)?;
+   {
+      super::favorite_gifs::add(ctx, plugin, &object, permissions)?;
+      super::foreground_read::add(ctx, plugin, &object, permissions)?;
+   }
    let granted = Arc::clone(permissions);
    let owner = plugin.to_owned();
    object.set(

@@ -2,6 +2,8 @@ pub mod background;
 pub mod commands;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod favorite_gifs;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod foreground_read;
 mod hooks;
 pub mod http;
 mod intercept;

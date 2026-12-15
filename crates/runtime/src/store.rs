@@ -384,10 +384,12 @@ pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreE
 /// memory and never opens `-shm`. `immutable` would skip the WAL too, which
 /// holds every table of a new account until Phoenix's first checkpoint.
 #[cfg(feature = "sqlite")]
-fn open(database: &Path) -> rusqlite::Result<Connection> {
+fn open(database: &Path, timeout: Duration) -> rusqlite::Result<Connection> {
    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
    if cfg!(windows) {
-      return Connection::open_with_flags(database, flags);
+      let conn = Connection::open_with_flags(database, flags)?;
+      conn.busy_timeout(timeout)?;
+      return Ok(conn);
    }
    let path = database
       .to_string_lossy()
@@ -399,6 +401,7 @@ fn open(database: &Path) -> rusqlite::Result<Connection> {
       flags | OpenFlags::SQLITE_OPEN_URI,
    )?;
 
+   conn.busy_timeout(timeout)?;
    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
    conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
    Ok(conn)
@@ -408,8 +411,23 @@ fn open(database: &Path) -> rusqlite::Result<Connection> {
 /// own to reach.
 #[cfg(feature = "sqlite")]
 pub fn sqlite(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
-   let conn = open(database)?;
-   let _ = conn.busy_timeout(Duration::from_secs(3));
+   sqlite_query(database, sql, args, Duration::from_secs(3))
+}
+
+/// Read from the cache without waiting for SQLite locks in a synchronous UI callback.
+#[cfg(feature = "sqlite")]
+pub fn sqlite_without_wait(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+   sqlite_query(database, sql, args, Duration::ZERO)
+}
+
+#[cfg(feature = "sqlite")]
+fn sqlite_query(
+   database: &Path,
+   sql: &str,
+   args: &[String],
+   timeout: Duration,
+) -> Result<Rows, StoreError> {
+   let conn = open(database, timeout)?;
    let mut stmt = conn.prepare(sql)?;
    let columns = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
    let col_count = columns.len();

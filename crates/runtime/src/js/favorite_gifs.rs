@@ -5,15 +5,12 @@ use std::sync::Arc;
 use rquickjs::{
    Array,
    Ctx,
-   Exception,
    Function,
    Object,
-   Promise,
    Value,
 };
 
 use crate::{
-   discord::ForegroundSession,
    favorites::{
       FavoriteGif,
       FavoritesError,
@@ -24,7 +21,7 @@ use crate::{
          Settlement,
          in_background,
       },
-      granted,
+      foreground_read::{Scope, rejected, while_current},
    },
    permissions::{
       Permission,
@@ -33,39 +30,6 @@ use crate::{
 };
 
 const SESSION_CHANGED: &str = "The active account, session or plugin changed during the favorites read";
-
-struct Scope {
-   owner:   String,
-   grant:   Arc<Permissions>,
-   session: ForegroundSession,
-}
-
-impl Scope {
-   fn is_current(&self, ctx: &Ctx<'_>) -> bool {
-      owns(ctx, &self.owner, &self.grant)
-         && crate::platform()
-            .and_then(|platform| platform.discord_foreground_session(self.session.selection.account))
-            .as_ref()
-            == Some(&self.session)
-   }
-}
-
-fn owns(ctx: &Ctx<'_>, owner: &str, grant: &Arc<Permissions>) -> bool {
-   granted(ctx, owner).is_some_and(|current| Arc::ptr_eq(&current, grant))
-}
-
-fn account_id(input: &str) -> Option<u64> {
-   let account = input.parse::<u64>().ok()?;
-   (account != 0 && account.to_string() == input).then_some(account)
-}
-
-fn while_current<T>(live: impl Fn() -> bool, read: impl FnOnce() -> T) -> Option<T> {
-   if !live() {
-      return None;
-   }
-   let result = read();
-   live().then_some(result)
-}
 
 pub struct FavoriteGifsRead {
    scope:  Scope,
@@ -100,12 +64,6 @@ fn favorite_array<'js>(ctx: &Ctx<'js>, gifs: Vec<FavoriteGif>) -> rquickjs::Resu
    Ok(array.into_value())
 }
 
-fn rejected<'js>(ctx: &Ctx<'js>, message: &str) -> rquickjs::Result<Promise<'js>> {
-   let (promise, _, reject) = ctx.promise()?;
-   reject.call::<_, ()>((Exception::from_message(ctx.clone(), message)?,))?;
-   Ok(promise)
-}
-
 pub(super) fn add<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
@@ -120,28 +78,12 @@ pub(super) fn add<'js>(
    api.set(
       "favoriteGifsForAccount",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, expected: String| {
-         if !owns(&ctx, &owner, &grant) {
-            return rejected(&ctx, SESSION_CHANGED);
-         }
-         let Some(account) = account_id(&expected) else {
-            return rejected(&ctx, "Expected a decimal Discord account ID");
-         };
-         let Some(session) = crate::platform()
-            .and_then(|platform| platform.discord_foreground_session(account))
-            .filter(|session| session.selection.account == account)
-         else {
-            return rejected(&ctx, "No verified session for this foreground account");
-         };
-         let scope = Scope {
-            owner: owner.clone(),
-            grant: Arc::clone(&grant),
-            session,
+         let scope = match Scope::capture(&ctx, &owner, &grant, &expected, SESSION_CHANGED) {
+            Ok(scope) => scope,
+            Err(error) => return rejected(&ctx, error),
          };
          in_background(&ctx, &owner, move || {
-            let result = while_current(
-               || crate::engine().is_some_and(|engine| engine.with(|ctx| scope.is_current(&ctx))),
-               || favorite_gifs_for_session(&scope.session),
-            );
+            let result = scope.run(favorite_gifs_for_session);
             Settlement::FavoriteGifs(FavoriteGifsRead { scope, result })
          })
       })?,
@@ -150,40 +92,13 @@ pub(super) fn add<'js>(
 
 #[cfg(test)]
 mod tests {
-   use std::cell::Cell;
-
    use rquickjs::{
       Context,
+      Promise,
       Runtime,
    };
 
    use super::*;
-
-   #[test]
-   fn expected_account_uses_exact_snowflake_strings() {
-      assert_eq!(account_id("9007199254740997"), Some(9_007_199_254_740_997));
-      for input in ["", "0", "042", "+42", "42 ", "18446744073709551616"] {
-         assert_eq!(account_id(input), None);
-      }
-   }
-
-   #[test]
-   fn a_stale_stamp_never_dispatches_and_a_changed_stamp_discards_success() {
-      assert_eq!(
-         while_current(|| false, || panic!("stale request reached the provider")),
-         None::<Vec<u64>>
-      );
-      let stamp = Cell::new(1);
-      let result = while_current(
-         || stamp.get() == 1,
-         || {
-            stamp.set(2);
-            vec![42]
-         },
-      );
-      assert_eq!(result, None);
-      assert_eq!(while_current(|| true, Vec::<u32>::new), Some(Vec::new()));
-   }
 
    #[test]
    fn the_managed_binding_is_read_only_and_refuses_a_detached_plugin() {

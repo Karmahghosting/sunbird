@@ -1328,6 +1328,13 @@ declare namespace Phoenix {
     /// Reads the expected foreground account's GIF favorites in picker order.
     /// Requires `discord-read` on Windows x64. Rejects if the account, session or grant changes.
     favoriteGifsForAccount?(expectedAccount: string): Promise<FavoriteGif[]>;
+    /// Reads a relative Discord API route through the expected foreground account's own session
+    /// on Windows x64. Needs discord-read. Protected authentication and connection routes are
+    /// refused. Resolves with bounded JSON or an empty body and rejects if the account, session,
+    /// or permission changes before delivery. This read does not require an open channel.
+    getForForeground?(expectedAccount: string, path: string): Promise<FetchResponse>;
+    /// Checks the route rules for `getForForeground` locally.
+    canReadForForeground?(path: string): boolean;
     request(path: string, init?: FetchInit): Promise<FetchResponse>;
     get(path: string, init?: FetchInit): Promise<FetchResponse>;
     delete(path: string, init?: FetchInit): Promise<FetchResponse>;
@@ -1819,6 +1826,10 @@ declare namespace Phoenix {
   /// land a moment after the screen they belong to. Everything goes away when the plugin is
   /// turned off.
   interface Ui {
+    /// The selected Discord conversation and foreground account, on desktop.
+    /// Snowflakes are decimal strings. The channel is null when its selection
+    /// cannot be verified; a verified DM has a channel but no guild.
+    currentPlace?(): { channelId: string | null; guildId: string | null; currentUserId: string | null };
     /// Present on desktop builds that support native image sections.
     readonly supportsPageImages?: true;
     /// Replaces the Discord suffix of this plugin's unique foreground Discord window on Windows.

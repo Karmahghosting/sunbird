@@ -1136,6 +1136,12 @@ declare namespace Phoenix {
     reload(): boolean;
     /// Returns the persisted quick-CSS overlay from `themes.json`.
     quickCss(): string;
+    /// On supported Windows x64 desktops, persists the overlay when its exact text equals expected
+    /// and the strict foreground account is still current. Supply expectedAccount to bind the write
+    /// to a particular account. The new CSS is limited to 256 KiB of UTF-8 with no NUL bytes.
+    /// Returns false on an overlay or account mismatch and throws on invalid input or save errors.
+    /// An empty string clears the overlay.
+    setQuickCss?(css: string, expected: string, expectedAccount?: string): boolean;
     clear(): void;
     /// Opens the themes folder in the file manager. Throws on phones, which have none.
     openThemesDir(): void;

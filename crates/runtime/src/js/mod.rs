@@ -12,6 +12,8 @@ mod intercept;
 mod lockdown;
 pub mod messages;
 mod settings;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod sidecar_read;
 mod source_error;
 mod storage;
 
@@ -557,7 +559,8 @@ impl Engine {
             let permissions = Arc::new(permissions);
             self.with(|ctx| {
                let run = || -> rquickjs::Result<()> {
-                  let phoenix = api(&ctx, name, &permissions)?;
+                  let installed = !matches!(loaded.origin, Origin::Bundled);
+                  let phoenix = api(&ctx, name, &permissions, source, installed)?;
                   compile(&ctx, source)?.call((phoenix,))
                };
                run()
@@ -586,6 +589,8 @@ impl Engine {
 
    /// Runs every `phoenix.onAccountSwitch` handler with `user`'s id.
    pub fn account_switched(&self, user: u64) {
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      sidecar_read::revoke(None);
       self.with(|ctx| {
          let Some(registry) = ctx.userdata::<Registry<'_>>() else {
             return;
@@ -610,6 +615,8 @@ impl Engine {
    /// Drops every hook `name` registered, and turns off events nobody else
    /// listens to.
    pub(super) fn unload(&self, name: &str) {
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      sidecar_read::revoke(Some(name));
       self.with(|ctx| {
          let Some(registry) = ctx.userdata::<Registry<'_>>() else {
             return;
@@ -843,7 +850,7 @@ impl Engine {
       let result = self.console.with(|ctx| {
          let run = || -> rquickjs::Result<String> {
             if !ctx.globals().contains_key("phoenix")? {
-               let phoenix = api(&ctx, CONSOLE, &Arc::new(Permissions::Console))?;
+               let phoenix = api(&ctx, CONSOLE, &Arc::new(Permissions::Console), "", false)?;
                if let Some(platform) = crate::platform() {
                   platform.console(&ctx, &phoenix)?;
                }
@@ -1035,6 +1042,8 @@ fn api<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    permissions: &Arc<Permissions>,
+   source: &str,
+   installed: bool,
 ) -> rquickjs::Result<Object<'js>> {
    ctx.userdata::<Registry<'js>>()
       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
@@ -1066,7 +1075,12 @@ fn api<'js>(
    api.set("platform", PLATFORM)?;
    api.set("log", log_object(ctx, plugin)?)?;
    api.set("storage", storage(ctx, plugin)?)?;
-   api.set("settings", settings_object(ctx, plugin)?)?;
+   let settings = settings_object(ctx, plugin)?;
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   sidecar_read::bind(ctx, &settings, plugin, permissions, crate::sidecar_read::Requester::from_source(plugin, source, installed))?;
+   #[cfg(not(all(windows, target_arch = "x86_64")))]
+   let _ = (source, installed);
+   api.set("settings", settings)?;
    let name = plugin.to_owned();
    api.set(
       "onUnload",

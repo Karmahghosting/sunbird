@@ -87,6 +87,8 @@ impl Engine {
             #[cfg(all(windows, target_arch = "x86_64"))]
             Settlement::NewGuildNotifications(update) => update.project(&ctx),
             #[cfg(all(windows, target_arch = "x86_64"))]
+            Settlement::SidecarRead { lease, accepted } => Ok(Ok(Value::new_bool(ctx.clone(), lease.settle(&ctx, accepted)))),
+            #[cfg(all(windows, target_arch = "x86_64"))]
             Settlement::LocalFile { scope, result } => {
                let live = || scope.is_current(&ctx);
                match result {
@@ -154,6 +156,11 @@ pub enum Settlement {
    ForegroundRead(super::foreground_read::ForegroundRead),
    #[cfg(all(windows, target_arch = "x86_64"))]
    NewGuildNotifications(super::guild_notifications::SettlementUpdate),
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   SidecarRead {
+      lease: std::sync::Arc<super::sidecar_read::ReadLease>,
+      accepted: bool,
+   },
    Fetch(Result<fetch::Response, fetch::FetchError>),
    #[cfg(all(windows, target_arch = "x86_64"))]
    BinaryFetch(super::http::BinaryFetch),
@@ -222,7 +229,11 @@ impl LocalFileScope {
    pub fn is_current(&self, ctx: &Ctx<'_>) -> bool {
       super::granted(ctx, &self.owner)
          .is_some_and(|active| std::sync::Arc::ptr_eq(&active, &self.grant))
-         && Self::foreground_selection().as_ref() == Some(&self.selection)
+         && self.foreground_is_current()
+   }
+
+   pub(super) fn foreground_is_current(&self) -> bool {
+      Self::foreground_selection().as_ref() == Some(&self.selection)
    }
 
    fn foreground_selection() -> Option<store::SessionSelection> {

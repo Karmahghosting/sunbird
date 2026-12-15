@@ -153,6 +153,8 @@ struct Manifest {
    min_discord: Option<String>,
    #[serde(default)]
    restart:     bool,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   settings_share: Option<Box<serde_json::value::RawValue>>,
 }
 
 impl Manifest {
@@ -376,6 +378,8 @@ pub(crate) struct Plugin {
    sha256: String,
    header: Header,
    state:  Mutex<Lifecycle>,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   settings_share: Option<crate::sidecar_read::Offer>,
 }
 
 pub(super) struct Checked {
@@ -778,6 +782,8 @@ impl Host {
       } = checked;
       let Choices { enabled, chosen } = choices;
       let requested = manifest.starts(enabled);
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      let settings_share = sidecar_offer(bytes, &manifest);
       let header = Header {
          platform:    manifest.platform,
          description: manifest.description,
@@ -813,6 +819,8 @@ impl Host {
          sha256,
          header,
          state: Mutex::new(state),
+         #[cfg(all(windows, target_arch = "x86_64"))]
+         settings_share,
       });
       let previous = lock(&self.plugins).insert(name.to_owned(), Arc::clone(&plugin));
       if let Some(previous) = previous {
@@ -1478,6 +1486,101 @@ pub fn grants_of(name: &str, bytes: &[u8]) -> Result<Permissions, WasmError> {
    Ok(Permissions::Declared(grants))
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn sidecar_offer(bytes: &[u8], manifest: &Manifest) -> Option<crate::sidecar_read::Offer> {
+   let raw = manifest.settings_share.as_ref()?;
+   let mut seen = false;
+   for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+      if let wasmparser::Payload::CustomSection(section) = payload.ok()?
+         && section.name() == "sunbird:manifest"
+      {
+         if seen { return None; }
+         seen = true;
+      }
+   }
+   crate::sidecar_read::Offer::parse(raw.get())
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) struct ReadSidecar {
+   host:     &'static Host,
+   name:     String,
+   plugin:   Weak<Plugin>,
+   session:  Weak<Session>,
+   keys:     Vec<crate::sidecar_read::Field>,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl ReadSidecar {
+   pub(crate) fn bind(name: &str, coordinator: &str, peer: &crate::sidecar_read::Peer) -> Option<Self> {
+      let host = crate::wasm_owner(name)?;
+      let plugin = host.plugin(name)?;
+      let offer = plugin.settings_share.as_ref()?;
+      if plugin.sha256 != peer.sha256 || offer.suite != peer.suite || offer.coordinator != coordinator { return None; }
+      let session = plugin.session()?;
+      Some(Self {
+         host,
+         name: name.to_owned(),
+         plugin: Arc::downgrade(&plugin),
+         session: Arc::downgrade(&session),
+         keys: offer.keys.clone(),
+      })
+   }
+
+   fn live(&self) -> Option<Arc<Plugin>> {
+      let plugin = self.plugin.upgrade()?;
+      let current = self.host.plugin(&self.name)?;
+      let session = current.session()?;
+      (Arc::ptr_eq(&plugin, &current) && self.session.ptr_eq(&Arc::downgrade(&session))).then_some(current)
+   }
+
+   pub(crate) fn is_current(&self) -> bool { self.live().is_some() }
+
+   pub(crate) fn keys(&self) -> Vec<String> { self.keys.iter().map(|field| field.key.clone()).collect() }
+
+   pub(crate) fn snapshot(&self) -> Option<Vec<(String, crate::sidecar_read::SettingValue)>> {
+      let plugin = self.live()?;
+      let values = {
+         let chosen = lock(&plugin.shared.chosen);
+         let specs = lock(&plugin.shared.specs);
+         sidecar_values(&self.keys, &specs, &chosen)?
+      };
+      self.is_current().then_some(values)
+   }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn sidecar_values(
+   fields: &[crate::sidecar_read::Field],
+   specs: &[bindings::sunbird::plugin::settings::Spec],
+   chosen: &BTreeMap<String, Chosen>,
+) -> Option<Vec<(String, crate::sidecar_read::SettingValue)>> {
+   use bindings::sunbird::plugin::settings::Kind as SpecKind;
+   use crate::sidecar_read::{Kind, SettingValue, local_time};
+   fields.iter().map(|field| {
+      let mut matches = specs.iter().filter(|spec| spec.key == field.key);
+      let spec = matches.next()?;
+      if matches.next().is_some() { return None; }
+      let value = match (&field.kind, &spec.kind, chosen.get(&field.key)) {
+         (Kind::Switch, SpecKind::Switch(spec), None) => SettingValue::Switch(spec.default),
+         (Kind::Switch, SpecKind::Switch(_), Some(Chosen::Switch(value))) => SettingValue::Switch(*value),
+         (Kind::Number { min, max }, SpecKind::Number(default), selected) => {
+            let value = match selected {
+               None => *default,
+               Some(Chosen::Number(value)) => *value,
+               _ => return None,
+            };
+            if !value.is_finite() || value < *min || value > *max { return None; }
+            SettingValue::Number(value)
+         },
+         (Kind::LocalTime, SpecKind::Text(default), None) => local_time(default)?,
+         (Kind::LocalTime, SpecKind::Text(_), Some(Chosen::Text(value))) => local_time(value)?,
+         _ => return None,
+      };
+      Some((field.key.clone(), value))
+   }).collect()
+}
+
 /// The version a component's manifest names.
 #[must_use]
 pub fn version_of(bytes: &[u8]) -> Option<String> {
@@ -1554,6 +1657,59 @@ mod platform_tests {
       bytes.push(u8::try_from(section.len()).unwrap());
       bytes.extend(section);
       bytes
+   }
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   #[test]
+   fn read_sidecar_accepts_only_one_real_manifest_section() {
+      let mut bytes = component(r#"{"settings-share":{"suite":"x.y","coordinator":"Desk","keys":[{"key":"x","kind":{"type":"switch"}}]}}"#);
+      let parsed = manifest(&bytes).unwrap();
+      assert_eq!(sidecar_offer(&bytes, &parsed).unwrap().coordinator, "Desk");
+      bytes.extend_from_within(8..);
+      assert!(sidecar_offer(&bytes, &parsed).is_none());
+      let legacy = component(r#"{"version":"1.0.0"}"#);
+      assert!(sidecar_offer(&legacy, &manifest(&legacy).unwrap()).is_none());
+   }
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   #[test]
+   fn sidecar_snapshot_projects_only_declared_bounded_native_settings() {
+      use bindings::sunbird::plugin::settings::{Kind, Spec, SwitchSpec};
+      use crate::sidecar_read::{Offer, SettingValue};
+      let fields = Offer::parse(r#"{"suite":"x.y","coordinator":"Desk","keys":[
+         {"key":"enabled","kind":{"type":"switch"}},
+         {"key":"volume","kind":{"type":"number","min":0,"max":100}},
+         {"key":"alarm","kind":{"type":"local-time"}}
+      ]}"#).unwrap().keys;
+      let spec = |key: &str, kind| Spec { key: key.to_owned(), title: key.to_owned(), description: None, kind };
+      let mut specs = vec![
+         spec("enabled", Kind::Switch(SwitchSpec { default: true, holds: None })),
+         spec("volume", Kind::Number(50.0)),
+         spec("alarm", Kind::Text("22:00".to_owned())),
+         spec("never-share", Kind::Secret("hidden".to_owned())),
+      ];
+      let mut chosen = BTreeMap::from([
+         ("volume".to_owned(), Chosen::Number(42.0)),
+         ("alarm".to_owned(), Chosen::Text("07:10".to_owned())),
+      ]);
+      assert_eq!(sidecar_values(&fields, &specs, &chosen).unwrap(), [
+         ("enabled".to_owned(), SettingValue::Switch(true)),
+         ("volume".to_owned(), SettingValue::Number(42.0)),
+         ("alarm".to_owned(), SettingValue::Number(430.0)),
+      ]);
+      chosen.insert("volume".to_owned(), Chosen::Number(101.0));
+      assert!(sidecar_values(&fields, &specs, &chosen).is_none());
+      chosen.insert("volume".to_owned(), Chosen::Number(f64::NAN));
+      assert!(sidecar_values(&fields, &specs, &chosen).is_none());
+      chosen.remove("volume");
+      chosen.insert("alarm".to_owned(), Chosen::Text("07:10 additional text".to_owned()));
+      assert!(sidecar_values(&fields, &specs, &chosen).is_none());
+      chosen.remove("alarm");
+      specs[2].kind = Kind::Secret("07:10".to_owned());
+      assert!(sidecar_values(&fields, &specs, &chosen).is_none());
+      specs[2].kind = Kind::Text("07:10".to_owned());
+      specs.push(spec("alarm", Kind::Text("07:10".to_owned())));
+      assert!(sidecar_values(&fields, &specs, &chosen).is_none());
    }
 
    #[test]

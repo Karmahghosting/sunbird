@@ -937,6 +937,15 @@ pub enum CommandOutcome {
 }
 
 pub trait Platform: Sync {
+   /// Presents the native opt-in for reading a peer component's declared settings.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn open_sidecar_read_consent(
+      &self,
+      _prompt: crate::sidecar_read::ConsentPrompt,
+   ) -> Option<Arc<dyn crate::sidecar_read::ConsentChoice>> {
+      None
+   }
+
    /// Sends `request` through the platform's own HTTP stack.
    fn send(&self, request: &Request) -> Result<Response, FetchError>;
 

@@ -1034,6 +1034,13 @@ declare namespace Phoenix {
     /// Takes back this plugin's restart request, as when a setting is flipped back before the
     /// user leaves.
     cancelRestart(): void;
+    /// Asks in native UI to read only the settings declared by a verified peer. The lease
+    /// stays local to the foreground account and is revoked when either plugin reloads.
+    requestSidecarRead?(id: string): {
+        approved: Promise<boolean>;
+        read(): Record<string, boolean | number> | null;
+        close(): void;
+    } | null;
   }
 
   interface Api {

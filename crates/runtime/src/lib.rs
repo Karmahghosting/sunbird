@@ -68,6 +68,8 @@ mod plugin_registry;
 pub mod presence;
 pub mod remote;
 pub mod repos;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod sidecar_read;
 pub mod store;
 pub mod traffic;
 pub mod update;

@@ -884,7 +884,38 @@ fn remove_build_expiry(image: &Image<'static>, ix: &crate::located::LazyIndex<'_
    }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+struct SidecarChoice(Arc<modal::Choice>);
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl phoenix_runtime::sidecar_read::ConsentChoice for SidecarChoice {
+   fn wait(&self, timeout: std::time::Duration) -> bool { self.0.wait(timeout) == Some(0) }
+
+   fn dismiss(&self) { modal::dismiss_choice(&self.0); }
+}
+
 impl Platform for Desktop {
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn open_sidecar_read_consent(
+      &self,
+      prompt: phoenix_runtime::sidecar_read::ConsentPrompt,
+   ) -> Option<Arc<dyn phoenix_runtime::sidecar_read::ConsentChoice>> {
+      let text = format!(
+         "{} asks to read approved settings from {}. These values may be included in this plugin’s backups. This permission lasts up to 30 minutes and ends when the account or either plugin changes.\n\n{}\nRequester SHA-256: {}\nProvider SHA-256: {}\nSettings: {}",
+         prompt.coordinator, prompt.provider, prompt.source, prompt.coordinator_sha256,
+         prompt.provider_sha256, prompt.keys.join(", "),
+      );
+      let choice = modal::open_choice(
+         "Read settings from another plugin?".to_owned(),
+         Some(modal::ModalSection::Text { title: None, text }),
+         vec![
+            modal::ChoiceOption { label: "Allow read access".to_owned(), danger: false },
+            modal::ChoiceOption { label: "Cancel".to_owned(), danger: false },
+         ],
+      );
+      Some(Arc::new(SidecarChoice(choice)))
+   }
+
    fn send(&self, request: &Request) -> Result<Response, FetchError> {
       fetch::send(request)
    }

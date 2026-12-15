@@ -27,5 +27,10 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
    #[cfg(unix)]
    return curl::send(request);
    #[cfg(windows)]
-   return winhttp::send(request);
+   return winhttp::send(request, None);
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn send_bounded(request: &Request, limits: phoenix_runtime::fetch::BinaryLimits) -> Result<Response, FetchError> {
+   winhttp::send(request, Some(limits))
 }

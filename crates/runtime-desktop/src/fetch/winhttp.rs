@@ -5,9 +5,11 @@ use std::{
    ffi::c_void,
    io,
    ptr,
+   time::Instant,
 };
 
 use phoenix_runtime::fetch::{
+   BinaryLimits,
    FetchError,
    LIMIT,
    Request,
@@ -24,6 +26,10 @@ const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
 const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
+const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63;
+const WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT: u32 = 7;
+const WINHTTP_DISABLE_COOKIES: u32 = 0x0000_0001;
+const WINHTTP_DISABLE_AUTHENTICATION: u32 = 0x0000_0004;
 const WINHTTP_OPTION_IPV6_FAST_FALLBACK: u32 = 140;
 const INTERNET_SCHEME_HTTP: i32 = 1;
 const INTERNET_SCHEME_HTTPS: i32 = 2;
@@ -193,7 +199,7 @@ fn last_error() -> String {
    clippy::too_many_lines,
    reason = "one WinHTTP request, opened to closed"
 )]
-pub fn send(request: &Request) -> Result<Response, FetchError> {
+pub fn send(request: &Request, limits: Option<BinaryLimits>) -> Result<Response, FetchError> {
    let url = request.url.as_str();
    let wide_url = wide(url);
    let mut host_buf = vec![0u16; 256];
@@ -260,9 +266,13 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
    if session.0.is_null() {
       return Err(os_err(url, "WinHttpOpen"));
    }
-   // SAFETY: `session.0` is a live session handle.
-   unsafe {
-      WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS);
+   if let Some(limits) = limits {
+      set_remaining_timeout(&session, limits, url)?;
+   } else {
+      // SAFETY: `session.0` is a live session handle.
+      unsafe {
+         WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS);
+      }
    }
    let fast_fallback = 1u32;
    // Older Windows rejects the option, so the result is ignored.
@@ -314,6 +324,13 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
          return Err(os_err(url, "WinHttpSetOption"));
       }
    }
+   if limits.is_some() {
+      let disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+      // SAFETY: this live request accepts a DWORD of feature flags.
+      if unsafe { WinHttpSetOption(req.0, WINHTTP_OPTION_DISABLE_FEATURE, (&raw const disabled).cast(), 4) } == 0 {
+         return Err(os_err(url, "WinHttpSetOption"));
+      }
+   }
 
    for (name, value) in &request.headers {
       let line = wide(&format!("{name}: {value}\r\n"));
@@ -343,9 +360,19 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
       },
       None => (ptr::null(), 0),
    };
+   if let Some(limits) = limits {
+      set_remaining_timeout(&req, limits, url)?;
+   }
    // SAFETY: `body_ptr` is valid for `body_len` bytes when non-null.
    if unsafe { WinHttpSendRequest(req.0, ptr::null(), 0, body_ptr, body_len, body_len, 0) } == 0 {
       return Err(os_err(url, "WinHttpSendRequest"));
+   }
+   if let Some(limits) = limits {
+      let timeout = set_remaining_timeout(&req, limits, url)?;
+      // SAFETY: this live request accepts a DWORD timeout for the entire header block.
+      if unsafe { WinHttpSetOption(req.0, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, (&raw const timeout).cast(), 4) } == 0 {
+         return Err(os_err(url, "WinHttpSetOption"));
+      }
    }
    // SAFETY: `req.0` has a sent request.
    if unsafe { WinHttpReceiveResponse(req.0, ptr::null_mut()) } == 0 {
@@ -399,15 +426,27 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
       return Err(os_err(url, "WinHttpQueryHeaders"));
    }
    raw.truncate(raw_size as usize / 2);
-   let headers = String::from_utf16_lossy(&raw)
+   let headers: Vec<_> = String::from_utf16_lossy(&raw)
       .split("\r\n")
       .skip(1)
       .filter_map(|line| line.split_once(':'))
       .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
       .collect();
 
+   let status = i32::try_from(status).unwrap_or(0);
+   check_deadline(limits, url)?;
+   if limits.is_some() && matches!(status, 301 | 302 | 303 | 307 | 308)
+      && headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("location"))
+   {
+      // The binary reader validates the next hop itself and never uses a redirect body.
+      return Ok(Response { status, headers, body: Vec::new() });
+   }
+   let limit = limits.map_or(LIMIT, |limits| limits.max_bytes.min(LIMIT));
    let mut body = Vec::new();
    loop {
+      if let Some(limits) = limits {
+         set_remaining_timeout(&req, limits, url)?;
+      }
       let mut available = 0u32;
       // SAFETY: `req.0` has a received response.
       if unsafe { WinHttpQueryDataAvailable(req.0, &raw mut available) } == 0 {
@@ -416,12 +455,14 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
       if available == 0 {
          break;
       }
-      let chunk_len = (available as usize).min(64 << 10);
       let start = body.len();
-      if start.saturating_add(chunk_len) > LIMIT {
+      let Some(chunk_len) = bounded_chunk(available as usize, start, limit) else {
          return Err(FetchError::TooLarge {
             url: url.to_owned(),
          });
+      };
+      if let Some(limits) = limits {
+         set_remaining_timeout(&req, limits, url)?;
       }
       body.resize(start + chunk_len, 0);
       let mut read = 0u32;
@@ -443,9 +484,95 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
       }
    }
 
+   check_deadline(limits, url)?;
    Ok(Response {
-      status: i32::try_from(status).unwrap_or(0),
+      status,
       headers,
       body,
    })
+}
+
+fn check_deadline(limits: Option<BinaryLimits>, url: &str) -> Result<(), FetchError> {
+   if limits.is_some_and(|limits| Instant::now() >= limits.deadline) {
+      return Err(FetchError::Platform { url: url.to_owned(), message: "binary HTTP deadline expired".to_owned() });
+   }
+   Ok(())
+}
+
+fn remaining_ms(deadline: Instant, now: Instant) -> Option<i32> {
+   let remaining = deadline.checked_duration_since(now)?;
+   if remaining.is_zero() {
+      return None;
+   }
+   Some(i32::try_from(remaining.as_millis().max(1)).unwrap_or(TIMEOUT_MS).min(TIMEOUT_MS))
+}
+
+fn set_remaining_timeout(handle: &Handle, limits: BinaryLimits, url: &str) -> Result<i32, FetchError> {
+   let timeout = remaining_ms(limits.deadline, Instant::now()).ok_or_else(|| {
+      FetchError::Platform { url: url.to_owned(), message: "binary HTTP deadline expired".to_owned() }
+   })?;
+   // SAFETY: the handle is a live session or request and the timeouts are positive.
+   if unsafe { WinHttpSetTimeouts(handle.0, timeout, timeout, timeout, timeout) } == 0 {
+      return Err(os_err(url, "WinHttpSetTimeouts"));
+   }
+   Ok(timeout)
+}
+
+fn bounded_chunk(available: usize, received: usize, limit: usize) -> Option<usize> {
+   let len = available.min(64 << 10);
+   (len <= limit.checked_sub(received)?).then_some(len)
+}
+
+#[cfg(test)]
+mod tests {
+   use std::time::Duration;
+
+   use super::*;
+
+   #[test]
+   fn refuses_each_excess_chunk_before_allocating_or_reading_it() {
+      assert_eq!(bounded_chunk(4, 12, 16), Some(4));
+      assert_eq!(bounded_chunk(5, 12, 16), None);
+      assert_eq!(bounded_chunk(1, 16, 16), None);
+      assert_eq!(bounded_chunk(1, usize::MAX, 16), None);
+      assert_eq!(bounded_chunk(1 << 20, 0, 1 << 20), Some(64 << 10));
+   }
+
+   #[test]
+   fn slow_progress_cannot_renew_the_absolute_download_budget() {
+      let deadline = Instant::now() + Duration::from_secs(60);
+      assert_eq!(remaining_ms(deadline, deadline - Duration::from_secs(30)), Some(TIMEOUT_MS));
+      assert_eq!(remaining_ms(deadline, deadline - Duration::from_millis(10)), Some(10));
+      assert_eq!(remaining_ms(deadline, deadline - Duration::from_nanos(10)), Some(1));
+      assert_eq!(remaining_ms(deadline, deadline), None);
+      assert_eq!(remaining_ms(deadline, deadline + Duration::from_millis(1)), None);
+   }
+
+   #[test]
+   fn winhttp_accepts_the_binary_options_before_a_request_is_sent() {
+      const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
+      let agent = wide("fixture");
+      let host = wide("127.0.0.1");
+      let verb = wide("GET");
+      let path = wide("/");
+      // SAFETY: strings are NUL-terminated. Handle creation does not send an HTTP request.
+      unsafe {
+         let session = Handle(WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, ptr::null(), ptr::null(), 0));
+         assert!(!session.0.is_null());
+         let limits = BinaryLimits { max_bytes: 4096, deadline: Instant::now() + Duration::from_secs(60) };
+         assert_eq!(set_remaining_timeout(&session, limits, "fixture").unwrap(), TIMEOUT_MS);
+         let connection = Handle(WinHttpConnect(session.0, host.as_ptr(), 443, 0));
+         assert!(!connection.0.is_null());
+         let request = Handle(WinHttpOpenRequest(
+            connection.0, verb.as_ptr(), path.as_ptr(), ptr::null(), ptr::null(), ptr::null(), WINHTTP_FLAG_SECURE,
+         ));
+         assert!(!request.0.is_null());
+         let timeout = set_remaining_timeout(&request, limits, "fixture").unwrap();
+         let disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+         assert_ne!(WinHttpSetOption(request.0, WINHTTP_OPTION_DISABLE_FEATURE, (&raw const disabled).cast(), 4), 0);
+         assert_ne!(WinHttpSetOption(
+            request.0, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, (&raw const timeout).cast(), 4,
+         ), 0);
+      }
+   }
 }

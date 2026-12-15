@@ -889,6 +889,11 @@ impl Platform for Desktop {
       fetch::send(request)
    }
 
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn send_bounded_http(&self, request: &Request, limits: phoenix_runtime::fetch::BinaryLimits) -> Result<Response, FetchError> {
+      fetch::send_bounded(request, limits)
+   }
+
    fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
       phoenix_runtime::store::sqlite(database, sql, args)
    }

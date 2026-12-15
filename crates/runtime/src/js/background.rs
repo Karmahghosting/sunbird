@@ -55,6 +55,8 @@ impl Engine {
             Settlement::Fetch(Ok(response)) => {
                response_object(&ctx, &response).map(|object| Ok(object.into_value()))
             },
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Settlement::BinaryFetch(read) => read.project(&ctx),
             Settlement::Discord(Ok(response)) => {
                // Discord's reply, so its URLs vouch for a plugin's rewrites as the
                // app's own replies do. Not its errors, which quote back whatever
@@ -153,6 +155,8 @@ pub enum Settlement {
    #[cfg(all(windows, target_arch = "x86_64"))]
    NewGuildNotifications(super::guild_notifications::SettlementUpdate),
    Fetch(Result<fetch::Response, fetch::FetchError>),
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   BinaryFetch(super::http::BinaryFetch),
    Discord(Result<fetch::Response, discord::DiscordError>),
    Text(Result<String, discord::DiscordError>),
    /// Resolves `undefined`.

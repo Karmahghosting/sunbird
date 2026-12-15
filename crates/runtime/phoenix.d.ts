@@ -1072,6 +1072,9 @@ declare namespace Phoenix {
     onAccountSwitch(handler: (userId: string) => void): void;
     /// Reaches any host with `http`, and throws without it.
     fetch(url: string, init?: FetchInit): Promise<FetchResponse>;
+    /// Downloads up to maxBytes (1–16 MiB inclusive) using HTTPS on Windows x64.
+    /// Requires http. Redirects stay on the original origin. No headers are exposed.
+    fetchBytes?(url: string, options: { maxBytes: number }): Promise<{ readonly status: number; readonly body: Uint8Array }>;
     /// Resolves after `ms` milliseconds, at most an hour. QuickJS has no `setTimeout`.
     sleep(ms: number): Promise<void>;
     /// Discord's API through the app's own HTTP client, with the app's session headers. Paths are

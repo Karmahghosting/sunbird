@@ -940,6 +940,12 @@ pub trait Platform: Sync {
    /// Sends `request` through the platform's own HTTP stack.
    fn send(&self, request: &Request) -> Result<Response, FetchError>;
 
+   /// Reads a plugin's binary HTTP response, refusing to buffer more than its limit.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn send_bounded_http(&self, request: &Request, _limits: crate::fetch::BinaryLimits) -> Result<Response, FetchError> {
+      Err(FetchError::Platform { url: request.url.clone(), message: "bounded HTTP is unavailable".to_owned() })
+   }
+
    /// Runs `sql` with `args` bound to its `?`s over the cache at `database`.
    fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError>;
 

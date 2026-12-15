@@ -1112,6 +1112,8 @@ fn api<'js>(
          },
       )?,
    )?;
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   http::add_binary_fetch(ctx, plugin, &api, permissions)?;
    let owner = plugin.to_owned();
    api.set(
       "sleep",

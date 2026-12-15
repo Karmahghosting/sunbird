@@ -169,9 +169,13 @@ fn install_item(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
+pub fn supported() -> bool {
+   BUILD.get().is_some() && gpui::located()
+}
+
 /// Registers a row while the menu and its host allocator are available.
 pub fn added(action: &WasmGifAction) -> Result<(), UiRefusal> {
-   if BUILD.get().is_none() || !gpui::located() {
+   if !supported() {
       return Err(UiRefusal::NotFoundInThisBuild);
    }
    let icon = match &action.row.icon {

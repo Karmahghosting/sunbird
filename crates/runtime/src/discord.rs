@@ -44,6 +44,9 @@ use crate::{
    },
 };
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::store::SessionSelection;
+
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 pub const AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -377,9 +380,22 @@ const PER_REQUEST: [&str; 8] = [
 /// What Discord's own API requests carry, in memory only.
 #[derive(Clone)]
 struct Session {
+   id:      SessionId,
    /// Up to and including the version, like `https://discord.com/api/v9`.
    base:    String,
    headers: Vec<(String, String)>,
+}
+
+/// An opaque transport record revision, never passed to a guest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionId(u64);
+
+/// Evidence for the exact published foreground selection and account-owned transport session.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForegroundSession {
+   pub selection: SessionSelection,
+   pub transport: SessionId,
 }
 
 impl Session {
@@ -417,7 +433,8 @@ pub enum Account<'a> {
 /// Discord's sessions by credential, most recently used last.
 #[derive(Default)]
 struct Sessions {
-   list: Vec<Session>,
+   list:    Vec<Session>,
+   last_id: u64,
 }
 
 impl Sessions {
@@ -427,16 +444,28 @@ impl Sessions {
       let Some(credential) = authorization(&headers) else {
          return false;
       };
-      if let Some(at) = self
+      let existing = self
          .list
          .iter()
-         .position(|session| session.authorization() == Some(credential))
-      {
+         .position(|session| session.authorization() == Some(credential));
+      let id = existing
+         .map(|at| &self.list[at])
+         .filter(|session| session.base == base)
+         .map(|session| session.id);
+      let id = if let Some(id) = id {
+         id
+      } else {
+         let Some(next) = self.last_id.checked_add(1) else { return false; };
+         self.last_id = next;
+         SessionId(next)
+      };
+      if let Some(at) = existing {
          self.list.remove(at);
       } else if self.list.len() >= MAX_SESSIONS {
          self.list.remove(0);
       }
       self.list.push(Session {
+         id,
          base: base.to_owned(),
          headers,
       });
@@ -459,6 +488,14 @@ impl Sessions {
                .find(|session| session.authorization().is_some_and(holds))
          },
       }
+   }
+
+   #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+   fn unique_held(&self, holds: &dyn Fn(&str) -> bool) -> Option<&Session> {
+      let mut matches = self.list.iter().filter(|session| session.authorization().is_some_and(holds));
+      let selected = matches.next()?;
+      if matches.next().is_some() { return None; }
+      Some(selected)
    }
 }
 
@@ -728,6 +765,7 @@ pub fn session_request(
    let Session {
       base,
       headers: mut merged,
+      ..
    } = SESSIONS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -741,6 +779,30 @@ pub fn session_request(
    });
    merged.extend(headers);
    Ok((format!("{base}{path}"), merged))
+}
+
+/// Selects only a unique session matched to the given account by the platform.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[must_use]
+pub fn held_session_id(holds: &dyn Fn(&str) -> bool) -> Option<SessionId> {
+   let sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+   sessions.unique_held(holds).map(|session| session.id)
+}
+
+/// Prepares a request with the exact selected session and without guest-supplied headers.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn held_session_request(
+   id: SessionId,
+   holds: &dyn Fn(&str) -> bool,
+   path: &str,
+) -> Result<(String, Vec<(String, String)>), DiscordError> {
+   if !path.starts_with('/') {
+      return Err(DiscordError::Path { path: path.to_owned() });
+   }
+   let sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+   let session = sessions.unique_held(holds).filter(|session| session.id == id)
+      .ok_or(DiscordError::NoSession)?;
+   Ok((format!("{}{path}", session.base), session.headers.clone()))
 }
 
 /// What [`authorize`] asks Discord for.
@@ -943,6 +1005,24 @@ mod tests {
          Some("b-1")
       );
       assert_eq!(credential(sessions.of(Account::Latest)), Some("b-1"));
+   }
+
+   #[test]
+   fn strict_session_ids_survive_requests_and_fail_closed_when_ownership_is_ambiguous() {
+      let sessions = sessions(&["a-1", "b-1"]);
+      let mut sessions = sessions.lock().unwrap();
+      let first = |credential: &str| credential == "a-1";
+      let id = sessions.unique_held(&first).unwrap().id;
+      assert!(sessions.record(BASE, headers("a-1")));
+      assert_eq!(sessions.unique_held(&first).unwrap().id, id);
+      assert!(sessions.unique_held(&|_| false).is_none());
+      assert!(sessions.record(BASE, headers("a-2")));
+      let both = |credential: &str| credential.starts_with("a-");
+      assert!(sessions.unique_held(&both).is_none());
+      let refreshed = |credential: &str| credential == "a-2";
+      assert_ne!(sessions.unique_held(&refreshed).unwrap().id, id);
+      assert!(sessions.record("https://discord.com/api/v10", headers("a-1")));
+      assert_ne!(sessions.unique_held(&first).unwrap().id, id);
    }
 
    #[test]

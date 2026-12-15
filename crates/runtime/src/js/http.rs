@@ -228,6 +228,8 @@ pub fn discord_object<'js>(
 ) -> rquickjs::Result<Object<'js>> {
    let object = Object::new(ctx.clone())?;
    add_discord_hooks(ctx, plugin, &object, permissions)?;
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   super::favorite_gifs::add(ctx, plugin, &object, permissions)?;
    let granted = Arc::clone(permissions);
    let owner = plugin.to_owned();
    object.set(
@@ -268,6 +270,17 @@ pub fn discord_object<'js>(
          in_background(&ctx, &owner, move || {
             Settlement::Json(store::database(&files).and_then(|db| store::meta(&db, "me")))
          })
+      })?,
+   )?;
+   let granted = Arc::clone(permissions);
+   object.set(
+      "foregroundUser",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+         allow(&ctx, &granted, "GET", "/users/@me")?;
+         match crate::account::foreground_user() {
+            Some(id) => Ok(rquickjs::String::from_str(ctx, &id.to_string())?.into_value()),
+            None => Ok(Value::new_null(ctx)),
+         }
       })?,
    )?;
    let granted = Arc::clone(permissions);
@@ -315,4 +328,31 @@ pub fn discord_object<'js>(
       )?;
    }
    Ok(object)
+}
+
+#[cfg(test)]
+mod tests {
+   use rquickjs::{
+      Context,
+      Runtime,
+   };
+
+   use super::*;
+
+   #[test]
+   fn foreground_user_needs_discord_read_and_is_null_without_a_session() {
+      let runtime = Runtime::new().unwrap();
+      let context = Context::full(&runtime).unwrap();
+      context.with(|ctx| {
+         let read = Arc::new("// @permissions discord-read".parse::<Permissions>().unwrap());
+         let readable = discord_object(&ctx, "test-reader", &read).unwrap();
+         let foreground: Function<'_> = readable.get("foregroundUser").unwrap();
+         assert!(foreground.call::<_, Value<'_>>(()).unwrap().is_null());
+
+         let denied = Arc::new(Permissions::Declared(Default::default()));
+         let restricted = discord_object(&ctx, "test-restricted", &denied).unwrap();
+         let foreground: Function<'_> = restricted.get("foregroundUser").unwrap();
+         assert!(matches!(foreground.call::<_, Value<'_>>(()), Err(rquickjs::Error::Exception)));
+      });
+   }
 }

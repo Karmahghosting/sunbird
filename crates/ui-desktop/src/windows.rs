@@ -1,5 +1,6 @@
 use std::{
-   ffi::c_void,
+   ffi::{OsString, c_void},
+   os::windows::ffi::OsStringExt,
    path::{
       Path,
       PathBuf,
@@ -299,12 +300,17 @@ struct OpenFileNameW {
 #[link(name = "comdlg32")]
 unsafe extern "system" {
    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+   fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+   fn CommDlgExtendedError() -> u32;
 }
 
 const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
 const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
 const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
+const OFN_NOTESTFILECREATE: u32 = 0x0001_0000;
 const OFN_EXPLORER: u32 = 0x0008_0000;
+const OFN_NODEREFERENCELINKS: u32 = 0x0010_0000;
 
 fn wide(text: &str) -> Vec<u16> {
    text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -809,16 +815,143 @@ fn shell_execute(target: &str) -> Result<(), Error> {
 fn pick_path(pick: &Pick) -> Option<PathBuf> {
    let mut file_buf = vec![0u16; 32_768];
    let patterns = pick.patterns();
-   let filter: Vec<u16> = format!(
-      "{} ({})\0{}\0All Files (*.*)\0*.*\0\0",
-      pick.label,
-      patterns.join(", "),
-      patterns.join(";"),
-   )
+   let filter = if patterns.is_empty() {
+      format!("{}\0*.*\0\0", pick.label)
+   } else {
+      format!(
+         "{} ({})\0{}\0All Files (*.*)\0*.*\0\0",
+         pick.label,
+         patterns.join(", "),
+         patterns.join(";"),
+      )
+   }
    .encode_utf16()
-   .collect();
+   .collect::<Vec<_>>();
    let title = wide(pick.title);
    let def_ext = wide(pick.extensions.first().copied().unwrap_or_default());
+   file_dialog(&mut file_buf, &filter, &title, Some(&def_ext), FileDialog::Open)
+      .ok()
+      .flatten()
+}
+
+/// Shows a Windows Save dialog. Selecting a path never creates or opens a file.
+pub fn pick_save_path(title: &str, filename: &str) -> Result<Option<PathBuf>, Error> {
+   let mut buffer = wide(filename);
+   if filename.is_empty() || filename.contains('\0') || buffer.len() > 32_768 || title.contains('\0') {
+      return Err(Error::Platform {
+         message: "Invalid file save dialog options".to_owned(),
+      });
+   }
+   buffer.resize(32_768, 0);
+   file_dialog(
+      &mut buffer,
+      &wide("All Files (*.*)\0*.*\0"),
+      &wide(title),
+      None,
+      FileDialog::Save,
+   )
+}
+
+/// Shows one Windows open dialog for a group of selected files.
+pub fn pick_open_paths(title: &str, max_files: usize) -> Result<Option<Vec<PathBuf>>, Error> {
+   let mut buffer = vec![0u16; 32_768];
+   if title.is_empty() || title.contains('\0') || max_files == 0 {
+      return Err(Error::Platform { message: "Invalid file open dialog options".to_owned() });
+   }
+   if !show_file_dialog(
+      &mut buffer, &wide("All Files (*.*)\0*.*\0"), &wide(title), None, FileDialog::OpenMultiple,
+   )? {
+      return Ok(None);
+   }
+   decode_open_paths(&buffer, max_files)
+      .map(Some)
+      .ok_or_else(|| Error::Platform { message: "Choose only the requested number of files".to_owned() })
+}
+
+fn decode_open_paths(buffer: &[u16], max_files: usize) -> Option<Vec<PathBuf>> {
+   let end = buffer.windows(2).position(|pair| pair == [0, 0])?;
+   let mut parts = buffer[..end].split(|&unit| unit == 0).peekable();
+   let first = PathBuf::from(OsString::from_wide(parts.next()?));
+   if !first.is_absolute() {
+      return None;
+   }
+   if parts.peek().is_none() {
+      return (max_files != 0).then_some(vec![first]);
+   }
+   let mut paths = Vec::new();
+   for part in parts {
+      let name = OsString::from_wide(part);
+      let mut components = Path::new(&name).components();
+      if paths.len() == max_files
+         || !matches!(components.next(), Some(std::path::Component::Normal(part)) if part == name)
+         || components.next().is_some()
+      {
+         return None;
+      }
+      paths.push(first.join(name));
+   }
+   Some(paths)
+}
+
+#[cfg(test)]
+mod open_paths_tests {
+   use super::{PathBuf, decode_open_paths};
+
+   #[test]
+   fn reads_both_windows_result_formats_with_names_in_order() {
+      let single: Vec<u16> = "C:\\Images\\Pikachu.png\0\0".encode_utf16().collect();
+      assert_eq!(decode_open_paths(&single, 1), Some(vec![PathBuf::from(r"C:\Images\Pikachu.png")]));
+      let group: Vec<u16> = "C:\\Images\0étoile.png\0bleu.webp\0\0".encode_utf16().collect();
+      assert_eq!(decode_open_paths(&group, 2), Some(vec![
+         PathBuf::from(r"C:\Images\étoile.png"), PathBuf::from(r"C:\Images\bleu.webp"),
+      ]));
+      assert_eq!(decode_open_paths(&group, 1), None);
+   }
+
+   #[test]
+   fn rejects_unterminated_paths_and_nested_or_absolute_group_members() {
+      for input in [
+         "C:\\Images\\foo.txt\0", "local.txt\0\0", "C:\\Images\0..\\foo.txt\0\0",
+         "C:\\Images\0D:\\foo.txt\0\0", "C:\\Images\0dir\\foo.txt\0\0",
+      ] {
+         assert_eq!(decode_open_paths(&input.encode_utf16().collect::<Vec<_>>(), 3), None);
+      }
+   }
+}
+
+#[derive(Clone, Copy)]
+enum FileDialog {
+   Open,
+   OpenMultiple,
+   Save,
+}
+
+fn file_dialog(
+   file_buf: &mut [u16],
+   filter: &[u16],
+   title: &[u16],
+   def_ext: Option<&[u16]>,
+   dialog: FileDialog,
+) -> Result<Option<PathBuf>, Error> {
+   if !show_file_dialog(file_buf, filter, title, def_ext, dialog)? {
+      return Ok(None);
+   }
+   let nul = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+   Ok(Some(PathBuf::from(OsString::from_wide(&file_buf[..nul]))))
+}
+
+fn show_file_dialog(
+   file_buf: &mut [u16],
+   filter: &[u16],
+   title: &[u16],
+   def_ext: Option<&[u16]>,
+   dialog: FileDialog,
+) -> Result<bool, Error> {
+   let flags = match dialog {
+      FileDialog::Open => OFN_FILEMUSTEXIST,
+      FileDialog::OpenMultiple => OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_NODEREFERENCELINKS,
+      FileDialog::Save => OFN_NOTESTFILECREATE | OFN_NODEREFERENCELINKS,
+   };
    #[expect(
       clippy::cast_possible_truncation,
       reason = "OPENFILENAMEW is 152 bytes"
@@ -837,10 +970,10 @@ fn pick_path(pick: &Pick) -> Option<PathBuf> {
       n_max_file_title:    0,
       lpstr_initial_dir:   ptr::null(),
       lpstr_title:         title.as_ptr(),
-      flags:               OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+      flags:               OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | flags,
       n_file_offset:       0,
       n_file_extension:    0,
-      lpstr_def_ext:       def_ext.as_ptr(),
+      lpstr_def_ext:       def_ext.map_or(ptr::null(), <[u16]>::as_ptr),
       l_cust_data:         0,
       lpfn_hook:           ptr::null(),
       lp_template_name:    ptr::null(),
@@ -848,16 +981,23 @@ fn pick_path(pick: &Pick) -> Option<PathBuf> {
       dw_reserved:         0,
       flags_ex:            0,
    };
-   // SAFETY: all pointers in `ofn` stay valid for the duration of the modal
-   // `GetOpenFileNameW` call.
-   if unsafe { GetOpenFileNameW(&raw mut ofn) } == 0 {
-      return None;
+   // SAFETY: all pointers in ofn refer to live, terminated buffers for the dialog's duration.
+   let selected = unsafe {
+      match dialog {
+         FileDialog::Open | FileDialog::OpenMultiple => GetOpenFileNameW(&raw mut ofn),
+         FileDialog::Save => GetSaveFileNameW(&raw mut ofn),
+      }
+   };
+   if selected == 0 {
+      // SAFETY: queries only the last common dialog call on this thread.
+      if unsafe { CommDlgExtendedError() } == 0 {
+         return Ok(false);
+      }
+      return Err(Error::Platform {
+         message: "Windows could not show the file dialog".to_owned(),
+      });
    }
-   let nul = file_buf
-      .iter()
-      .position(|&c| c == 0)
-      .unwrap_or(file_buf.len());
-   Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..nul])))
+   Ok(true)
 }
 
 /// `MB_SETFOREGROUND | MB_TOPMOST`, so a box opened from a worker thread

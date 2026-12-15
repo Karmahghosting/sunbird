@@ -5,6 +5,14 @@ use base64::{
    engine::general_purpose::STANDARD,
 };
 
+use crate::{
+   discord::DiscordError,
+   fetch::Response,
+};
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::discord::ForegroundSession;
+
 /// A GIF in the signed-in account's favorites.
 #[derive(Debug)]
 pub struct FavoriteGif {
@@ -15,6 +23,19 @@ pub struct FavoriteGif {
    pub width:  u32,
    pub height: u32,
    order:      u32,
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+impl FavoriteGif {
+   pub(crate) fn fixture(name: &str, width: u32) -> Self {
+      Self {
+         url: format!("https://example.invalid/{name}"),
+         src: format!("https://example.invalid/{name}.gif"),
+         width,
+         height: 24,
+         order: 0,
+      }
+   }
 }
 
 #[derive(Debug, flub::Error)]
@@ -29,6 +50,8 @@ pub enum FavoritesError {
 
 /// `GET /users/@me/settings-proto/2`, the `FrecencyUserSettings` protobuf in
 /// base64.
+const FAVORITES_PATH: &str = "/users/@me/settings-proto/2";
+
 #[derive(serde::Deserialize)]
 struct Settings {
    settings: String,
@@ -38,14 +61,25 @@ struct Settings {
 /// Discord's API answers with what a star in the picker saved a moment ago.
 pub fn favorite_gifs() -> Result<Vec<FavoriteGif>, FavoritesError> {
    let platform = crate::platform().ok_or(FavoritesError::NoSession)?;
-   let response = platform
-      .discord("GET", "/users/@me/settings-proto/2", Vec::new(), Vec::new())
-      .map_err(|err| {
-         match err {
-            crate::discord::DiscordError::NoSession => FavoritesError::NoSession,
-            _ => FavoritesError::Network,
-         }
-      })?;
+   read_response(platform.discord("GET", FAVORITES_PATH, Vec::new(), Vec::new()))
+}
+
+/// The same native favorites read, pinned to a verified foreground session.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn favorite_gifs_for_session(
+   session: &ForegroundSession,
+) -> Result<Vec<FavoriteGif>, FavoritesError> {
+   let platform = crate::platform().ok_or(FavoritesError::NoSession)?;
+   read_response(platform.discord_read_for_session(session, FAVORITES_PATH))
+}
+
+fn read_response(response: Result<Response, DiscordError>) -> Result<Vec<FavoriteGif>, FavoritesError> {
+   let response = response.map_err(|error| {
+      match error {
+         DiscordError::NoSession => FavoritesError::NoSession,
+         _ => FavoritesError::Network,
+      }
+   })?;
    if !(200..300).contains(&response.status) {
       return Err(FavoritesError::Network);
    }

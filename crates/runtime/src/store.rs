@@ -15,6 +15,7 @@ use std::{
       Mutex,
       PoisonError,
    },
+   time::SystemTime,
 };
 
 #[cfg(feature = "sqlite")]
@@ -144,35 +145,13 @@ pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
 #[must_use]
 pub fn front_account(files: &Path) -> Option<String> {
    #[derive(serde::Deserialize)]
-   struct Session {
-      user_id: String,
-   }
-
-   #[derive(serde::Deserialize)]
    struct Prefs {
       #[serde(rename = "desktop.main_account")]
       main_account: Option<String>,
    }
 
-   let roaming = env::var_os("LIBDISCORD_ROAMING_DIR")
-      .filter(|dir| !dir.is_empty())
-      .map(PathBuf::from)
-      .or_else(|| {
-         cfg!(windows)
-            .then(|| env::var_os("APPDATA"))
-            .flatten()
-            .filter(|dir| !dir.is_empty())
-            .map(|dir| PathBuf::from(dir).join("DiscordPhoenix"))
-      });
-   let session = [Some(files.to_path_buf()), roaming]
-      .into_iter()
-      .flatten()
-      .filter_map(|dir| {
-         let path = dir.join("session.json");
-         let written = fs::metadata(&path).ok()?.modified().ok()?;
-         let session = serde_json::from_slice::<Session>(&fs::read(&path).ok()?).ok()?;
-         Some((written, session.user_id))
-      })
+   let session = session_paths(files, true)
+      .filter_map(|path| Some((fs::metadata(&path).ok()?.modified().ok()?, session_user(&path)?)))
       .max()
       .map(|(_, id)| id);
    let main = || {
@@ -185,6 +164,124 @@ pub fn front_account(files: &Path) -> Option<String> {
    session
       .or_else(main)
       .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn session_paths(files: &Path, use_default_roaming: bool) -> impl Iterator<Item = PathBuf> {
+   let roaming = env::var_os("LIBDISCORD_ROAMING_DIR")
+      .filter(|dir| !dir.is_empty())
+      .map(PathBuf::from)
+      .or_else(|| {
+         (cfg!(windows) && use_default_roaming)
+            .then(|| env::var_os("APPDATA"))
+            .flatten()
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| PathBuf::from(dir).join("DiscordPhoenix"))
+      });
+   [Some(files.to_path_buf()), roaming]
+      .into_iter()
+      .flatten()
+      .map(|dir| dir.join("session.json"))
+}
+
+fn session_user(path: &Path) -> Option<String> {
+   #[derive(serde::Deserialize)]
+   struct Session {
+      user_id: String,
+   }
+
+   let session = serde_json::from_slice::<Session>(&fs::read(path).ok()?).ok()?;
+   Some(session.user_id)
+}
+
+/// The user identified by Desktop's newest session record.
+#[must_use]
+pub fn session_account(files: &Path) -> Option<u64> {
+   session_selection(files).map(|selection| selection.account)
+}
+
+/// The selected account and the version of the process's foreground session record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionSelection {
+   pub account: u64,
+   records:     Vec<SessionRecord>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SessionRecord {
+   path:     PathBuf,
+   modified: SystemTime,
+   created:  Option<SystemTime>,
+   length:   u64,
+}
+
+impl SessionRecord {
+   fn same_file_version(&self, metadata: &fs::Metadata) -> bool {
+      metadata.modified().ok() == Some(self.modified)
+         && metadata.created().ok() == self.created
+         && metadata.len() == self.length
+   }
+}
+
+/// Captures the same evidence used for the foreground user and also identifies the selection.
+#[must_use]
+pub fn session_selection(files: &Path) -> Option<SessionSelection> {
+   let local = env::var_os("LOCALAPPDATA")
+      .filter(|dir| !dir.is_empty())
+      .map(PathBuf::from);
+   // The default roaming directory is shared by the Windows installs. Only
+   // the legacy data layout pairs it with this client without an explicit override.
+   newest_session(session_paths(files, uses_default_session_dir(files, local.as_deref())))
+}
+
+fn uses_default_session_dir(files: &Path, local: Option<&Path>) -> bool {
+   local.is_some_and(|root| files == root.join("DiscordPhoenix"))
+}
+
+fn newest_session(paths: impl Iterator<Item = PathBuf>) -> Option<SessionSelection> {
+   let mut newest = None;
+   let mut records = Vec::new();
+   for path in paths {
+      let metadata = match fs::metadata(&path) {
+         Ok(metadata) => metadata,
+         Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+         Err(_) => return None,
+      };
+      let written = metadata.modified().ok()?;
+      if newest.is_some_and(|(previous, _)| written < previous) {
+         continue;
+      }
+      let record = SessionRecord {
+         path,
+         modified: written,
+         created: metadata.created().ok(),
+         length: metadata.len(),
+      };
+      let user = session_user(&record.path).and_then(|id| {
+         if !record.same_file_version(&fs::metadata(&record.path).ok()?) {
+            return None;
+         }
+         let value = id.parse::<u64>().ok()?;
+         (value != 0 && value.to_string() == id).then_some(value)
+      });
+      newest = match newest {
+         // A damaged newest record or an ambiguous tie cannot authorize an older account.
+         Some((previous, account)) if previous == written => {
+            Some((written, user.filter(|_| user == account)))
+         },
+         _ => {
+            records.clear();
+            Some((written, user))
+         },
+      };
+      records.push(record);
+   }
+   let account = newest?.1?;
+   if !records.iter().all(|record| {
+      fs::metadata(&record.path).is_ok_and(|metadata| record.same_file_version(&metadata))
+   }) {
+      return None;
+   }
+   Some(SessionSelection { account, records })
 }
 
 /// The JSON in row `key` of Phoenix's `meta` table, like `me` or `selected`.
@@ -355,6 +452,59 @@ mod tests {
    };
 
    use super::*;
+
+   #[test]
+   fn foreground_session_uses_only_an_unambiguous_latest_record() {
+      let root = env::temp_dir().join(format!("sunbird-foreground-session-{}", std::process::id()));
+      fs::create_dir(&root).unwrap();
+      let first = root.join("first.json");
+      let second = root.join("second.json");
+      let selection = || newest_session([first.clone(), second.clone()].into_iter());
+      let check = || selection().map(|value| value.account);
+      let time = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+      let write = |path: &Path, text: &str, time| {
+         fs::write(path, text).unwrap();
+         fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+      };
+      assert_eq!(check(), None);
+      write(&first, r#"{"user_id":"120"}"#, time);
+      assert_eq!(check(), Some(120));
+      write(&second, r#"{"user_id":"340"}"#, time);
+      assert_eq!(check(), None);
+      write(&second, r#"{"user_id":"120"}"#, time);
+      assert_eq!(check(), Some(120));
+      let initial = selection().unwrap();
+      assert_eq!(selection().as_ref(), Some(&initial));
+      let later = time + Duration::from_secs(1);
+      for malformed in ["{", r#"{"user_id":"0"}"#, r#"{"user_id":"0340"}"#, r#"{"user_id":340}"#] {
+         write(&second, malformed, later);
+         assert_eq!(check(), None);
+      }
+      write(&second, r#"{"user_id":"340"}"#, later);
+      assert_eq!(check(), Some(340));
+      write(&second, r#"{"user_id":"120"}"#, later + Duration::from_secs(1));
+      let reselected = selection().unwrap();
+      assert_eq!(reselected.account, initial.account);
+      assert_ne!(reselected, initial);
+      write(&second, r#"{"user_id":"120"}"#, later + Duration::from_secs(2));
+      assert_ne!(selection().unwrap(), reselected);
+      fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[test]
+   fn default_roaming_does_not_override_an_official_channel_data_folder() {
+      let local = Path::new("local");
+      assert!(uses_default_session_dir(&local.join("DiscordPhoenix"), Some(local)));
+      for channel in ["Discord", "DiscordPTB", "DiscordCanary"] {
+         assert!(!uses_default_session_dir(&local.join(channel).join("phoenix"), Some(local)));
+      }
+      assert!(!uses_default_session_dir(&local.join("DiscordPhoenix"), None));
+   }
 
    #[test]
    fn database_prefers_the_account_in_front() {

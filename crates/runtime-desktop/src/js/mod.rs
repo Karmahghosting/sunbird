@@ -3,9 +3,16 @@
 
 pub mod commands;
 pub mod fonts;
+mod gif_actions;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod local_file;
 pub mod native;
 pub mod themes;
 pub mod ui;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod scoped_pages;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod window_caption;
 
 use std::{
    cell::RefCell,
@@ -27,6 +34,7 @@ use crate::{
    holds,
    js::{
       commands::Registered,
+      gif_actions::DesktopGifAction,
       ui::{
          DesktopAccessory,
          DesktopAction,
@@ -110,6 +118,8 @@ pub struct Desktop<'js> {
    pub channels:         RefCell<Vec<DesktopMember<'js>>>,
    /// `phoenix.ui.addMessageAction` callbacks.
    pub actions:          RefCell<Vec<DesktopAction<'js>>>,
+   /// `phoenix.ui.addGifAction` callbacks and native menu registrations.
+   pub gif_actions:      RefCell<Vec<DesktopGifAction<'js>>>,
    /// Active `phoenix.ui.openPage` button callbacks, keyed by button ID.
    pub page_buttons:     RefCell<HashMap<u64, (u64, String, Function<'js>)>>,
    /// The handler of a page's or floating panel's track, switch, field or
@@ -127,6 +137,10 @@ pub struct Desktop<'js> {
    pub floating_panels:  RefCell<HashMap<u64, PanelHandlers<'js>>>,
    /// The newest `phoenix.ui.openPage` page: a page replaces the one before.
    pub open_page:        RefCell<Option<OpenPage>>,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   scoped_pages:         RefCell<HashMap<u64, scoped_pages::ScopedPage<'js>>>,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   caption_owners:       RefCell<HashMap<String, std::sync::Arc<window_caption::Owner>>>,
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
    /// no picker presses to give them, only the unlock they turn on.
    pub emoji_pickers:    RefCell<Vec<(u64, String)>>,
@@ -166,6 +180,21 @@ unsafe impl<'js> JsLifetime<'js> for Desktop<'js> {
    type Changed<'to> = Desktop<'to>;
 }
 
+/// Closes pages owned by this plugin and releases their native controls.
+fn unload_pages(ctx: &Ctx<'_>, registry: &Desktop<'_>, name: &str) {
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   scoped_pages::unload(ctx, registry, name);
+   #[cfg(not(all(windows, target_arch = "x86_64")))]
+   let _ = ctx;
+   // An open ordinary page would show controls whose handlers are gone.
+   let page = registry.open_page.borrow_mut().take_if(|page| page.plugin == name);
+   if let Some(page) = page
+      && crate::modal::close_page(page.modal)
+   {
+      crate::modal::recycle_page_later(Some(page.page), &[]);
+   }
+}
+
 /// Drops the server tooltip lines `name` added, and repaints the tooltip on
 /// screen without them.
 fn unload_server_tooltips(registry: &Desktop<'_>, name: &str) {
@@ -179,7 +208,7 @@ fn unload_server_tooltips(registry: &Desktop<'_>, name: &str) {
 }
 
 /// Drops the accessories, member decorations, server tooltip lines, context
-/// menu actions, open page callbacks, banners, emoji pick handlers, hidden
+/// menu and GIF actions, open page callbacks, banners, emoji pick handlers, hidden
 /// counts, call idle holds, avatar viewer unlocks, sidebar collapses, forward
 /// stays, header, composer and server list buttons and shortcuts `name`
 /// registered and redraws Discord without them.
@@ -219,6 +248,8 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    }
    drop(actions);
 
+   registry.gif_actions.borrow_mut().retain(|entry| entry.plugin != name);
+
    registry
       .page_buttons
       .borrow_mut()
@@ -241,17 +272,9 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       .borrow_mut()
       .retain(|_, press| press.plugin != name);
    crate::floating_panels::close_owner(name);
-   // A page left open would show controls whose handlers are gone, and
-   // `close_page` also takes it out from under a dialog.
-   let page = registry
-      .open_page
-      .borrow_mut()
-      .take_if(|page| page.plugin == name);
-   if let Some(page) = page
-      && crate::modal::close_page(page.modal)
-   {
-      crate::modal::recycle_page_later(Some(page.page), &[]);
-   }
+   unload_pages(ctx, &registry, name);
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   window_caption::unload(&registry, name);
 
    let mut pickers = registry.emoji_pickers.borrow_mut();
    pickers.retain(|(_, plugin)| plugin != name);

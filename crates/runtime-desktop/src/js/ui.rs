@@ -210,6 +210,97 @@ fn web_image(ctx: &Ctx<'_>, plugin: &str, uri: &str) -> bool {
    web && phoenix_runtime::js::image_allowed(ctx, plugin, uri)
 }
 
+fn page_image_url(url: &str) -> bool {
+   let Some(authority) = url.strip_prefix("https://").and_then(|rest| rest.split(['/', '?', '#']).next())
+   else {
+      return false;
+   };
+   url.len() <= 2048
+      && !authority.is_empty()
+      && !url.contains('\\')
+      && !url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+      && !authority.contains('@')
+      && url_host(url).is_some()
+}
+
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   reason = "exact positive pixel count bounded to 2048"
+)]
+fn page_image_dimension(section: &Object<'_>, key: &str) -> rquickjs::Result<Option<u16>> {
+   let number = section.get::<_, Value<'_>>(key)?.as_number();
+   Ok(number
+      .filter(|value| (1.0..=2048.0).contains(value) && value.fract() == 0.0)
+      .map(|value| value as u16))
+}
+
+fn page_image(
+   section: &Object<'_>,
+   title: Option<String>,
+   may_load: MayLoad<'_>,
+) -> rquickjs::Result<Option<ModalSection>> {
+   let (Some(url), Some(width), Some(height)) = (
+      section.get::<_, Option<String>>("url")?,
+      page_image_dimension(section, "width")?,
+      page_image_dimension(section, "height")?,
+   ) else {
+      return Ok(None);
+   };
+   if !page_image_url(&url) || !may_load(&url) {
+      return Ok(None);
+   }
+   Ok(Some(ModalSection::Image { title, url, width, height }))
+}
+
+#[cfg(test)]
+mod page_image_tests {
+   use rquickjs::{Context, Runtime};
+
+   use super::*;
+
+   #[test]
+   fn page_images_preserve_https_url_dimensions_and_title() {
+      let runtime = Runtime::new().unwrap();
+      Context::full(&runtime).unwrap().with(|ctx| {
+         let section = ctx
+            .eval::<Object<'_>, _>("({url:'https://gif.fxtwitter.com/tweet_video/example.webp', width:320, height:180})")
+            .unwrap();
+         let result = page_image(&section, Some("Aperçu".to_owned()), &|url| url.contains("fxtwitter.com")).unwrap();
+         assert!(matches!(result, Some(ModalSection::Image { title: Some(title), url, width: 320, height: 180 })
+            if title == "Aperçu" && url.ends_with("/example.webp")));
+         assert!(page_image(&section, None, NO_IMAGES).unwrap().is_none());
+      });
+   }
+
+   #[test]
+   fn page_images_reject_bad_bounds_and_noncanonical_sources() {
+      let runtime = Runtime::new().unwrap();
+      Context::full(&runtime).unwrap().with(|ctx| {
+         let section = Object::new(ctx).unwrap();
+         section.set("url", "https://cdn.discordapp.com/image.png").unwrap();
+         section.set("height", 120).unwrap();
+         for width in [-1.0, 0.0, 1.5, 2049.0, f64::NAN, f64::INFINITY] {
+            section.set("width", width).unwrap();
+            assert!(page_image(&section, None, &|_| true).unwrap().is_none());
+         }
+         section.set("width", 200).unwrap();
+         for url in [
+            "https:///image.png",
+            "https://name:secret@example.com/image.png",
+            "https://example.com/with space.png",
+            "https://example.com\\image.png",
+            "http://example.com/image.png",
+            "file:///image.png",
+            "res://image",
+         ] {
+            section.set("url", url).unwrap();
+            assert!(page_image(&section, None, &|_| true).unwrap().is_none());
+         }
+      });
+   }
+}
+
 /// What a render returned. Under message `message`, an object with `markup:
 /// true` has its text drawn as Discord markup.
 fn parse_rendered(
@@ -1129,28 +1220,47 @@ fn add_menu_action<'js>(
    add_action(ctx, plugin, options, kind, "addMenuAction")
 }
 
-static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
-static NEXT_BTN: AtomicU64 = AtomicU64::new(1);
+pub(super) static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
+pub(super) static NEXT_BTN: AtomicU64 = AtomicU64::new(1);
 /// Numbers each header a panel is handed, so a press queued against the row
 /// as it was cannot run the item that took that place since.
 static NEXT_HEADER: AtomicU64 = AtomicU64::new(1);
 /// Runs a page button's callback, with the submitted text for an input.
-fn invoke_page_button(button_id: u64, text: Option<String>) {
+pub(super) fn invoke_page_button(button_id: u64, text: Option<String>) {
    let Some(engine) = phoenix_runtime::engine() else {
       return;
    };
    engine.with(|ctx| {
-      let Some((plugin, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+      let Some((owner, plugin, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
          let map = registry.page_buttons.borrow();
-         let (_, plugin, func) = map.get(&button_id)?;
-         Some((plugin.clone(), func.clone()))
+         let (owner, plugin, func) = map.get(&button_id)?;
+         Some((*owner, plugin.clone(), func.clone()))
       }) else {
          return;
       };
+      let scoped = scoped_callback(&ctx, owner);
+      if scoped == Some(false) {
+         return;
+      }
       if let Err(err) = on_press.call::<_, Value<'_>>((text,)).catch(&ctx) {
-         log::error!("[{plugin}] openPage button onPress: {err}");
+         if scoped.is_some() {
+            log::error!("[{plugin}] openRevocablePage button callback failed");
+         } else {
+            log::error!("[{plugin}] openPage button onPress: {err}");
+         }
       }
    });
+}
+
+/// A scoped callback must also belong to the visible page and current session.
+fn scoped_callback(ctx: &Ctx<'_>, owner: u64) -> Option<bool> {
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   return super::scoped_pages::allowed(ctx, owner);
+   #[cfg(not(all(windows, target_arch = "x86_64")))]
+   {
+      let _ = (ctx, owner);
+      None
+   }
 }
 
 /// What a section reported, by the place it sits in its page.
@@ -1192,6 +1302,10 @@ fn invoke_page_control(owner: u64, section: usize, control: Control) {
       }) else {
          return;
       };
+      let scoped = scoped_callback(&ctx, owner);
+      if scoped == Some(false) {
+         return;
+      }
       let called = match control {
          Control::Track(low, _, shape) if !shape.range => handler.call::<_, Value<'_>>((low,)),
          Control::Track(low, high, _) => handler.call::<_, Value<'_>>((low, high)),
@@ -1200,7 +1314,11 @@ fn invoke_page_control(owner: u64, section: usize, control: Control) {
          Control::Picked(value, _) => handler.call::<_, Value<'_>>((value,)),
       };
       if let Err(err) = called.catch(&ctx) {
-         log::error!("[{plugin}] page section handler: {err}");
+         if scoped.is_some() {
+            log::error!("[{plugin}] openRevocablePage section callback failed");
+         } else {
+            log::error!("[{plugin}] page section handler: {err}");
+         }
       }
    });
 }
@@ -1241,7 +1359,7 @@ fn forget_page_callbacks(page_id: u64) {
 /// The same for a caller already inside a plugin's call: the engine is one
 /// lock, held by this thread, so taking it again would hang the call and
 /// every plugin callback behind it.
-fn drop_page_callbacks(ctx: &Ctx<'_>, page_id: u64) {
+pub(super) fn drop_page_callbacks(ctx: &Ctx<'_>, page_id: u64) {
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
       return;
    };
@@ -1383,13 +1501,13 @@ fn read_scale(sec: &Object<'_>) -> rquickjs::Result<Option<Scale>> {
 
 /// What a section's handler is staged as before it is registered: its place,
 /// its kind and the callback.
-type StagedControl<'js> = (usize, ControlKind, Function<'js>);
+pub(super) type StagedControl<'js> = (usize, ControlKind, Function<'js>);
 
 /// Registers the callbacks a fresh set of sections carries, dropping the set
 /// `owner` had before so a page that redraws does not pile up handlers. A
 /// section's handler is keyed by its place, which is what lets a drag or a
 /// keystroke keep reporting through the redraws it causes.
-fn register_sections<'js>(
+pub(super) fn register_sections<'js>(
    ctx: &Ctx<'js>,
    owner: u64,
    plugin: &str,
@@ -1416,27 +1534,46 @@ fn register_sections<'js>(
    }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PageOwner {
+   pub page: u64,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   pub scoped_modal: Option<u64>,
+}
+
+impl PageOwner {
+   const fn ordinary(page: u64) -> Self {
+      Self {
+         page,
+         #[cfg(all(windows, target_arch = "x86_64"))]
+         scoped_modal: None,
+      }
+   }
+}
+
 /// Parses the `sections` of a page or a floating panel, collecting the
 /// handlers everything in it carries so the caller can register them: a
 /// button's by its own id, everything else's by its place in the page.
 #[expect(clippy::too_many_lines, reason = "one arm per section kind")]
-fn page_sections<'js>(
+pub(super) fn page_sections<'js>(
    ctx: &Ctx<'js>,
    // Whose page it is, which says what it may draw an icon from.
    plugin: &str,
    options: &Object<'js>,
    // The page or floating panel the sections belong to, which keys the
    // handlers of the sections in it.
-   owner: u64,
+   view: PageOwner,
    new_buttons: &mut Vec<(u64, Function<'js>)>,
    new_controls: &mut Vec<StagedControl<'js>>,
    // Where each section sits and how wide it may grow, filled in step with
    // the sections so the renderer can read it by index.
    new_frames: &mut Vec<SectionFrame>,
 ) -> rquickjs::Result<Vec<ModalSection>> {
+   let owner = view.page;
    let sections_js = options.get::<_, Option<Array<'js>>>("sections")?;
 
    let mut sections = Vec::new();
+   let mut images = 0;
    if let Some(arr) = sections_js {
       // Read as values, so a getter that throws fails the update rather than
       // reading as a malformed entry and dropping a section.
@@ -1514,6 +1651,12 @@ fn page_sections<'js>(
                   title: sec_title,
                   text,
                });
+            },
+            "image" if images < 32 => {
+               if let Some(image) = page_image(&sec, sec_title, &|uri| web_image(ctx, plugin, uri))? {
+                  sections.push(image);
+                  images += 1;
+               }
             },
             "notice" => {
                sections.push(ModalSection::Notice {
@@ -1675,6 +1818,12 @@ fn page_sections<'js>(
                   }),
                });
             },
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            "input" if view.scoped_modal.is_some() => {
+               if let Some(modal) = view.scoped_modal {
+                  sections.push(super::scoped_pages::parse_input(ctx, &sec, sec_title, owner, modal, new_buttons)?);
+               }
+            },
             _ => {},
          }
          // A kind nothing matched added no section, and then nothing of its
@@ -1826,7 +1975,7 @@ fn open_floating_panel<'js>(
       ctx,
       plugin,
       options,
-      panel_id,
+      PageOwner::ordinary(panel_id),
       &mut new_buttons,
       &mut new_controls,
       &mut frames,
@@ -1889,7 +2038,7 @@ fn update_panel<'js>(
       ctx,
       plugin,
       options,
-      panel_id,
+      PageOwner::ordinary(panel_id),
       &mut new_buttons,
       &mut new_controls,
       &mut frames,
@@ -2108,7 +2257,7 @@ fn open_page<'js>(
       ctx,
       plugin,
       options,
-      page_id,
+      PageOwner::ordinary(page_id),
       &mut new_buttons,
       &mut new_controls,
       &mut frames,
@@ -3461,6 +3610,9 @@ pub fn desktop_patch_api<'js>(
 )]
 pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
    let ui = Object::new(ctx.clone())?;
+   if crate::modal::page_images_ready() {
+      ui.set("supportsPageImages", true)?;
+   }
    let toast_owner = plugin.to_owned();
    ui.set(
       "toast",
@@ -3492,6 +3644,8 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
             .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))
       })?,
    )?;
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   super::local_file::bind(ctx, &ui, plugin)?;
    let notify_owner = plugin.to_owned();
    ui.set(
       "notify",
@@ -3597,6 +3751,8 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       )?;
    }
 
+   super::gif_actions::bind(ctx, &ui, plugin)?;
+
    let page_owner = plugin.to_owned();
    ui.set(
       "openPage",
@@ -3604,6 +3760,11 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          open_page(&ctx, &page_owner, &options)
       })?,
    )?;
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   super::scoped_pages::bind(ctx, &ui, plugin)?;
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   super::window_caption::bind(ctx, &ui, plugin)?;
 
    let panel_owner = plugin.to_owned();
    ui.set(

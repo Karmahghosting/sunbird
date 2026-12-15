@@ -50,6 +50,8 @@ struct Queue {
    registrations: Vec<(Target, EntityId)>,
    pending:       HashSet<EntityId>,
    tasks:         Vec<Task>,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   window_tasks:  Vec<Box<dyn FnOnce() + Send>>,
    wake_pending:  bool,
 }
 
@@ -97,8 +99,16 @@ impl Queue {
       }
    }
 
+   fn has_pending(&self) -> bool {
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      if !self.window_tasks.is_empty() {
+         return true;
+      }
+      !self.pending.is_empty() || !self.tasks.is_empty()
+   }
+
    fn complete(&mut self) -> bool {
-      self.wake_pending = !self.pending.is_empty() || !self.tasks.is_empty();
+      self.wake_pending = self.has_pending();
       self.wake_pending
    }
 
@@ -317,12 +327,28 @@ pub fn with_app(task: Task) -> bool {
    mem::replace(&mut queue.wake_pending, true) || post(wake, &mut queue)
 }
 
+/// Runs native window work on GPUI's Windows thread, outside an App borrow.
+/// False means the work was dropped without running. The active caption
+/// lease reserves one additional place to restore its window on unloading.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn on_window_thread(cleanup: bool, task: impl FnOnce() + Send + 'static) -> bool {
+   let Some(wake) = WAKE.get() else { return false };
+   let mut queue = queue();
+   if queue.window_tasks.len() >= MAX_PENDING + usize::from(cleanup) {
+      return false;
+   }
+   queue.window_tasks.push(Box::new(task));
+   mem::replace(&mut queue.wake_pending, true) || post(wake, &mut queue)
+}
+
 fn post(wake: &transport::Wake, queue: &mut Queue) -> bool {
    if wake.post() {
       true
    } else {
       queue.pending.clear();
       queue.tasks.clear();
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      queue.window_tasks.clear();
       queue.wake_pending = false;
       false
    }
@@ -484,7 +510,7 @@ fn drain() {
 
    {
       let mut queue = queue();
-      if queue.pending.is_empty() && queue.tasks.is_empty() {
+      if !queue.has_pending() {
          queue.wake_pending = false;
          drop(queue);
          return;
@@ -506,6 +532,13 @@ fn drain() {
          let redraws = !batch.is_empty();
          let (dead, notified) = app.notify(batch);
          drop(app);
+         #[cfg(all(windows, target_arch = "x86_64"))]
+         {
+            let tasks = mem::take(&mut queue().window_tasks);
+            for task in tasks {
+               let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+            }
+         }
          let mut queue = queue();
          queue.prune(&dead);
          let post_failed = queue.complete() && !post(wake, &mut queue);
@@ -957,6 +990,16 @@ mod tests {
       assert_eq!(mem::take(&mut queue.pending), HashSet::from([entity(3)]));
       assert!(!queue.complete());
       assert!(matches!(queue.enqueue(&[KEY]), Enqueue::Post));
+   }
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   #[test]
+   fn native_work_keeps_its_wake_without_a_redraw_target() {
+      let mut queue = Queue::default();
+      queue.window_tasks.push(Box::new(|| {}));
+      assert!(queue.complete());
+      assert_eq!(mem::take(&mut queue.window_tasks).len(), 1);
+      assert!(!queue.complete());
    }
 
    #[test]

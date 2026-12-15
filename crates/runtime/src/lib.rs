@@ -757,7 +757,7 @@ pub fn wasm_menu_press(action: u64, child: Option<u32>, target: MenuTarget, id: 
    wasm::actions::menu_press(action, child, target, id);
 }
 
-/// Runs wasm GIF picker action `action` on `gif`.
+/// Runs the plugin's GIF picker action `action` on `gif`.
 pub fn wasm_gif_press(action: u64, gif: PickedGif) {
    wasm::actions::gif_press(action, gif);
 }

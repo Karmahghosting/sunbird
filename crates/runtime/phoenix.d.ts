@@ -1136,6 +1136,12 @@ declare namespace Phoenix {
     reload(): boolean;
     /// Returns the persisted quick-CSS overlay from `themes.json`.
     quickCss(): string;
+    /// On supported Windows x64 desktops, persists the overlay when its exact text equals expected
+    /// and the strict foreground account is still current. Supply expectedAccount to bind the write
+    /// to a particular account. The new CSS is limited to 256 KiB of UTF-8 with no NUL bytes.
+    /// Returns false on an overlay or account mismatch and throws on invalid input or save errors.
+    /// An empty string clears the overlay.
+    setQuickCss?(css: string, expected: string, expectedAccount?: string): boolean;
     clear(): void;
     /// Opens the themes folder in the file manager. Throws on phones, which have none.
     openThemesDir(): void;
@@ -1266,6 +1272,15 @@ declare namespace Phoenix {
 
   type ResponseHookResult = { status?: number; body?: string | object } | void;
 
+  interface FavoriteGif {
+    /// What a message sends to show the GIF.
+    url: string;
+    /// The media file the picker plays.
+    src: string;
+    width: number;
+    height: number;
+  }
+
   interface Discord {
     /// Opens Discord's own authorize screen for an OAuth2 application. Once the user taps
     /// Authorize, resolves to the redirect URL (`redirectUri?code=…`) for the plugin to fetch
@@ -1300,6 +1315,12 @@ declare namespace Phoenix {
     /// Toggles mute or deafen, or leaves the voice channel, the way Discord's own buttons do.
     /// Needs `discord-write`. Desktop on x86-64 and macOS only; rejects elsewhere.
     voice(action: "toggleMute" | "toggleDeafen" | "leave"): Promise<void>;
+    /// Reads the selected account ID from the foreground session, when known. Returns null
+    /// when the platform cannot identify the session. Requires discord-read.
+    foregroundUser(): string | null;
+    /// Reads the expected foreground account's GIF favorites in picker order.
+    /// Requires `discord-read` on Windows x64. Rejects if the account, session or grant changes.
+    favoriteGifsForAccount?(expectedAccount: string): Promise<FavoriteGif[]>;
     request(path: string, init?: FetchInit): Promise<FetchResponse>;
     get(path: string, init?: FetchInit): Promise<FetchResponse>;
     delete(path: string, init?: FetchInit): Promise<FetchResponse>;
@@ -1381,6 +1402,16 @@ declare namespace Phoenix {
     guildId?: string;
     /// The signed-in user's snowflake id, when available from Phoenix's cache.
     currentUserId: string | null;
+  }
+
+  /// The GIF a picker menu action was pressed on.
+  interface PickedGif {
+    /// What sending it posts, like a Tenor page.
+    url: string;
+    /// The animated picture the picker draws, when the platform saw it drawn.
+    src?: string;
+    width: number;
+    height: number;
   }
 
   type NodeMatch = string | { exact: string } | { prefix: string };
@@ -1624,6 +1655,9 @@ declare namespace Phoenix {
     ({ type: "code"; title?: string; text: string; monospace?: boolean; highlight?: boolean }
     | { type: "text"; title?: string; text: string }
     | { type: "buttons"; title?: string; buttons: PageButton[] }
+    /// An HTTPS image with integer dimensions from 1 to 2048 pixels. Off-Discord images need `http`.
+    /// Desktop only. Up to 32 images per page or panel. Check `ui.supportsPageImages`.
+    | { type: "image"; title?: string; url: string; width: number; height: number }
     /// A boxed note, red with `variant: "danger"`. Desktop only, like every kind below:
     /// mobile leaves out a kind it does not know.
     | { type: "notice"; title: string; text: string; variant?: "danger" }
@@ -1668,6 +1702,19 @@ declare namespace Phoenix {
         /// `low` never passes `high`, so the pair stays in order.
         onSlide(low: number, high: number): void;
       }));
+
+  type RevocablePageSection =
+    | PageSection
+    | {
+        type: "input";
+        title?: string;
+        /// A button opens one native text field. onSubmit runs only after confirmation.
+        label: string;
+        initial?: string;
+        /// Maximum length in UTF-16 code units, from 1 to 2048. Defaults to 256.
+        maxLength?: number;
+        onSubmit(text: string): void;
+      };
 
   interface PageHandle {
     close(): void;
@@ -1765,6 +1812,13 @@ declare namespace Phoenix {
   /// land a moment after the screen they belong to. Everything goes away when the plugin is
   /// turned off.
   interface Ui {
+    /// Present on desktop builds that support native image sections.
+    readonly supportsPageImages?: true;
+    /// Replaces the Discord suffix of this plugin's unique foreground Discord window on Windows.
+    /// Pass null to restore the suffix if the plugin still owns the change.
+    /// Returns false if the window or ownership cannot be verified.
+    /// Discord can later update its native caption; reapplying the same brand is safe.
+    setWindowCaptionBrand?(brand: string | null): Promise<boolean>;
     /// In the chat header, left of search. On Desktop Phoenix, in the channel toolbar after the
     /// member list button (where Discord shows one), with `label` as its tooltip and `icon` mapped
     /// to Mana's icon of that name (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.
@@ -1862,6 +1916,9 @@ declare namespace Phoenix {
       /// one entry per `children` row; anything else leaves them as registered.
       relabel?(ctx: MenuContext): (string | { label: string; icon?: Icon; danger?: boolean })[];
     }): Remover;
+    /// Adds a row to the context menu of a GIF in the desktop GIF picker.
+    /// Available on builds with the native menu. Requires a loaded plugin.
+    addGifAction?(options: { label: string; onPress(gif: PickedGif): void }): Remover;
     /// A section at the end of a profile's main tab.
     addProfileSection(options: {
       title: string;
@@ -1894,9 +1951,40 @@ declare namespace Phoenix {
       highlight?: boolean;
       options?: (string | { label: string; icon?: Icon; danger?: boolean })[];
     }): Promise<number>;
+    /// Opens a page for the current foreground desktop session. revoke() also removes
+    /// a covered or closing page. onClose runs once after a user dismissal while that
+    /// session and plugin remain current.
+    openRevocablePage?(options: {
+      title: string;
+      sections: RevocablePageSection[];
+      onClose?(): void;
+    }): PageHandle & { revoke(): void };
+    /// Present on Windows x86-64 when a revocable page can accept "input" sections.
+    readonly supportsRevocablePageInput?: true;
+    /// Present on Windows x86-64 when a revocable page can notify onClose.
+    readonly supportsRevocablePageOnClose?: true;
     /// Pushes a full-screen native Phoenix page onto the active navigator with a header,
     /// working Back button/gesture, scrollable syntax-highlighted code sections, and action buttons.
     openPage(options: { title: string; sections: PageSection[] }): PageHandle;
+    /// Opens a native dialog for one regular local file and returns its bytes without its path.
+    /// maxBytes must be an integer from 1 to 8 MiB. Cancelling or changing the foreground
+    /// session resolves to null. Read errors reject. Unloading the plugin discards the result.
+    /// Present on Windows x86-64 Desktop.
+    chooseLocalFile?(options: { maxBytes: number }): Promise<Uint8Array | null>;
+    /// Asks the user to select files in one Windows x64 dialog.
+    /// The total byte budget is 1 byte to 8 MiB and maxFiles is 1 to 16.
+    /// Returns only base file names and bytes. Cancellation or a foreground session change
+    /// resolves to null. A failed read rejects the whole selection.
+    chooseLocalFiles?(options: { maxBytes: number; maxFiles: number }): Promise<
+      { filename: string; data: Uint8Array }[] | null
+    >;
+    /// Asks the user where to save up to 8 MiB from this plugin on Windows x64.
+    /// The suggestion must be a plain name of at most 128 UTF-16 code units.
+    /// The result never includes the path. An existing file is never overwritten.
+    /// A foreground session change before completion cancels the save. Afterward it can hide its outcome.
+    offerFileDownload?(file: { filename: string; data: Uint8Array }): Promise<
+      "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed"
+    >;
     /// Shows a floating panel over Discord's window, drawn from the same sections as
     /// `openPage`, dragged by its header. Desktop only; it closes with its plugin. `x` and
     /// `y` place its top-left corner as `move` does, so a corner saved from `onMove` can be

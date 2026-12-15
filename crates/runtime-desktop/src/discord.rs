@@ -58,6 +58,19 @@ use phoenix_runtime::{
 use phoenix_sigs::locate::http;
 use serde::Deserialize;
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+use phoenix_runtime::{
+   discord::{
+      ForegroundSession,
+      held_session_id,
+      held_session_request,
+   },
+   store::{
+      SessionSelection,
+      session_selection,
+   },
+};
+
 mod outgoing;
 
 use crate::{
@@ -1725,6 +1738,58 @@ pub fn send(
 ) -> Result<Response, DiscordError> {
    let (url, merged) = front_session(path, headers)?;
    outgoing::send(method, &url, merged, body)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn selected_account(account: u64) -> Option<SessionSelection> {
+   session_selection(&phoenix_runtime::state()?.files_dir())
+      .filter(|selection| selection.account == account)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn with_account_credentials<T>(
+   account: u64,
+   read: impl FnOnce(&dyn Fn(&str) -> bool) -> T,
+) -> Option<T> {
+   if !clients::kept() {
+      return None;
+   }
+   let held = clients::credentials_of(&account.to_string());
+   if held.is_empty() {
+      return None;
+   }
+   Some(read(&|candidate| held.iter().any(|own| own.as_slice() == candidate.as_bytes())))
+}
+
+/// Captures the published selection and only this account's known transport session.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn foreground_session(account: u64) -> Option<ForegroundSession> {
+   let selection = selected_account(account)?;
+   let transport = with_account_credentials(account, held_session_id)??;
+   if selected_account(account).as_ref() != Some(&selection) {
+      return None;
+   }
+   Some(ForegroundSession { selection, transport })
+}
+
+/// Dispatches a read through the selected account's exact transport session.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn read_for_session(scope: &ForegroundSession, path: &str) -> Result<Response, DiscordError> {
+   let account = scope.selection.account;
+   if selected_account(account).as_ref() != Some(&scope.selection) {
+      return Err(DiscordError::NoSession);
+   }
+   let (url, headers) = with_account_credentials(account, |holds| {
+      held_session_request(scope.transport, holds, path)
+   }).ok_or(DiscordError::NoSession)??;
+   if selected_account(account).as_ref() != Some(&scope.selection) {
+      return Err(DiscordError::NoSession);
+   }
+   let response = outgoing::send("GET", &url, headers, Vec::new())?;
+   if foreground_session(account).as_ref() != Some(scope) {
+      return Err(DiscordError::NoSession);
+   }
+   Ok(response)
 }
 
 /// The app an authorize GET describes.

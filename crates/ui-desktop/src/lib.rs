@@ -12,6 +12,7 @@
 #[cfg(windows)] mod webview;
 #[cfg(windows)] pub use webview::alt_gr_down;
 #[cfg(windows)] mod windows;
+#[cfg(windows)] pub use windows::{pick_open_paths, pick_save_path};
 
 use std::{
    path::PathBuf,

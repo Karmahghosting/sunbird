@@ -171,6 +171,11 @@ pub fn current_user() -> Option<u64> {
    crate::store::current_user(&crate::state()?.files_dir())
 }
 
+#[must_use]
+pub fn foreground_user() -> Option<u64> {
+   crate::platform()?.foreground_user()
+}
+
 /// Asks the platform who is in front again, at most once per [`GAP`], for
 /// paths that run often.
 pub fn nudge() {

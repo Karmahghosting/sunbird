@@ -42,5 +42,6 @@ pub use store::{
    load_config,
    read_contained_theme,
    save_config,
+   save_config_if,
    valid_theme_file,
 };

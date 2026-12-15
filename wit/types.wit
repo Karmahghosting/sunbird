@@ -25,7 +25,11 @@ interface host {
 
    running-on: func() -> platform;
    sunbird-version: func() -> string;
+   /// The signed-in user, with the local store as a fallback when the platform cannot name one.
    current-user: func() -> option<snowflake>;
+   /// The account named by the foreground session on Desktop. Returns none when the session
+   /// cannot be identified. Recheck it after awaiting before applying an account-specific action.
+   foreground-user: func() -> option<snowflake>;
    /// Milliseconds since the Unix epoch.
    now: func() -> u64;
    /// Seconds east of UTC that the device's local time is at `at`, in

@@ -137,6 +137,16 @@ pub fn load_config(path: &Path) -> ThemeConfig {
 /// Atomically writes `themes.json` via a same-directory temp file + sync +
 /// rename so a crash or concurrent launch cannot leave a truncated config.
 pub fn save_config(path: &Path, config: &ThemeConfig) -> io::Result<()> {
+   save_config_if(path, config, || true).map(|_| ())
+}
+
+/// Atomically replaces the config if `commit` is still true after preparing
+/// and syncing the temporary file. Returns false if the write was abandoned.
+pub fn save_config_if(
+   path: &Path,
+   config: &ThemeConfig,
+   commit: impl FnOnce() -> bool,
+) -> io::Result<bool> {
    use std::io::Write as _;
 
    if let Some(parent) = path.parent() {
@@ -165,11 +175,15 @@ pub fn save_config(path: &Path, config: &ThemeConfig) -> io::Result<()> {
       let _ = fs::remove_file(&tmp);
       return Err(err);
    }
+   if !commit() {
+      let _ = fs::remove_file(&tmp);
+      return Ok(false);
+   }
    if let Err(err) = fs::rename(&tmp, path) {
       let _ = fs::remove_file(&tmp);
       return Err(err);
    }
-   Ok(())
+   Ok(true)
 }
 
 /// Loads the active theme from `themes_dir` and layers `config.quick_css` on

@@ -52,6 +52,7 @@ use phoenix_themes::{
    load_config,
    read_contained_theme,
    save_config,
+   save_config_if,
    spec::LOWEST_BACKGROUND,
    valid_theme_file,
 };
@@ -877,9 +878,38 @@ pub fn restore_persisted() {
 ///
 /// While `themes.json` can't show, it only saves it.
 pub fn set_quick_css(css: &str) -> Result<(), String> {
+   write_quick_css(css, None, || true).map(|_| ())
+}
+
+/// Changes the persisted overlay only if it still contains the exact expected
+/// text and the initiating foreground account still owns the request.
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+pub fn set_quick_css_checked(
+   css: &str,
+   expected: &str,
+   still_current: impl Fn() -> bool,
+) -> Result<bool, String> {
+   const MAX_QUICK_CSS_BYTES: usize = 256 * 1024;
+   if css.len() > MAX_QUICK_CSS_BYTES || css.contains('\0') {
+      return Err("quick CSS must be at most 256 KiB and contain no NUL bytes".to_owned());
+   }
+   write_quick_css(css, Some(expected), still_current)
+}
+
+fn write_quick_css(
+   css: &str,
+   expected: Option<&str>,
+   still_current: impl Fn() -> bool,
+) -> Result<bool, String> {
    for _ in 0..3 {
+      if !still_current() {
+         return Ok(false);
+      }
       let (home, mut cfg) = {
          let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+         if expected.is_some_and(|text| text != state.config.quick_css) {
+            return Ok(false);
+         }
          let Some(home) = state.home.clone() else {
             return Err("sunbird home directory is not initialized".to_owned());
          };
@@ -893,7 +923,11 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
          .and_then(|file| file_stamp(&themes_dir, file));
       let cached = load_active_spec(&themes_dir, &cfg).and_then(|s| CachedSpec::from_spec(&s));
 
+      let turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+      if expected.is_some_and(|text| text != state.config.quick_css) || !still_current() {
+         return Ok(false);
+      }
       // New picks for the active theme would be lost under this resolution.
       let picks_moved = cfg
          .active
@@ -905,7 +939,14 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
       {
          continue;
       }
-      css.clone_into(&mut state.config.quick_css);
+      let mut next = state.config.clone();
+      css.clone_into(&mut next.quick_css);
+      let saved = save_config_if(&home.join("themes.json"), &next, &still_current)
+         .map_err(|err| format!("saving themes.json: {err}"))?;
+      if !saved {
+         return Ok(false);
+      }
+      state.config = next;
       let apply_now = if state.ephemeral_active || !saved_shown() {
          None
       } else {
@@ -919,15 +960,12 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
          Some((gen_id, watch))
       };
       drop(state);
+      drop(turn);
       if let Some((gen_id, watch)) = apply_now {
          publish_watch(gen_id, watch);
          request_apply();
       }
-      if let Err(err) = persist() {
-         log::warn!("mana theme: {err}");
-         return Err(err);
-      }
-      return Ok(());
+      return Ok(true);
    }
    log::warn!("mana theme: set_quick_css aborted after concurrent theme switches");
    Err("concurrent theme switch while saving quick CSS".to_owned())
@@ -1949,6 +1987,7 @@ pub(crate) mod tests {
       restore_persisted,
       set_css,
       set_quick_css,
+      set_quick_css_checked,
       set_theme_settings,
       show_saved,
       sync_radius_scale,
@@ -2269,6 +2308,122 @@ pub(crate) mod tests {
 
       reset_for_test();
       let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   #[test]
+   fn checked_quick_css_requires_an_exact_match_and_live_foreground() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-qcss-cas-{}", std::process::id()));
+      let config_path = tmp.join("themes.json");
+      let old = ":root { --radius-scale: 1.8; }";
+      let next = ":root { --radius-scale: 1.9; }";
+      let original = ThemeConfig {
+         quick_css: old.to_owned(),
+         settings:  [(
+            "other.theme.css".to_owned(),
+            Picked::from([("speed".to_owned(), serde_json::json!(4))]),
+         )]
+         .into(),
+         ..ThemeConfig::default()
+      };
+      save_config(&config_path, &original).expect("save initial overlay");
+      load_persisted(&tmp);
+
+      assert!(!set_quick_css_checked(next, &format!("{old}\n"), || true).expect("compare"));
+      assert!(set_quick_css_checked("\0", old, || true).is_err());
+      assert!(!set_quick_css_checked(next, "\0", || true).expect("compare"));
+      assert!(set_quick_css_checked(&"ç".repeat(131_073), old, || true).is_err());
+      assert!(!set_quick_css_checked(next, &"ç".repeat(131_073), || true).expect("compare"));
+
+      let steps = std::cell::Cell::new(0);
+      let still_current = || {
+         let step = steps.get();
+         steps.set(step + 1);
+         step < 2
+      };
+      assert!(
+         !set_quick_css_checked(next, old, still_current).expect("foreground lost before rename")
+      );
+      assert_eq!(steps.get(), 3);
+      assert_eq!(quick_css(), old);
+      assert_eq!(radius_scale(), Some(1.8));
+      assert_eq!(load_config(&config_path), original);
+      assert_eq!(std::fs::read_dir(&tmp).expect("list theme home").count(), 1);
+
+      assert!(set_quick_css_checked(next, old, || true).expect("write overlay"));
+      assert_eq!(quick_css(), next);
+      assert_eq!(radius_scale(), Some(1.9));
+      assert_eq!(
+         load_config(&config_path),
+         ThemeConfig { quick_css: next.to_owned(), ..original }
+      );
+      let legacy = format!("/* {} */", "ç".repeat(131_073));
+      set_quick_css(&legacy).expect("save an existing larger overlay through the desktop editor");
+      assert!(set_quick_css_checked(next, &legacy, || true).expect("replace the larger overlay"));
+      assert_eq!(quick_css(), next);
+      reset_for_test();
+      std::fs::remove_file(config_path).expect("remove test config");
+      std::fs::remove_dir(tmp).expect("remove test theme home");
+   }
+
+   #[test]
+   fn competing_checked_quick_css_writes_have_one_winner() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-qcss-race-{}", std::process::id()));
+      let config_path = tmp.join("themes.json");
+      let left = ":root { --radius-scale: 1.4; }";
+      let right = ":root { --radius-scale: 1.6; }";
+      load_persisted(&tmp);
+      let won = std::thread::scope(|scope| {
+         let first = scope.spawn(|| set_quick_css_checked(left, "", || true));
+         let second = scope.spawn(|| set_quick_css_checked(right, "", || true));
+         (
+            first.join().expect("join first writer").expect("first write"),
+            second.join().expect("join second writer").expect("second write"),
+         )
+      });
+      assert_ne!(won.0, won.1);
+      let (expected, scale) = if won.0 { (left, 1.4) } else { (right, 1.6) };
+      assert_eq!(quick_css(), expected);
+      assert_eq!(radius_scale(), Some(scale));
+      assert_eq!(load_config(&config_path).quick_css, expected);
+
+      reset_for_test();
+      std::fs::remove_file(config_path).expect("remove test config");
+      std::fs::remove_dir(tmp).expect("remove test theme home");
+   }
+
+   #[cfg(windows)]
+   #[test]
+   fn checked_quick_css_keeps_disk_and_screen_on_rename_failure() {
+      use std::os::windows::fs::OpenOptionsExt as _;
+
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-qcss-io-{}", std::process::id()));
+      let config_path = tmp.join("themes.json");
+      let old = ":root { --radius-scale: 1.25; }";
+      let next = ":root { --radius-scale: 1.6; }";
+      let original = ThemeConfig { quick_css: old.to_owned(), ..ThemeConfig::default() };
+      save_config(&config_path, &original).expect("save initial overlay");
+      load_persisted(&tmp);
+      let protected = std::fs::OpenOptions::new()
+         .read(true)
+         .share_mode(0)
+         .open(&config_path)
+         .expect("block replacement of the test config");
+      assert!(set_quick_css_checked(next, old, || true).is_err());
+      drop(protected);
+      assert_eq!(quick_css(), old);
+      assert_eq!(radius_scale(), Some(1.25));
+      assert_eq!(load_config(&config_path), original);
+      assert_eq!(std::fs::read_dir(&tmp).expect("list theme home").count(), 1);
+
+      reset_for_test();
+      std::fs::remove_file(config_path).expect("remove test config");
+      std::fs::remove_dir(tmp).expect("remove test theme home");
    }
 
    #[test]

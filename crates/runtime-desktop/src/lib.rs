@@ -898,6 +898,20 @@ impl Platform for Desktop {
       discord::send(method, path, headers, body)
    }
 
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_foreground_session(&self, account: u64) -> Option<phoenix_runtime::discord::ForegroundSession> {
+      discord::foreground_session(account)
+   }
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_read_for_session(
+      &self,
+      session: &phoenix_runtime::discord::ForegroundSession,
+      path: &str,
+   ) -> Result<Response, DiscordError> {
+      discord::read_for_session(session, path)
+   }
+
    fn authorize(&self, request: &Authorization) -> Result<String, DiscordError> {
       discord::authorize(request)
    }
@@ -931,6 +945,10 @@ impl Platform for Desktop {
       phoenix_runtime::store::front_account(&state.files_dir())
          .and_then(|id| id.parse().ok())
          .map_or(FrontAccount::Untracked, FrontAccount::User)
+   }
+
+   fn foreground_user(&self) -> Option<u64> {
+      phoenix_runtime::store::session_account(&phoenix_runtime::state()?.files_dir())
    }
 
    fn mount_button(

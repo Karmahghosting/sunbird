@@ -3,6 +3,8 @@
 
 pub mod commands;
 pub mod fonts;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod local_file;
 pub mod native;
 pub mod themes;
 pub mod ui;

@@ -1,5 +1,6 @@
 use std::{
-   ffi::c_void,
+   ffi::{OsString, c_void},
+   os::windows::ffi::OsStringExt,
    path::{
       Path,
       PathBuf,
@@ -853,7 +854,7 @@ fn pick_path(pick: &Pick) -> Option<PathBuf> {
       .iter()
       .position(|&c| c == 0)
       .unwrap_or(file_buf.len());
-   Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..nul])))
+   Some(PathBuf::from(OsString::from_wide(&file_buf[..nul])))
 }
 
 /// `MB_SETFOREGROUND | MB_TOPMOST`, so a box opened from a worker thread

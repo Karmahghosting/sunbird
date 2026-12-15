@@ -176,6 +176,26 @@ pub fn foreground_user() -> Option<u64> {
    crate::platform()?.foreground_user()
 }
 
+/// A selection made for a particular foreground session record. Desktop rewrites
+/// that record even when switching away and back to the same user.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ForegroundSelection(u64, std::time::SystemTime);
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl ForegroundSelection {
+   #[must_use]
+   pub fn capture() -> Option<Self> {
+      let (user, written) = crate::store::session_observation(&crate::state()?.files_dir())?;
+      (foreground_user() == Some(user)).then_some(Self(user, written))
+   }
+
+   #[must_use]
+   pub fn is_current(self) -> bool {
+      Some(self) == Self::capture()
+   }
+}
+
 /// Asks the platform who is in front again, at most once per [`GAP`], for
 /// paths that run often.
 pub fn nudge() {

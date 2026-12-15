@@ -2544,6 +2544,8 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
             .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))
       })?,
    )?;
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   super::local_file::bind(ctx, &ui, plugin)?;
    let notify_owner = plugin.to_owned();
    ui.set(
       "notify",

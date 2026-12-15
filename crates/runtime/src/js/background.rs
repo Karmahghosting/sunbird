@@ -78,6 +78,14 @@ impl Engine {
             },
             Settlement::Json(Ok(Some(json))) => ctx.json_parse(json).map(Ok),
             Settlement::Json(Ok(None)) => Ok(Ok(Value::new_null(ctx.clone()))),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Settlement::LocalFile { foreground, result } => match result {
+               Ok(Some(file)) => {
+                  local_file_value(&ctx, &file.bytes, || foreground.is_current()).map(Ok)
+               },
+               Err(message) if foreground.is_current() => Ok(Err(message)),
+               Ok(None) | Err(_) => Ok(Ok(Value::new_null(ctx.clone()))),
+            },
             Settlement::Fetch(Err(err)) => Ok(Err(err.to_string())),
             Settlement::Discord(Err(err)) | Settlement::Text(Err(err)) => Ok(Err(err.to_string())),
             Settlement::Rows(Err(err)) | Settlement::Json(Err(err)) => Ok(Err(err.to_string())),
@@ -106,6 +114,53 @@ pub enum Settlement {
    Int(Result<i32, String>),
    Rows(Result<store::Rows, store::StoreError>),
    Json(Result<Option<String>, store::StoreError>),
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   LocalFile {
+      foreground: crate::account::ForegroundSelection,
+      result: Result<Option<ScopedFileBytes>, String>,
+   },
+}
+
+/// Data from a native open dialog, discarded if its session changed.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub struct ScopedFileBytes {
+   pub bytes: Vec<u8>,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn erase(bytes: &mut [u8]) {
+   for byte in bytes {
+      // SAFETY: the slice gives exclusive access to each initialized byte.
+      unsafe { std::ptr::write_volatile(byte, 0) };
+   }
+   std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl Drop for ScopedFileBytes {
+   fn drop(&mut self) {
+      erase(&mut self.bytes);
+   }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn local_file_value<'js>(
+   ctx: &Ctx<'js>,
+   bytes: &[u8],
+   mut current: impl FnMut() -> bool,
+) -> rquickjs::Result<Value<'js>> {
+   if !current() {
+      return Ok(Value::new_null(ctx.clone()));
+   }
+   let array = rquickjs::TypedArray::<u8>::new_copy(ctx.clone(), bytes)?;
+   if current() {
+      return Ok(array.into_value());
+   }
+   if let Some(mut raw) = array.as_raw() {
+      // SAFETY: the fresh array is unpublished, and no JS runs while it is cleared.
+      erase(unsafe { raw.as_mut() });
+   }
+   Ok(Value::new_null(ctx.clone()))
 }
 
 /// Runs `work` on its own thread and returns a promise it settles. The
@@ -207,5 +262,30 @@ fn settle_due() {
          },
          None => TIMER_WAKE.wait(timers).unwrap_or_else(PoisonError::into_inner),
       };
+   }
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod local_file_tests {
+   use super::*;
+
+   #[test]
+   fn only_a_current_selection_returns_bytes() {
+      let runtime = rquickjs::Runtime::new().unwrap();
+      let context = rquickjs::Context::full(&runtime).unwrap();
+      context.with(|ctx| {
+         assert!(local_file_value(&ctx, b"example", || false).unwrap().is_null());
+         let mut calls = 0;
+         let revoked = local_file_value(&ctx, b"example", || {
+            calls += 1;
+            calls == 1
+         });
+         assert_eq!(calls, 2);
+         assert!(revoked.unwrap().is_null());
+         let result = local_file_value(&ctx, b"example", || true).unwrap();
+         let array = rquickjs::TypedArray::<u8>::from_value(result).unwrap();
+         // SAFETY: this test runs no Javascript while the slice is in use.
+         assert_eq!(unsafe { array.as_bytes() }.unwrap(), b"example");
+      });
    }
 }

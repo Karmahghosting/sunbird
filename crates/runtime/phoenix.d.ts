@@ -1759,6 +1759,11 @@ declare namespace Phoenix {
     /// Pushes a full-screen native Phoenix page onto the active navigator with a header,
     /// working Back button/gesture, scrollable syntax-highlighted code sections, and action buttons.
     openPage(options: { title: string; sections: PageSection[] }): PageHandle;
+    /// Opens a native dialog for one regular local file and returns its bytes without its path.
+    /// maxBytes must be an integer from 1 to 8 MiB. Cancelling or changing the foreground
+    /// session resolves to null. Read errors reject. Unloading the plugin discards the result.
+    /// Present on Windows x86-64 Desktop.
+    chooseLocalFile?(options: { maxBytes: number }): Promise<Uint8Array | null>;
     /// Hides every Phoenix view matching `accessibilityId` (e.g. `"composer.gift"` or
     /// `"Record Voice Message"`) by omitting it from its parent's child list. Call the returned
     /// function to restore it. Desktop only knows `"composer.gift"`, `"dm.call"` (which there

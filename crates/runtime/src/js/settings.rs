@@ -123,7 +123,26 @@ pub struct Definition<'js> {
    pub kind:        Kind<'js>,
    /// A text setting edited over several lines.
    pub multiline:   bool,
+   writable_text:   bool,
    on_change:       Option<Function<'js>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WritableKind {
+   Switch,
+   Select,
+   Text,
+}
+
+impl Definition<'_> {
+   const fn writable_kind(&self) -> Option<WritableKind> {
+      match self.kind {
+         Kind::Switch(_) => Some(WritableKind::Switch),
+         Kind::Select { .. } => Some(WritableKind::Select),
+         Kind::Text(_) if self.writable_text => Some(WritableKind::Text),
+         _ => None,
+      }
+   }
 }
 
 /// A setting's type with its default, or a button's handler.
@@ -320,33 +339,68 @@ fn choices(spec: &Object<'_>) -> rquickjs::Result<Vec<Choice>> {
 
 /// Whether a save of the chosen values is waiting for the engine.
 static SAVE_QUEUED: AtomicBool = AtomicBool::new(false);
+const MAX_WRITABLE_TEXT_BYTES: usize = 64 * 1024;
 
-/// A plugin setting select `key`'s option or switch `key` itself, as when what
-/// it applied differs from what the user picked. It saves and redraws the
-/// setting without running `onChange`.
-fn choose(ctx: &Ctx<'_>, plugin: &str, key: &str, value: Chosen) -> rquickjs::Result<()> {
+/// Saves and redraws a choice assigned by its owning plugin without running `onChange`.
+fn choose(
+   ctx: &Ctx<'_>,
+   plugin: &str,
+   key: &str,
+   kind: WritableKind,
+   value: Chosen,
+) -> rquickjs::Result<()> {
    let registry = ctx
       .userdata::<Registry<'_>>()
       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
-   let known = registry.defined.borrow().get(plugin).is_some_and(|list| {
-      list.iter().any(|definition| {
-         definition.key == key
-            && match (&definition.kind, &value) {
-               (Kind::Switch(_), Chosen::Switch(_)) => true,
-               (Kind::Select { options, .. }, Chosen::Text(value)) => {
-                  options.iter().any(|choice| choice.value == *value)
-               },
-               _ => false,
+   {
+      let defined = registry.defined.borrow();
+      let current = defined
+         .get(plugin)
+         .and_then(|list| list.iter().find(|definition| definition.key == key))
+         .filter(|definition| definition.writable_kind() == Some(kind));
+      match (current.map(|definition| &definition.kind), &value) {
+         (Some(Kind::Switch(_)), Chosen::Switch(_)) => {},
+         (Some(Kind::Select { options, .. }), Chosen::Text(value)) => {
+            if !options.iter().any(|choice| choice.value == *value) {
+               return Err(Exception::throw_type(
+                  ctx,
+                  &format!("setting {key}: value is not one of its options"),
+               ));
             }
+         },
+         (Some(Kind::Text(_)), Chosen::Text(value)) => {
+            if value.len() > MAX_WRITABLE_TEXT_BYTES {
+               return Err(Exception::throw_type(
+                  ctx,
+                  &format!("setting {key}: text exceeds {MAX_WRITABLE_TEXT_BYTES} UTF-8 bytes"),
+               ));
+            }
+         },
+         _ => {
+            return Err(Exception::throw_type(
+               ctx,
+               &format!("setting {key}: no longer writable as declared"),
+            ));
+         },
+      }
+   }
+   // Saving waits for the engine this call holds. Queue it before publishing
+   // the choice so a failure to start the worker leaves the value unchanged.
+   // Clear the flag before saving so writes during disk I/O queue a new save.
+   if !SAVE_QUEUED.swap(true, Ordering::AcqRel)
+      && let Err(err) = std::thread::Builder::new().spawn(|| {
+         SAVE_QUEUED.store(false, Ordering::Release);
+         if let Some(engine) = crate::engine() {
+            engine.save_choices();
+         }
+         crate::refresh_settings();
       })
-   });
-   if !known {
-      let message = if let Chosen::Text(value) = &value {
-         format!("setting {key}: {value:?} is not one of its options")
-      } else {
-         format!("setting {key}: not a switch")
-      };
-      return Err(Exception::throw_type(ctx, &message));
+   {
+      SAVE_QUEUED.store(false, Ordering::Release);
+      return Err(Exception::throw_internal(
+         ctx,
+         &format!("saving setting {key}: {err}"),
+      ));
    }
    registry
       .chosen
@@ -354,29 +408,6 @@ fn choose(ctx: &Ctx<'_>, plugin: &str, key: &str, value: Chosen) -> rquickjs::Re
       .entry(plugin.to_owned())
       .or_default()
       .insert(key.to_owned(), value);
-   // Saving takes the engine, which this call holds until the plugin returns.
-   // One save at a time: it writes whatever is chosen when it gets the engine,
-   // so assignments made before then ride along.
-   if SAVE_QUEUED.swap(true, Ordering::AcqRel) {
-      return Ok(());
-   }
-   let spawned = std::thread::Builder::new().spawn(|| {
-      match crate::engine() {
-         Some(engine) => {
-            SAVE_QUEUED.store(false, Ordering::Release);
-            engine.save_choices();
-         },
-         None => SAVE_QUEUED.store(false, Ordering::Release),
-      }
-      crate::refresh_settings();
-   });
-   if let Err(err) = spawned {
-      SAVE_QUEUED.store(false, Ordering::Release);
-      return Err(Exception::throw_internal(
-         ctx,
-         &format!("saving setting {key}: {err}"),
-      ));
-   }
    Ok(())
 }
 
@@ -391,12 +422,15 @@ fn define<'js>(
    for entry in schema.props::<String, Object<'js>>() {
       let (key, spec) = entry?;
       let kind = setting_kind(ctx, &key, &spec)?;
+      let writable_text = matches!(kind, Kind::Text(_))
+         && spec.get::<_, Value<'js>>("writable")?.as_bool() == Some(true);
       definitions.push(Definition {
          title: spec.get("title")?,
          description: spec.get("description")?,
          multiline: spec
             .get::<_, Option<bool>>("multiline")?
             .unwrap_or_default(),
+         writable_text,
          on_change: spec.get("onChange")?,
          kind,
          key,
@@ -424,16 +458,16 @@ fn define<'js>(
          let picked = chosen.get(&owner).and_then(|values| values.get(&key));
          definition.kind.current(picked).into_js(&ctx)
       };
-      let is_switch = matches!(definition.kind, Kind::Switch(_));
-      if is_switch || matches!(definition.kind, Kind::Select { .. }) {
+      if let Some(kind) = definition.writable_kind() {
          let (plugin, key) = (plugin.to_owned(), definition.key.clone());
          let write = move |ctx: Ctx<'js>, value: Value<'js>| {
-            let value = if is_switch {
-               Chosen::Switch(bool::from_js(&ctx, value)?)
-            } else {
-               Chosen::Text(String::from_js(&ctx, value)?)
+            let value = match kind {
+               WritableKind::Switch => Chosen::Switch(bool::from_js(&ctx, value)?),
+               WritableKind::Select | WritableKind::Text => {
+                  Chosen::Text(String::from_js(&ctx, value)?)
+               },
             };
-            choose(&ctx, &plugin, &key, value)
+            choose(&ctx, &plugin, &key, kind, value)
          };
          values.prop(
             definition.key.as_str(),
@@ -507,6 +541,132 @@ mod tests {
             ))
             .catch(&ctx)
             .unwrap();
+      });
+   }
+
+   #[test]
+   fn text_assignment_is_opt_in_bounded_and_scoped_to_its_declared_kind() {
+      let engine = Engine::new(&phoenix_sigs::registry::GatewayRegistry::default())
+         .expect("engine initializes");
+      engine.with(|ctx| {
+         let verify = ctx
+            .eval::<Function<'_>, _>(
+               r#"(settings, other) => {
+                  "use strict";
+                  let changes = 0;
+                  const spec = {type: "text", title: "Rules", default: "[]", onChange() { changes++ }};
+                  const writable = {...spec, writable: true};
+                  const secret = {...writable, type: "secret", default: "masked"};
+                  const select = {type: "select", title: "Mode", options: [{value: "[]"}]};
+                  const values = settings.define({
+                     rules: writable, ordinary: spec, secret, mode: select,
+                     wrongFlag: {...spec, writable: "true"},
+                  });
+                  const otherValues = other.define({rules: writable});
+                  const assign = key => Object.getOwnPropertyDescriptor(values, key).set;
+                  if (typeof assign("rules") !== "function" || assign("ordinary") || assign("secret") || assign("wrongFlag"))
+                     throw new Error("only opted-in ordinary text should have a setter");
+
+                  const boundary = "\u00e9".repeat(32768);
+                  values.rules = boundary;
+                  if (values.rules !== boundary || otherValues.rules !== "[]" || changes !== 0)
+                     throw new Error("assignment must update only this setting without onChange");
+                  function rejects(action, expected) {
+                     try {
+                        action();
+                     } catch (error) {
+                        if (!(error instanceof TypeError) || (expected && !error.message.includes(expected))
+                            || error.message.includes("private-test-value"))
+                           throw new Error("unexpected assignment error");
+                        return;
+                     }
+                     throw new Error("assignment should have been rejected");
+                  }
+                  rejects(() => { values.rules = boundary + "private-test-value"; }, "65536 UTF-8 bytes");
+                  rejects(() => { values.rules = {toString() { return "private-test-value"; }}; });
+                  rejects(() => { values.mode = "private-test-value"; }, "not one of its options");
+                  if (values.rules !== boundary || values.mode !== "[]")
+                     throw new Error("rejected values must leave the settings unchanged");
+                  if (settings.define({rules: writable}).rules !== boundary)
+                     throw new Error("the saved choice must survive redefinition");
+
+                  const next = settings.define({rules: spec, mode: writable});
+                  rejects(() => { values.rules = "[]"; }, "no longer writable");
+                  rejects(() => { values.mode = "[]"; }, "no longer writable");
+                  if (next.rules !== boundary || typeof Object.getOwnPropertyDescriptor(next, "rules").set !== "undefined")
+                     throw new Error("removing the opt-in must remove write access");
+                  const choice = settings.define({rules: select});
+                  rejects(() => { values.rules = "[]"; }, "no longer writable");
+                  if (choice.rules !== "[]") throw new Error("text must not affect a replacement select");
+                  const masked = settings.define({rules: secret});
+                  rejects(() => { values.rules = "[]"; }, "no longer writable");
+                  if (masked.rules !== boundary)
+                     throw new Error("the stale accessor must not affect the replacement definition");
+               }"#,
+            )
+            .unwrap();
+         verify
+            .call::<_, ()>((
+               settings_object(&ctx, "text-fixture").unwrap(),
+               settings_object(&ctx, "other-text-fixture").unwrap(),
+            ))
+            .catch(&ctx)
+            .unwrap();
+      });
+   }
+
+   #[test]
+   fn assigned_plain_text_reaches_settings_ui_and_reloads_from_choices() {
+      use crate::js::{Choices, Loaded, Origin};
+      use std::borrow::Cow;
+
+      const PLUGIN: &str = "text-cloud-fixture";
+      const RULES: &str = r#"[{"find":"bonjour","replace":"salut"}]"#;
+      let events = phoenix_sigs::registry::GatewayRegistry::default();
+      let mut engine = Engine::new(&events).expect("engine initializes");
+      engine.plugins.insert(PLUGIN.to_owned(), Loaded::new(String::new(), Origin::Installed));
+
+      let serialized = engine.with(|ctx| {
+         let set = ctx
+            .eval::<Function<'_>, _>(
+               r#"(settings, rules) => {
+                  const fields = settings.define({
+                     textReplaceStringRules: {
+                        type: "text", title: "Rules", default: "[]", multiline: true, writable: true,
+                        onChange() { throw new Error("assignment must skip onChange"); },
+                     },
+                  });
+                  fields.textReplaceStringRules = rules;
+               }"#,
+            )
+            .unwrap();
+         set.call::<_, ()>((settings_object(&ctx, PLUGIN).unwrap(), RULES))
+            .catch(&ctx)
+            .unwrap();
+         let registry = ctx.userdata::<Registry<'_>>().unwrap();
+         let chosen = registry.chosen.borrow();
+         serde_json::to_string(&Choices { settings: Cow::Borrowed(&chosen), ..Choices::default() })
+            .unwrap()
+      });
+      let plugin = engine.plugins().pop().unwrap();
+      assert_eq!(plugin.settings[0].control, Control::Text(RULES.to_owned()));
+      assert!(plugin.settings[0].multiline);
+
+      let restored = Engine::new(&events).expect("engine initializes after restart");
+      let choices = serde_json::from_str::<Choices<'_>>(&serialized).unwrap().settings.into_owned();
+      restored.with(|ctx| {
+         *ctx.userdata::<Registry<'_>>().unwrap().chosen.borrow_mut() = choices;
+         let read = ctx
+            .eval::<Function<'_>, _>(
+               r#"settings => settings.define({
+                  textReplaceStringRules: {type: "text", title: "Rules", default: "[]"},
+               }).textReplaceStringRules"#,
+            )
+            .unwrap();
+         assert_eq!(
+            read.call::<_, String>((settings_object(&ctx, PLUGIN).unwrap(),)).unwrap(),
+            RULES
+         );
       });
    }
 }

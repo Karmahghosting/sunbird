@@ -972,6 +972,8 @@ declare namespace Phoenix {
     | (SpecBase & {
         type: "text";
         default?: string;
+        /// Lets this plugin assign a string of up to 65,536 UTF-8 bytes without running onChange.
+        writable?: true;
         /// Edited over several lines, for lists like one rule per line. Desktop only for now.
         multiline?: boolean;
         onChange?(value: string): void;
@@ -1012,10 +1014,12 @@ declare namespace Phoenix {
         ? number
         : never;
 
+  type WritableSettingSpec = { type: "select" | "switch" } | { type: "text"; writable: true };
+
   type SettingValues<S> = {
-    readonly [K in keyof S as S[K] extends { type: "button" | "select" | "switch" | "notice" } ? never : K]: SettingValue<S[K]>;
+    readonly [K in keyof S as S[K] extends WritableSettingSpec | { type: "button" | "notice" } ? never : K]: SettingValue<S[K]>;
   } & {
-    -readonly [K in keyof S as S[K] extends { type: "select" | "switch" } ? K : never]: SettingValue<S[K]>;
+    -readonly [K in keyof S as S[K] extends WritableSettingSpec ? K : never]: SettingValue<S[K]>;
   };
 
   interface Settings {

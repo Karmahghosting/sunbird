@@ -150,6 +150,7 @@ pub mod buttons {
 
    use crate::{
       accessories,
+      composer_anchor,
       gpui,
       gpui::{
          BtnSize,
@@ -254,6 +255,10 @@ pub mod buttons {
          buttons.retain(|button| !ids.contains(&button.id));
          buttons.len() != before
       });
+      if composer_changed {
+         composer_anchor::remove(ids);
+         crate::floating_panels::close_for_composers(ids);
+      }
       if account_changed {
          accessories::invalidate_discord_windows();
       } else if composer_changed {
@@ -737,7 +742,7 @@ pub mod buttons {
          s.length(s.at.padding[3], gpui_rems(LEAD_REMS));
       });
       for button in buttons.iter() {
-         if let Some(cell) = icon_button(button, 0.0) {
+         if let Some(cell) = icon_button(button, 0.0, true) {
             ours = push_cell(ours, cell, button, "sunbird-composer");
          }
       }
@@ -765,7 +770,7 @@ pub mod buttons {
          }
       });
       for button in buttons.iter() {
-         if let Some(cell) = icon_button(button, ACCOUNT_PAD_REMS) {
+         if let Some(cell) = icon_button(button, ACCOUNT_PAD_REMS, false) {
             ours = push_cell(ours, cell, button, "sunbird-account");
          }
       }
@@ -914,7 +919,7 @@ pub mod buttons {
    /// `button` drawn like the chat bar's own, with its label as a tooltip
    /// where Mana's `Clickable` was found.
    pub fn element(button: &Button) -> Option<RawAnyElement> {
-      let cell = icon_button(button, 0.0)?;
+      let cell = icon_button(button, 0.0, false)?;
       match CLICKABLE.get() {
          Some(found) => Some(tooltipped(cell, button, found, "sunbird-gif")),
          None => gpui::div_any(cell),
@@ -924,7 +929,7 @@ pub mod buttons {
    /// A button drawn like the chat bar's own: its icon in Discord's
    /// interactive icon color, or the plugin's tint while it has one, with
    /// `pad_rems` around it.
-   fn icon_button(button: &Button, pad_rems: f32) -> Option<RawDiv> {
+   fn icon_button(button: &Button, pad_rems: f32, composer: bool) -> Option<RawDiv> {
       let color = button.tint.map_or_else(
          || crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().icon, None),
          gpui::argb_to_hsla,
@@ -957,7 +962,11 @@ pub mod buttons {
          cell = push_div(cell, label);
       }
       // The id is never 0, so the data pointer is never null.
-      modal::listen_mouse_down(&mut cell, button.id as *mut u8, &MOUSE_VTBL);
+      let listener = if composer { &COMPOSER_MOUSE_VTBL } else { &MOUSE_VTBL };
+      let listening = modal::listen_mouse_down(&mut cell, button.id as *mut u8, listener);
+      if listening && composer && button.id & OWNED == 0 {
+         composer_anchor::drawn(button.id);
+      }
       Some(cell)
    }
 
@@ -973,27 +982,60 @@ pub mod buttons {
       extra:         ptr::null(),
    };
 
+   static COMPOSER_MOUSE_VTBL: RcFnVtbl = RcFnVtbl::zst(composer_press as *const c_void);
+
    const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 
    /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
    unsafe fn mouse_press(
       data: *const u8,
-      _event: *mut u8,
+      event: *mut u8,
       phase: u8,
       hitbox: *const c_void,
       window: *const c_void,
       _app: *mut u8,
    ) {
+      // SAFETY: the live GPUI listener arguments are forwarded unchanged.
+      unsafe { dispatch_press(data as u64, event, phase, hitbox, window, false) };
+   }
+
+   unsafe fn composer_press(
+      data: *const u8,
+      event: *mut u8,
+      phase: u8,
+      hitbox: *const c_void,
+      window: *const c_void,
+      _app: *mut u8,
+   ) {
+      // SAFETY: the live GPUI listener arguments are forwarded unchanged.
+      unsafe { dispatch_press(data as u64, event, phase, hitbox, window, true) };
+   }
+
+   unsafe fn dispatch_press(
+      id: u64,
+      event: *mut u8,
+      phase: u8,
+      hitbox: *const c_void,
+      window: *const c_void,
+      composer: bool,
+   ) {
       let _ = panic::catch_unwind(|| {
-         if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
-            let id = data as u64;
+         if composer && phase == modal::PHASE_CAPTURE && composer_anchor::supported() {
+            composer_anchor::capture_press(id, window, event.cast(), modal::hovered(hitbox, window));
+         } else if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
             // GPUI draws the picker over the toast a press may raise, so it
             // closes through Discord's own Ctrl+G, as `gif_menu` does.
             #[cfg(any(x86_desktop, target_os = "macos"))]
             if crate::gif_picker::holds(id) {
                crate::gpui_shortcuts::press_after_input(b"g");
             }
-            let _ = worker().send(id);
+            // SAFETY: this listener still holds its own live hitbox and window.
+            let anchor = if composer {
+               unsafe { composer_anchor::anchor(id, window, hitbox) }
+            } else {
+               None
+            };
+            let _ = worker().send((id, anchor));
          }
       });
    }
@@ -1017,8 +1059,16 @@ pub mod buttons {
       unsafe {
          observe_app([a0, a1, a2, a3, a4]);
       }
+      let window = if composer_anchor::supported() {
+         crate::redraw::composer_window().and_then(|slot| [a0, a1, a2, a3, a4].get(slot).copied())
+      } else {
+         None
+      };
+      // SAFETY: the located Window slot belongs to this live composer render.
+      let draw = unsafe { composer_anchor::draw_scope(ptr::with_exposed_provenance_mut(window.unwrap_or_default())) };
       // SAFETY: forwards every argument to the render.
       let mut out = unsafe { orig(a0, a1, a2, a3, a4) };
+      drop(draw);
       IN_BAR.set(in_bar);
       #[cfg(any(x86_desktop, arm64_desktop))]
       if super::input::FIELD_DRAWN.replace(previous_field) && super::input::bar_draws_field() {
@@ -1124,21 +1174,23 @@ pub mod buttons {
       // SAFETY: GPUI passes a pointer to the `u64` payload of the `Rc` that
       // `build_raw_button` allocated.
       let id = unsafe { *id };
-      let _ = worker().send(id);
+      let _ = worker().send((id, None));
    }
 
-   fn worker() -> &'static mpsc::Sender<u64> {
-      static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+   type Press = (u64, Option<composer_anchor::Anchor>);
+
+   fn worker() -> &'static mpsc::Sender<Press> {
+      static WORKER: OnceLock<mpsc::Sender<Press>> = OnceLock::new();
       WORKER.get_or_init(|| {
-         let (tx, rx) = mpsc::channel::<u64>();
+         let (tx, rx) = mpsc::channel::<Press>();
          let _ = std::thread::Builder::new()
             .name("sunbird-composer".to_owned())
             .spawn(move || {
-               while let Ok(id) = rx.recv() {
+               while let Ok((id, anchor)) = rx.recv() {
                   if id & OWNED != 0 {
                      imports::pressed(id);
                   } else if let Some(engine) = phoenix_runtime::engine() {
-                     js::ui::press_composer_button(&engine, id);
+                     js::ui::press_composer_button(&engine, id, anchor);
                   }
                }
             });

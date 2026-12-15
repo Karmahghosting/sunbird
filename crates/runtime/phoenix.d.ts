@@ -1897,11 +1897,22 @@ declare namespace Phoenix {
     /// Pushes a full-screen native Phoenix page onto the active navigator with a header,
     /// working Back button/gesture, scrollable syntax-highlighted code sections, and action buttons.
     openPage(options: { title: string; sections: PageSection[] }): PageHandle;
+    /// Present when composer buttons can anchor a panel on this desktop build.
+    readonly supportsComposerPanelAnchor?: true;
     /// Shows a floating panel over Discord's window, drawn from the same sections as
     /// `openPage`, dragged by its header. Desktop only; it closes with its plugin. `x` and
     /// `y` place its top-left corner as `move` does, so a corner saved from `onMove` can be
     /// handed back.
     showFloatingPanel(options: FloatingPanelChrome & {
+      /// Windows x86-64. Open a headerless panel from the synchronous onPress
+      /// of the plugin's composer button. Supply a numeric width; it may be
+      /// reduced to fit. The maximum height also respects the room above the button.
+      /// Buttons in each section share a row and wrap when they run out of space.
+      /// The bottom stays above the button as contents change. Clicking outside calls onClose.
+      /// The panel is hidden while a Sunbird dialog is visible and closes if
+      /// its composer button is removed or its original view is replaced.
+      /// Throws when the press cannot supply a native anchor or the panel cannot fit.
+      anchor?: "composer";
       title?: string;
       sections: PageSection[];
       x?: number;

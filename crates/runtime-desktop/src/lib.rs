@@ -19,6 +19,7 @@ mod codecs;
 mod commands;
 mod completions;
 mod composer;
+mod composer_anchor;
 mod config;
 mod context_menu;
 mod counts;

@@ -1915,6 +1915,25 @@ fn asked_chrome(options: &Object<'_>) -> rquickjs::Result<AskedChrome> {
    })
 }
 
+fn composer_panel_anchor(
+   ctx: &Ctx<'_>,
+   plugin: &str,
+   options: &Object<'_>,
+) -> rquickjs::Result<Option<crate::composer_anchor::Anchor>> {
+   let requested = options.get::<_, Option<String>>("anchor")?;
+   match requested.as_deref() {
+      None => Ok(None),
+      Some("composer") if crate::modal::is_open() => Err(Exception::throw_message(
+         ctx,
+         "The composer anchor is covered by a dialog",
+      )),
+      Some("composer") => crate::composer_anchor::current(plugin).map(Some).ok_or_else(|| {
+         Exception::throw_message(ctx, "The composer anchor needs a live composer button press")
+      }),
+      Some(_) => Err(Exception::throw_type(ctx, "anchor must be composer")),
+   }
+}
+
 /// `phoenix.ui.showFloatingPanel`: a floating panel over Discord's window, drawn from
 /// the same sections as `openPage` and dragged by its header.
 fn open_floating_panel<'js>(
@@ -1928,7 +1947,11 @@ fn open_floating_panel<'js>(
    // A promise job of an unloaded plugin can still get here, and nothing
    // would close its panel, so it and a build that cannot draw one get a
    // closed panel's handle, before any of the plugin's getters can throw.
+   let anchor = composer_panel_anchor(ctx, plugin, options)?;
    if granted(ctx, plugin).is_none() || !crate::floating_panels::supported() {
+      if anchor.is_some() {
+         return Err(Exception::throw_message(ctx, "The composer anchor is unavailable"));
+      }
       return panel_handle(ctx, panel_id, plugin, String::new());
    }
    let title = options
@@ -1949,11 +1972,25 @@ fn open_floating_panel<'js>(
    let minimized = options.get::<_, Option<bool>>("minimized")?.unwrap_or(false);
    let mut header_presses = Vec::new();
    let header_rev = NEXT_HEADER.fetch_add(1, Ordering::Relaxed);
+   let chrome = asked_chrome(options)?.merge(crate::floating_panels::Chrome::default());
+   if let Some(anchor) = anchor
+      && crate::floating_panels::anchor_placement(anchor, &chrome).is_none()
+   {
+      return Err(Exception::throw_type(
+         ctx,
+         "A composer panel requires a fixed width and room above the button",
+      ));
+   }
+   let header = if anchor.is_some() {
+      None
+   } else {
+      options.get::<_, Option<Array<'js>>>("header")?
+   };
    let look = crate::floating_panels::Look {
       at,
       minimized,
-      chrome: asked_chrome(options)?.merge(crate::floating_panels::Chrome::default()),
-      header: match options.get::<_, Option<Array<'js>>>("header")? {
+      chrome,
+      header: match header {
          Some(items) => {
             header_items(ctx, plugin, &items, panel_id, &mut header_presses, header_rev)?
          },
@@ -1982,7 +2019,13 @@ fn open_floating_panel<'js>(
    )?;
    // A getter above runs the plugin's code, which can have unloaded it.
    if granted(ctx, plugin).is_none() {
+      if anchor.is_some() {
+         return Err(Exception::throw_message(ctx, "The composer anchor is unavailable"));
+      }
       return panel_handle(ctx, panel_id, plugin, title);
+   }
+   if anchor.is_some_and(|anchor| !anchor.mounted()) {
+      return Err(Exception::throw_message(ctx, "The composer button is no longer available"));
    }
    // Built before anything is published, so a handle that fails to build
    // (a plugin at its heap limit) leaves no panel the plugin cannot close.
@@ -1998,7 +2041,7 @@ fn open_floating_panel<'js>(
          .borrow_mut()
          .insert(panel_id, handlers);
    }
-   crate::floating_panels::open(
+   crate::floating_panels::open_with_anchor(
       panel_id,
       plugin,
       PageModalSpec {
@@ -2007,6 +2050,7 @@ fn open_floating_panel<'js>(
          frames,
       },
       look,
+      anchor,
    );
    Ok(handle)
 }
@@ -3203,7 +3247,11 @@ pub fn unload_composer_buttons(registry: &Desktop<'_>, plugin: &str) {
 }
 
 /// Runs the `onPress` of composer or account button `id`.
-pub fn press_composer_button(engine: &Engine, id: u64) {
+pub fn press_composer_button(
+   engine: &Engine,
+   id: u64,
+   anchor: Option<crate::composer_anchor::Anchor>,
+) {
    engine.with(|ctx| {
       let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
          return;
@@ -3221,9 +3269,11 @@ pub fn press_composer_button(engine: &Engine, id: u64) {
       let Ok(arg) = build_message_context(&ctx, 0, 0, false) else {
          return;
       };
-      if let Err(err) = press.call::<_, Value<'_>>((arg,)).catch(&ctx) {
-         log::error!("[{plugin}] button onPress: {err}");
-      }
+      crate::composer_anchor::with_press(&plugin, anchor, || {
+         if let Err(err) = press.call::<_, Value<'_>>((arg,)).catch(&ctx) {
+            log::error!("[{plugin}] button onPress: {err}");
+         }
+      });
    });
 }
 
@@ -3766,6 +3816,9 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
    #[cfg(all(windows, target_arch = "x86_64"))]
    super::window_caption::bind(ctx, &ui, plugin)?;
 
+   if crate::composer_anchor::supported() && crate::floating_panels::supported() {
+      ui.set("supportsComposerPanelAnchor", true)?;
+   }
    let panel_owner = plugin.to_owned();
    ui.set(
       "showFloatingPanel",

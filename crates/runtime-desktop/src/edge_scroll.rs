@@ -72,6 +72,27 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
+/// The existing mouse-layout verification can also identify composer bounds.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn has_hitbox_bounds() -> bool {
+   EDGES.get().is_some()
+}
+
+/// # Safety
+///
+/// `hitbox` is the live GPUI Hitbox of a native mouse listener.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub unsafe fn hitbox_bounds(hitbox: *const c_void) -> Option<[f32; 4]> {
+   let moves = EDGES.get()?.moves;
+   if hitbox.is_null() {
+      return None;
+   }
+   // SAFETY: this is the same bounds offset used by the mouse-move listener.
+   Some(unsafe {
+      hitbox.cast::<u8>().add(moves.hitbox_bounds).cast::<[f32; 4]>().read_unaligned()
+   })
+}
+
 /// How near a code box's side a drag starts scrolling it, in pixels.
 const EDGE: f32 = 24.0;
 /// Scroll speed in pixels per second: the slowest at the edge, how much

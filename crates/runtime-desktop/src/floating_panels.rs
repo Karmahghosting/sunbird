@@ -67,8 +67,9 @@ struct FloatingPanel {
    /// The plugin that opened it, so unloading one takes its panels with it.
    owner:     String,
    spec:      PageModalSpec,
-   /// Window-relative top-left corner, in pixels.
+   /// Window-relative top-left corner, in pixels, for a free panel.
    at:        (f32, f32),
+   anchor:    Option<crate::composer_anchor::Anchor>,
    minimized: bool,
    chrome:    Chrome,
    /// What the plugin draws in the header, if anything.
@@ -93,6 +94,7 @@ struct Drawn {
    id:        u64,
    spec:      PageModalSpec,
    at:        (f32, f32),
+   placement: Option<crate::composer_anchor::Placement>,
    minimized: bool,
    chrome:    Chrome,
    header:    Option<Arc<HeaderExtra>>,
@@ -216,12 +218,24 @@ fn default_max_height() -> f32 {
 /// numbers the buttons and fields its sections draw. A panel is drawn by
 /// Discord's own render, so this never has to run on the UI thread.
 pub fn open(id: u64, owner: &str, spec: PageModalSpec, look: Look) {
+   open_with_anchor(id, owner, spec, look, None);
+}
+
+/// Opens a headerless panel in the window and at the button that supplied the anchor.
+pub fn open_with_anchor(
+   id: u64,
+   owner: &str,
+   spec: PageModalSpec,
+   look: Look,
+   anchor: Option<crate::composer_anchor::Anchor>,
+) {
    panels().push(FloatingPanel {
       id,
       owner: owner.to_owned(),
       spec,
       at: look.at,
-      minimized: look.minimized,
+      anchor,
+      minimized: anchor.is_none() && look.minimized,
       chrome: look.chrome,
       header: look.header,
       on_close: look.on_close,
@@ -261,10 +275,15 @@ pub fn set_chrome(id: u64, chrome: Chrome) -> bool {
 /// in one change, so the close cross cannot land between them.
 pub fn restyle(id: u64, chrome: Chrome, minimized: bool, at: Option<(f32, f32)>) -> bool {
    with_panel(id, |panel| {
+      let width = panel.chrome.width;
       panel.chrome = chrome;
-      panel.minimized = minimized;
-      if let Some(at) = at.filter(|at| at.0.is_finite() && at.1.is_finite()) {
-         panel.at = at;
+      if panel.anchor.is_some() {
+         panel.chrome.width = width;
+      } else {
+         panel.minimized = minimized;
+         if let Some(at) = at.filter(|at| at.0.is_finite() && at.1.is_finite()) {
+            panel.at = at;
+         }
       }
    })
    .is_some()
@@ -275,14 +294,30 @@ pub fn chrome(id: u64) -> Option<Chrome> {
 }
 
 pub fn set_minimized(id: u64, minimized: bool) -> bool {
-   with_panel(id, |panel| panel.minimized = minimized).is_some()
+   with_panel(id, |panel| {
+      if panel.anchor.is_some() {
+         return false;
+      }
+      panel.minimized = minimized;
+      true
+   })
+   .unwrap_or(false)
 }
 
 /// Moves `id` to `at`, kept as asked and drawn inside the window, so a
 /// window made wide enough puts it there. A corner that is not finite is
 /// refused, since no clamp places it.
 pub fn move_to(id: u64, at: (f32, f32)) -> bool {
-   at.0.is_finite() && at.1.is_finite() && with_panel(id, |panel| panel.at = at).is_some()
+   at.0.is_finite()
+      && at.1.is_finite()
+      && with_panel(id, |panel| {
+         if panel.anchor.is_some() {
+            return false;
+         }
+         panel.at = at;
+         true
+      })
+      .unwrap_or(false)
 }
 
 pub fn close(id: u64) -> bool {
@@ -330,6 +365,15 @@ pub fn close_owner(owner: &str) {
          recycle(id, owner.is_empty());
       }
       crate::modal::refresh_overlays();
+   }
+}
+
+pub fn close_for_composers(buttons: &[u64]) {
+   let ids: Vec<_> = panels().iter().filter_map(|panel| {
+      panel.anchor.filter(|anchor| anchor.belongs_to_button(buttons)).map(|_| panel.id)
+   }).collect();
+   for id in ids {
+      dismiss(id);
    }
 }
 
@@ -393,7 +437,14 @@ fn window_height() -> Option<f32> {
 /// panel taller than the window scrolls. The card rather than the body,
 /// since only the layout knows the header's height.
 fn card_cap(panel: &Drawn) -> Option<f32> {
-   window_height().map(|height| (height - panel.at.1).max(0.0))
+   if let Some(placement) = panel.placement {
+      Some(match panel.chrome.max_height {
+         PanelHeight::Fixed(px) => placement.height.min(px),
+         _ => placement.height,
+      })
+   } else {
+      window_height().map(|height| (height - panel.at.1).max(0.0))
+   }
 }
 
 /// How tall the body may grow before it scrolls. The card's cap is what keeps
@@ -547,26 +598,30 @@ fn toggle_minimized(panel: u64) {
 /// Called during a GPUI render with its live `window` and `app` pointers.
 pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    let dragging = step_drag();
-   let drawn: Vec<Drawn> = panels()
-      .iter()
-      .map(|panel| {
-         Drawn {
-            id:        panel.id,
-            spec:      panel.spec.clone(),
-            // Only the drawing is held inside the window; the corner stays
-            // where a drag or the plugin put it, so a window made wide
-            // again puts the panel back out where it was left.
-            at:        clamp(panel.at, panel),
-            minimized: panel.minimized,
-            chrome:    panel.chrome,
-            header:    panel.header.clone(),
+   let mut revoked = Vec::new();
+   let (drawn, live) = {
+      let panels = panels();
+      let drawn = panels.iter().filter_map(|panel| {
+         // SAFETY: the overlay receives the live render's Window and App.
+         if let Some(anchor) = panel.anchor
+            && anchor.window(window)
+            && !unsafe { anchor.live(window, app) }
+         {
+            revoked.push(panel.id);
+            return None;
          }
-      })
-      .collect();
+         draw(panel, window)
+      }).collect::<Vec<_>>();
+      let live = panels.iter().map(|panel| panel.id).collect::<Vec<_>>();
+      (drawn, live)
+   };
+   for id in revoked {
+      dismiss(id);
+   }
    // A close that lands between this snapshot and the draw below leaves a
    // table the draw registers into again, so each frame drops the tables of
    // panels the list no longer holds.
-   crate::modal::retain_panel_actions(&drawn.iter().map(|panel| panel.id).collect::<Vec<u64>>());
+   crate::modal::retain_panel_actions(&live);
    if drawn.is_empty() {
       return None;
    }
@@ -588,7 +643,7 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       crate::modal::begin_panel_actions(panel.id);
       // SAFETY: the render's live window and app, as supplied by the caller.
       if let Some(card) = unsafe { panel_card(&panel, window, app) }
-         && let Some(frame) = place(card, panel.at)
+         && let Some(frame) = place(card, &panel)
       {
          stack = gpui::push_div(stack, frame);
       }
@@ -599,20 +654,68 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    Some(stack)
 }
 
-/// Puts `card` with its top-left corner at `at`, which [`clamp`] has already
+pub fn anchor_placement(
+   anchor: crate::composer_anchor::Anchor,
+   chrome: &Chrome,
+) -> Option<crate::composer_anchor::Placement> {
+   let PanelWidth::Fixed(width) = chrome.width else { return None };
+   anchor.placement(bounded_width(chrome, width))
+}
+
+fn draw(panel: &FloatingPanel, window: *const c_void) -> Option<Drawn> {
+   let mut chrome = panel.chrome;
+   let placement = match panel.anchor {
+      Some(anchor) => {
+         if !anchor.window(window) || crate::modal::is_open() {
+            return None;
+         }
+         let placement = anchor_placement(anchor, &chrome)?;
+         chrome.width = PanelWidth::Fixed(placement.width);
+         chrome.min_width = None;
+         chrome.max_width = None;
+         chrome.drag_anywhere = false;
+         Some(placement)
+      },
+      None => None,
+   };
+   Some(Drawn {
+      id: panel.id,
+      spec: panel.spec.clone(),
+      at: placement.map_or_else(|| clamp(panel.at, panel), |placement| (placement.left, placement.top)),
+      placement,
+      minimized: panel.minimized,
+      chrome,
+      header: panel.header.clone(),
+   })
+}
+
+/// Puts a free `card` with its top-left corner at `at`, which [`clamp`] has already
 /// kept inside the window.
 ///
 /// Absolutely, so the corner a panel is drawn at is the corner it is
 /// remembered at: a card laid out against a shrinking spacer would be drawn
 /// somewhere its own position does not say, and the next drag would have to
 /// take up that difference before the panel moved at all.
-fn place(card: RawDiv, at: (f32, f32)) -> Option<RawDiv> {
+fn place(mut card: RawDiv, panel: &Drawn) -> Option<RawDiv> {
    let mut frame = gpui::raw_div()?;
    gpui::style_div(&mut frame, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[0], gpui_px(at.1.max(0.0)));
-      s.length(s.at.inset[3], gpui_px(at.0.max(0.0)));
+      s.length(s.at.inset[0], gpui_px(panel.at.1.max(0.0)));
+      s.length(s.at.inset[3], gpui_px(panel.at.0.max(0.0)));
+      if let Some(placement) = panel.placement {
+         s.length(s.at.size[0], gpui_px(placement.width));
+         s.length(s.at.size[1], gpui_px(placement.height));
+      }
    });
+   if panel.placement.is_some() {
+      // The frame ends above the button. The card takes its natural height
+      // and aligns its lower edge to that frame, even when sections change.
+      gpui::style_div(&mut card, |s| {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.length(s.at.inset[2], gpui_px(0.0));
+         s.length(s.at.inset[3], gpui_px(0.0));
+      });
+   }
    Some(gpui::push_div(frame, card))
 }
 
@@ -681,11 +784,13 @@ unsafe fn panel_card(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Op
    if !(listening && crate::modal::listen_mouse_down(&mut card, id as *mut u8, &RAISE_VTBL)) {
       log::warn!("desktop panels: the card takes no presses, so it neither drags nor raises");
    }
-   let muted = crate::mana_theme::color_to_argb(pal.text_muted);
-   let title = crate::mana_theme::color_to_hsla(pal.text, None);
-   // SAFETY: the render's live window and app, as supplied by the caller.
-   let head = unsafe { header(panel, &spec.title, muted, title, window, app) }?;
-   card = gpui::push_div(card, head);
+   if panel.placement.is_none() {
+      let muted = crate::mana_theme::color_to_argb(pal.text_muted);
+      let title = crate::mana_theme::color_to_hsla(pal.text, None);
+      // SAFETY: the render's live window and app, as supplied by the caller.
+      let head = unsafe { header(panel, &spec.title, muted, title, window, app) }?;
+      card = gpui::push_div(card, head);
+   }
    if !minimized {
       let page = crate::modal::page_outside_modal(id);
       // SAFETY: the render's live window and app, as supplied by the caller.
@@ -836,17 +941,26 @@ unsafe fn drag_press(
 /// so lies over the others.
 unsafe fn raise_press(
    data: *const u8,
-   _event: *mut u8,
+   event: *mut u8,
    phase: u8,
    hitbox: *const c_void,
    window: *const c_void,
    _app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
-      if phase != crate::modal::PHASE_BUBBLE || !crate::modal::hovered(hitbox, window) {
+      if phase != crate::modal::PHASE_BUBBLE {
          return;
       }
       let id = data as u64;
+      if !crate::modal::hovered(hitbox, window) {
+         let outside = read_panel(id, |panel| panel.anchor)
+            .flatten()
+            .is_some_and(|anchor| anchor.dismisses(window, event.cast(), crate::modal::is_open()));
+         if outside {
+            dismiss(id);
+         }
+         return;
+      }
       let mut panels = panels();
       let Some(at) = panels.iter().position(|panel| panel.id == id) else {
          return;
@@ -871,21 +985,22 @@ unsafe fn close_press(
 ) {
    let _ = std::panic::catch_unwind(|| {
       if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
-         let id = data as u64;
-         let on_close = read_panel(id, |panel| panel.on_close.clone()).flatten();
-         // The plugin may have closed it itself in the meantime, and then it
-         // hears no close of the user's.
-         if !close(id) {
-            return;
-         }
-         crate::modal::page_work(move || {
-            if let Some(on_close) = on_close {
-               on_close();
-            }
-            crate::js::ui::closed_floating_panel(id);
-         });
+         dismiss(data as u64);
       }
    });
+}
+
+fn dismiss(id: u64) {
+   let on_close = read_panel(id, |panel| panel.on_close.clone()).flatten();
+   // A concurrent programmatic close does not report a user dismissal.
+   if close(id) {
+      crate::modal::page_work(move || {
+         if let Some(on_close) = on_close {
+            on_close();
+         }
+         crate::js::ui::closed_floating_panel(id);
+      });
+   }
 }
 
 unsafe fn minimize_press(

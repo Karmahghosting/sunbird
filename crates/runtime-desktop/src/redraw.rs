@@ -193,6 +193,25 @@ fn queue() -> MutexGuard<'static, Queue> {
 ///
 /// Called on GPUI's UI thread with a live Window, or null.
 pub unsafe fn read_current_view(window: *mut c_void) -> Option<EntityId> {
+   // SAFETY: the caller supplies the live render window.
+   let (ptr, len) = unsafe { render_views(window) }?;
+   // SAFETY: the nonempty initialized stack was validated above.
+   Some(unsafe { ptr.add(len - 1).read() })
+}
+
+/// The first view on this render's live entity stack.
+///
+/// # Safety
+///
+/// Called on GPUI's UI thread with a live render Window, or null.
+pub unsafe fn read_root_view(window: *mut c_void) -> Option<EntityId> {
+   // SAFETY: the caller supplies the live render window.
+   let (ptr, _) = unsafe { render_views(window) }?;
+   // SAFETY: the validated stack contains at least one initialized view.
+   Some(unsafe { ptr.read() })
+}
+
+unsafe fn render_views(window: *mut c_void) -> Option<(*const EntityId, usize)> {
    let view = &LAYOUT.get()?.view;
    if window.is_null() {
       return None;
@@ -210,12 +229,15 @@ pub unsafe fn read_current_view(window: *mut c_void) -> Option<EntityId> {
             .read(),
       )
    };
-   if ptr.is_null() || len > isize::MAX as usize / size_of::<EntityId>() {
+   if ptr.is_null() || len == 0 || len > isize::MAX as usize / size_of::<EntityId>() {
       return None;
    }
-   let last = len.checked_sub(1)?;
-   // SAFETY: last is within the initialized render stack on this UI thread.
-   Some(unsafe { ptr.add(last).read() })
+   Some((ptr, len))
+}
+
+#[cfg(test)]
+pub const fn test_entity(generation: u32, idx: u32) -> EntityId {
+   EntityId { generation, idx }
 }
 
 struct App {

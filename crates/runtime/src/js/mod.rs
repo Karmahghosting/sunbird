@@ -874,6 +874,22 @@ pub fn granted(ctx: &Ctx<'_>, plugin: &str) -> Option<Arc<Permissions>> {
       .and_then(|registry| registry.granted.borrow().get(plugin).cloned())
 }
 
+/// Registers cleanup to run when the plugin is unloaded.
+pub fn register_unload<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   cleanup: Function<'js>,
+) -> rquickjs::Result<()> {
+   ctx.userdata::<Registry<'js>>()
+      .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
+      .unloads
+      .borrow_mut()
+      .entry(plugin.to_owned())
+      .or_default()
+      .push(cleanup);
+   Ok(())
+}
+
 /// Whether `plugin` may draw an image from `uri`, false for a plugin not
 /// loaded.
 #[must_use]
@@ -1053,14 +1069,7 @@ fn api<'js>(
    api.set(
       "onUnload",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, cleanup: Function<'js>| {
-         ctx.userdata::<Registry<'js>>()
-            .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
-            .unloads
-            .borrow_mut()
-            .entry(name.clone())
-            .or_default()
-            .push(cleanup);
-         Ok::<_, rquickjs::Error>(())
+         register_unload(&ctx, &name, cleanup)
       })?,
    )?;
    let name = plugin.to_owned();

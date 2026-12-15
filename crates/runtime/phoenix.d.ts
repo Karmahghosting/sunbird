@@ -1836,6 +1836,11 @@ declare namespace Phoenix {
     /// Snowflakes are decimal strings. The channel is null when its selection
     /// cannot be verified; a verified DM has a channel but no guild.
     currentPlace?(): { channelId: string | null; guildId: string | null; currentUserId: string | null };
+    /// Inserts text at the active message draft’s cursor or selection through the native editor.
+    /// Present with the `messages` grant on Windows x64 when the composer is supported.
+    /// Accepts 1 to 4096 UTF-16 code units without NUL. Resolves false if the account, channel,
+    /// plugin or renderer is unavailable or changes before the edit. Does not submit a message.
+    insertComposerForForeground?(draft: { accountId: string; channelId: string; text: string }): Promise<boolean>;
     /// Present on desktop builds that support native image sections.
     readonly supportsPageImages?: true;
     /// Replaces the Discord suffix of this plugin's unique foreground Discord window on Windows.

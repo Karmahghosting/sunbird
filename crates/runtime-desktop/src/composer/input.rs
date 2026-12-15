@@ -61,10 +61,29 @@ static PENDING: Mutex<Vec<Edit>> = Mutex::new(Vec::new());
 /// `selected` row lags until Phoenix checkpoints.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
+type Authorize = Box<dyn FnOnce(u64) -> bool + Send>;
+
 struct Edit {
-   channel: u64,
-   text:    Arc<String>,
-   done:    mpsc::Sender<()>,
+   channel:   u64,
+   text:      Arc<String>,
+   done:      mpsc::Sender<()>,
+   authorize: Option<Authorize>,
+}
+
+impl Edit {
+   fn take_on_draw(&self, channel: u64) -> bool {
+      // An active window drawing a different channel cancels a scoped edit.
+      self.channel == channel || self.authorize.is_some()
+   }
+
+   fn apply(self, channel: u64, insert: impl FnOnce(&str) -> bool) {
+      if self.channel == channel
+         && self.authorize.is_none_or(|authorize| authorize(channel))
+         && insert(&self.text)
+      {
+         let _ = self.done.send(());
+      }
+   }
 }
 
 pub(super) fn install(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
@@ -149,7 +168,25 @@ pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
       text,
       Duration::from_secs(1),
       super::buttons::invalidate_composers,
+      None,
    )
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn insert_scoped(
+   channel: u64,
+   text: &str,
+   timeout: Duration,
+   authorize: impl FnOnce(u64) -> bool + Send + 'static,
+) -> bool {
+   if !located() || timeout.is_zero()
+      || UI_THREAD.get().is_none_or(|id| *id == thread::current().id())
+   {
+      return false;
+   }
+   request(
+      channel, text, timeout, super::buttons::invalidate_composers, Some(Box::new(authorize)),
+   ).is_ok()
 }
 
 pub fn located() -> bool {
@@ -167,6 +204,7 @@ pub fn queue(channel: u64, text: &str) {
          channel,
          text: Arc::new(text.to_owned()),
          done,
+         authorize: None,
       });
    super::buttons::invalidate_composers();
 }
@@ -181,6 +219,7 @@ fn request(
    text: &str,
    timeout: Duration,
    redraw: impl FnOnce(),
+   authorize: Option<Authorize>,
 ) -> Result<(), UiRefusal> {
    let (done, reply) = mpsc::channel();
    let text = Arc::new(text.to_owned());
@@ -191,6 +230,7 @@ fn request(
          channel,
          text: Arc::clone(&text),
          done,
+         authorize,
       });
    redraw();
    if reply.recv_timeout(timeout).is_ok() {
@@ -319,21 +359,78 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       LIST_DRAWN.get(),
    );
    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-   if !pending.iter().any(|edit| edit.channel == channel as u64) {
+   if !pending.iter().any(|edit| edit.take_on_draw(channel as u64)) {
       return;
    }
    let cx = ptr::with_exposed_provenance::<*mut c_void>(cx);
    let edits: Vec<_> = pending
-      .extract_if(.., |edit| edit.channel == channel as u64)
+      .extract_if(.., |edit| edit.take_on_draw(channel as u64))
       .collect();
    drop(pending);
    // SAFETY: the pane owns this editor entity. Its render has returned and
    // released its child leases. The Context still borrows the App.
    let (editor, app) = unsafe { (pane.add(input.editor), cx.read()) };
    for edit in edits {
-      // SAFETY: as above, on GPUI's thread.
-      if unsafe { insert_text(input.insert, editor, app, &edit.text) } {
-         let _ = edit.done.send(());
+      edit.apply(channel as u64, |text| {
+         // SAFETY: as above, on GPUI's thread.
+         unsafe { insert_text(input.insert, editor, app, text) }
+      });
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn scoped_edits_only_reach_the_matching_native_editor_after_authorization() {
+      for (drawn, approved, expected) in [(6, true, true), (6, false, false), (7, true, false)] {
+         let (done, reply) = mpsc::channel();
+         let edit = Edit {
+            channel: 6,
+            text: Arc::new("one fragment".to_owned()),
+            done,
+            authorize: Some(Box::new(move |channel| {
+               assert_eq!(channel, 6);
+               approved
+            })),
+         };
+         assert!(edit.take_on_draw(drawn));
+         edit.apply(drawn, |text| {
+            assert!(expected);
+            assert_eq!(text, "one fragment");
+            true
+         });
+         assert_eq!(reply.try_recv().is_ok(), expected);
       }
+   }
+
+   #[test]
+   fn a_claimed_edit_reports_its_outcome_after_the_queue_timeout() {
+      const CHANNEL: u64 = u64::MAX - 3;
+      let redraw = || {
+         let edit = {
+            let mut queue = PENDING.lock().unwrap();
+            let index = queue.iter().position(|edit| edit.channel == CHANNEL).unwrap();
+            queue.remove(index)
+         };
+         thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            edit.apply(CHANNEL, |_| true);
+         });
+      };
+      assert!(request(CHANNEL, "fixture", Duration::ZERO, redraw, Some(Box::new(|_| true))).is_ok());
+   }
+
+   #[test]
+   fn unscoped_edits_keep_waiting_and_timeouts_remove_unclaimed_requests() {
+      let (done, _) = mpsc::channel();
+      let edit = Edit { channel: 8, text: Arc::new(String::new()), done, authorize: None };
+      assert!(!edit.take_on_draw(9));
+      assert!(edit.take_on_draw(8));
+      const CHANNEL: u64 = u64::MAX - 2;
+      let result = request(CHANNEL, "fixture", Duration::ZERO, || {}, Some(Box::new(|_| true)));
+      assert!(matches!(result, Err(UiRefusal::Failed)));
+      assert!(!PENDING.lock().unwrap().iter().any(|edit| edit.channel == CHANNEL));
    }
 }

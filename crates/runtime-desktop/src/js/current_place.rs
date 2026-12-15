@@ -8,6 +8,7 @@ use phoenix_runtime::{
       self,
       Cell,
       Rows,
+      SessionSelection,
    },
 };
 use rquickjs::{
@@ -48,7 +49,7 @@ impl Id {
    }
 }
 
-fn canonical(text: &str) -> Option<u64> {
+pub(super) fn canonical(text: &str) -> Option<u64> {
    let value: u64 = text.parse().ok()?;
    (value != 0 && value.to_string() == text).then_some(value)
 }
@@ -93,7 +94,7 @@ fn place_from_rows(rows: &Rows, account: u64) -> Option<(String, Option<String>)
    Some((selected.to_owned(), (guild != 0).then(|| guild.to_string())))
 }
 
-fn here(files: &Path) -> Option<Here> {
+pub(super) fn verified_place(files: &Path) -> Option<(SessionSelection, Here)> {
    let selection = store::session_selection(files)?;
    let account = selection.account;
    let me = account.to_string();
@@ -107,18 +108,15 @@ fn here(files: &Path) -> Option<Here> {
       return None;
    }
    let (channel, guild) = place.map_or((None, None), |(channel, guild)| (Some(channel), guild));
-   Some(Here {
-      channel,
-      guild,
-      me: Some(me),
-   })
+   Some((selection, Here { channel, guild, me: Some(me) }))
 }
 
 pub(super) fn object(ctx: Ctx<'_>) -> rquickjs::Result<Object<'_>> {
    encode(
       &ctx,
       phoenix_runtime::state()
-         .and_then(|state| here(&state.files_dir()))
+         .and_then(|state| verified_place(&state.files_dir()))
+         .map(|(_, place)| place)
          .unwrap_or_default(),
    )
 }

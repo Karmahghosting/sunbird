@@ -2,6 +2,8 @@
 //! accessories, and `phoenix.native` for the console.
 
 pub mod commands;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod composer_draft;
 mod current_place;
 pub mod fonts;
 mod gif_actions;

@@ -324,8 +324,19 @@ pub fn in_background<'js>(
    owner: &str,
    work: impl FnOnce() -> Settlement + Send + 'static,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
+   in_background_guarded(ctx, owner, (), work)
+}
+
+/// Keeps the caller's reservation until the worker has finished settling.
+pub fn in_background_guarded<'js>(
+   ctx: &Ctx<'js>,
+   owner: &str,
+   reservation: impl Send + 'static,
+   work: impl FnOnce() -> Settlement + Send + 'static,
+) -> rquickjs::Result<rquickjs::Promise<'js>> {
    let (promise, id) = pending(ctx, owner)?;
    std::thread::spawn(move || {
+      let _reservation = reservation;
       let settlement = work();
       if let Some(engine) = crate::engine() {
          engine.settle(id, settlement);

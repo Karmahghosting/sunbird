@@ -3651,7 +3651,10 @@ pub fn desktop_patch_api<'js>(
    api.set("fonts", crate::js::fonts::object(ctx, plugin)?)?;
    api.set("themes", crate::js::themes::object(ctx, plugin)?)?;
    api.set("spotify", spotify_object(ctx, plugin)?)?;
-   api.set("ui", desktop_ui_object(ctx, plugin)?)
+   let ui = desktop_ui_object(ctx, plugin)?;
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   super::composer_draft::bind(ctx, &ui, plugin)?;
+   api.set("ui", ui)
 }
 
 #[expect(

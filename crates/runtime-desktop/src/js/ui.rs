@@ -3605,6 +3605,9 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   super::window_caption::bind(ctx, &ui, plugin)?;
+
    let panel_owner = plugin.to_owned();
    ui.set(
       "showFloatingPanel",

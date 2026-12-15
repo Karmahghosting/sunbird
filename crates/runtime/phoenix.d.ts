@@ -1897,6 +1897,13 @@ declare namespace Phoenix {
     /// Pushes a full-screen native Phoenix page onto the active navigator with a header,
     /// working Back button/gesture, scrollable syntax-highlighted code sections, and action buttons.
     openPage(options: { title: string; sections: PageSection[] }): PageHandle;
+    /// Windows x86-64. Replaces the foreground Discord window's terminal brand
+    /// when it is the only top-level Discord window. The brand is a single line
+    /// of up to 64 UTF-16 units. null or "Discord" releases this
+    /// plugin's change. Returns false if the window or brand cannot be verified,
+    /// including when the brand itself ends with " - Discord".
+    /// Discord can later update its native caption; reapplying the same brand is safe.
+    setWindowCaptionBrand?(brand: string | null): Promise<boolean>;
     /// Shows a floating panel over Discord's window, drawn from the same sections as
     /// `openPage`, dragged by its header. Desktop only; it closes with its plugin. `x` and
     /// `y` place its top-left corner as `move` does, so a corner saved from `onMove` can be

@@ -6,6 +6,8 @@ pub mod fonts;
 pub mod native;
 pub mod themes;
 pub mod ui;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod window_caption;
 
 use std::{
    cell::RefCell,
@@ -127,6 +129,8 @@ pub struct Desktop<'js> {
    pub floating_panels:  RefCell<HashMap<u64, PanelHandlers<'js>>>,
    /// The newest `phoenix.ui.openPage` page: a page replaces the one before.
    pub open_page:        RefCell<Option<OpenPage>>,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   caption_owners:       RefCell<HashMap<String, std::sync::Arc<window_caption::Owner>>>,
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
    /// no picker presses to give them, only the unlock they turn on.
    pub emoji_pickers:    RefCell<Vec<(u64, String)>>,
@@ -175,6 +179,23 @@ fn unload_server_tooltips(registry: &Desktop<'_>, name: &str) {
    if tooltips.len() != before {
       server_tooltip::set_active_count(tooltips.len());
       server_tooltip::clear_cache();
+   }
+}
+
+fn unload_windows(registry: &Desktop<'_>, name: &str) {
+   crate::floating_panels::close_owner(name);
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   window_caption::unload(registry, name);
+   // A page left open would show controls whose handlers are gone, and
+   // `close_page` also takes it out from under a dialog.
+   let page = registry
+      .open_page
+      .borrow_mut()
+      .take_if(|page| page.plugin == name);
+   if let Some(page) = page
+      && crate::modal::close_page(page.modal)
+   {
+      crate::modal::recycle_page_later(Some(page.page), &[]);
    }
 }
 
@@ -240,18 +261,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       .panel_headers
       .borrow_mut()
       .retain(|_, press| press.plugin != name);
-   crate::floating_panels::close_owner(name);
-   // A page left open would show controls whose handlers are gone, and
-   // `close_page` also takes it out from under a dialog.
-   let page = registry
-      .open_page
-      .borrow_mut()
-      .take_if(|page| page.plugin == name);
-   if let Some(page) = page
-      && crate::modal::close_page(page.modal)
-   {
-      crate::modal::recycle_page_later(Some(page.page), &[]);
-   }
+   unload_windows(&registry, name);
 
    let mut pickers = registry.emoji_pickers.borrow_mut();
    pickers.retain(|(_, plugin)| plugin != name);

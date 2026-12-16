@@ -1,6 +1,7 @@
 //! Decodes a verified public soundboard clip for private local playback.
 
 mod output;
+mod wav;
 
 use std::{
    cell::Cell, io::Cursor, sync::{LazyLock, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant},
@@ -79,7 +80,7 @@ pub(crate) fn preview(
       }
       checked.get()
    };
-   let pcm = match decode(sound, volume, &live) {
+   let pcm = match decode_preview(sound, volume, &live) {
       Ok(pcm) => pcm,
       Err(reason) => return reason,
    };
@@ -104,7 +105,7 @@ impl Pcm {
       }
    }
 
-   fn append(&mut self, audio: symphonia::core::audio::GenericAudioBufferRef<'_>, gain: f32) -> Result<(), ResultKind> {
+   fn append(&mut self, audio: symphonia::core::audio::GenericAudioBufferRef<'_>) -> Result<(), ResultKind> {
       let channels = usize::from(self.channels);
       let start = self.samples.len();
       let length = audio.frames().checked_mul(channels).and_then(|length| start.checked_add(length))
@@ -117,13 +118,35 @@ impl Pcm {
       self.samples.resize(length, 0.0);
       audio.copy_to_slice_interleaved(&mut self.samples[start..]);
       for sample in &mut self.samples[start..] {
-         *sample = if sample.is_finite() { sample.clamp(-1.0, 1.0) * gain } else { 0.0 };
+         *sample = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
       }
       Ok(())
    }
 }
 
-fn decode(sound: DownloadedSound, volume: u8, live: &dyn Fn() -> bool) -> Result<Pcm, ResultKind> {
+fn decode_preview(sound: DownloadedSound, volume: u8, live: &dyn Fn() -> bool) -> Result<Pcm, ResultKind> {
+   let mut pcm = decode(sound, live)?;
+   let gain = f32::from(volume.min(MAX_VOLUME)) / 100.0;
+   for sample in &mut pcm.samples {
+      *sample *= gain;
+   }
+   Ok(pcm)
+}
+
+/// Shares the bounded decoder with saving without applying the preview volume.
+pub(super) fn decode_wav(sound: DownloadedSound, live: &dyn Fn() -> bool) -> Result<DownloadedSound, DownloadError> {
+   let pcm = decode(sound, live).map_err(|error| match error {
+      ResultKind::Stale => DownloadError::Stale,
+      _ => DownloadError::InvalidAudio,
+   })?;
+   let bytes = wav::encode(&pcm).ok_or(DownloadError::InvalidAudio)?;
+   if !live() {
+      return Err(DownloadError::Stale);
+   }
+   Ok(DownloadedSound { bytes, extension: "wav" })
+}
+
+fn decode(sound: DownloadedSound, live: &dyn Fn() -> bool) -> Result<Pcm, ResultKind> {
    let expires = Instant::now() + DECODE_TIME;
    check_decode(live, expires)?;
    let mut hint = Hint::new();
@@ -143,7 +166,6 @@ fn decode(sound: DownloadedSound, volume: u8, live: &dyn Fn() -> bool) -> Result
       return Err(ResultKind::InvalidAudio);
    }
    let mut decoder = CODECS.make_audio_decoder(params, &AudioDecoderOptions::default()).map_err(|_| ResultKind::InvalidAudio)?;
-   let gain = f32::from(volume.min(MAX_VOLUME)) / 100.0;
    let mut output = None;
    for _ in 0..MAX_PACKETS {
       check_decode(live, expires)?;
@@ -160,7 +182,7 @@ fn decode(sound: DownloadedSound, volume: u8, live: &dyn Fn() -> bool) -> Result
       if output.is_none() {
          output = Pcm::new(frame.spec().rate(), frame.spec().channels().count());
       }
-      output.as_mut().ok_or(ResultKind::InvalidAudio)?.append(frame, gain)?;
+      output.as_mut().ok_or(ResultKind::InvalidAudio)?.append(frame)?;
    }
    Err(ResultKind::InvalidAudio)
 }
@@ -193,8 +215,8 @@ mod tests {
    fn decodes_mp3_ogg_vorbis_and_ogg_opus_in_memory_at_limited_volume() {
       // FFmpeg generated a 100 ms, 440 Hz, mono tone for each codec without opening audio output.
       for input in [MP3, VORBIS, OPUS] {
-         let capped = decode(download_fixture(input), 255, &|| true).ok().expect("supported audio fixture");
-         let lower = decode(download_fixture(input), 10, &|| true).ok().expect("supported audio fixture");
+         let capped = decode_preview(download_fixture(input), 255, &|| true).ok().expect("supported audio fixture");
+         let lower = decode_preview(download_fixture(input), 10, &|| true).ok().expect("supported audio fixture");
          assert_eq!(capped.channels, 1);
          assert_eq!(capped.rate, 48_000);
          assert!((1_000..8_000).contains(&capped.samples.len()));
@@ -208,7 +230,7 @@ mod tests {
    #[test]
    fn stops_decoding_a_valid_clip_when_the_lease_is_revoked() {
       let checks = Cell::new(0);
-      let result = decode(download_fixture(OPUS), 20, &|| {
+      let result = decode(download_fixture(OPUS), &|| {
          checks.set(checks.get() + 1);
          checks.get() < 6
       });

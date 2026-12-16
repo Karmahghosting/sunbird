@@ -1022,6 +1022,18 @@ pub trait Platform: Sync {
       SoundboardSaveResult::Unavailable
    }
 
+   /// Saves the decoded sound as PCM WAV through the same native chooser.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn save_soundboard_wav(
+      &self,
+      _clip: SoundboardSaveRequest,
+      _selection: &crate::store::SessionSelection,
+      _deadline: std::time::Instant,
+      _ticket_live: &dyn Fn() -> bool,
+   ) -> SoundboardSaveResult {
+      SoundboardSaveResult::Unavailable
+   }
+
    /// Previews one sound on an independent local output, with no guest path or media URL.
    #[cfg(all(windows, target_arch = "x86_64"))]
    fn preview_soundboard_sound(

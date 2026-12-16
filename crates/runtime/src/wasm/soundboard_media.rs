@@ -94,7 +94,21 @@ impl<T: Send> soundboard_media::HostWithStore<T> for HasSelf<Guest> {
    ) -> SaveResult {
       #[cfg(all(windows, target_arch = "x86_64"))]
       {
-         windows::start_save(accessor, ticket, clip).await
+         windows::start_save(accessor, ticket, clip, false).await
+      }
+      #[cfg(not(all(windows, target_arch = "x86_64")))]
+      {
+         let _ = (accessor, ticket, clip);
+         SaveResult::Unavailable
+      }
+   }
+
+   async fn save_wav_for_foreground(
+      accessor: &Accessor<T, Self>, ticket: Resource<SaveTicket>, clip: Sound,
+   ) -> SaveResult {
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      {
+         windows::start_save(accessor, ticket, clip, true).await
       }
       #[cfg(not(all(windows, target_arch = "x86_64")))]
       {
@@ -166,13 +180,19 @@ mod windows {
    }
 
    pub(super) async fn start_save<T: Send>(
-      accessor: &Accessor<T, HasSelf<Guest>>, ticket: Resource<SaveTicket>, input: Sound,
+      accessor: &Accessor<T, HasSelf<Guest>>, ticket: Resource<SaveTicket>, input: Sound, as_wav: bool,
    ) -> SaveResult {
       let Sound { account, guild, channel, sound_id } = input;
       let clip = SoundboardSaveRequest { account, guild, channel, sound_id };
       let result = with_scope(accessor, clip, Permission::SoundboardSave, Duration::from_secs(60),
          |guest| guest.table.get(&ticket).ok()?.start(),
-         move |platform, selection, deadline, live| platform.save_soundboard_sound(clip, selection, deadline, live),
+         move |platform, selection, deadline, live| {
+            if as_wav {
+               platform.save_soundboard_wav(clip, selection, deadline, live)
+            } else {
+               platform.save_soundboard_sound(clip, selection, deadline, live)
+            }
+         },
       ).await;
       let result = match result {
          Ok(result) => result,

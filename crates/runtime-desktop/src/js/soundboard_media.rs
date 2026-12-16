@@ -11,6 +11,7 @@ use phoenix_runtime::{
 use super::{
    current_place::{canonical, verified_guild_voice_place},
    local_file::{OpenDialog, SaveResult, choose_and_save},
+   soundboard_preview::decode_wav,
 };
 
 const MAX_BYTES: usize = 1 << 20;
@@ -25,6 +26,9 @@ pub(super) struct DownloadedSound {
 #[derive(Clone, Copy)]
 pub(super) enum DownloadError { Stale, InvalidAudio, Failed }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SaveFormat { Original, Wav }
+
 pub(super) fn foreground_matches(files: &Path, selection: &SessionSelection, clip: SoundboardSaveRequest) -> bool {
    verified_guild_voice_place(files).is_some_and(|(current, room)| {
       current == *selection && current.account == clip.account
@@ -35,6 +39,7 @@ pub(super) fn foreground_matches(files: &Path, selection: &SessionSelection, cli
 
 pub(crate) fn save(
    clip: SoundboardSaveRequest, selection: &SessionSelection, deadline: Instant, ticket_live: &dyn Fn() -> bool,
+   format: SaveFormat,
 ) -> ResultKind {
    let Some(state) = phoenix_runtime::state() else { return ResultKind::Unavailable };
    let files = state.files_dir();
@@ -44,7 +49,7 @@ pub(crate) fn save(
    }
    // The same lease used by other Sunbird file dialogs stays held from the fetch through the modal.
    let Some(_dialog) = OpenDialog::acquire() else { return ResultKind::Unavailable };
-   save_clip(clip.sound_id, deadline, live, crate::fetch::send_bounded, |filename| {
+   save_clip(clip.sound_id, format, deadline, live, crate::fetch::send_bounded, |filename| {
       phoenix_ui_desktop::pick_save_path("Sunbird – Save Discord soundboard sound", filename)
          .map_err(|_| SaveResult::Failed)
    })
@@ -52,6 +57,7 @@ pub(crate) fn save(
 
 fn save_clip(
    sound_id: u64,
+   format: SaveFormat,
    deadline: Instant,
    still_current: impl Fn() -> bool,
    send: impl FnOnce(&Request, BinaryLimits) -> Result<Response, FetchError>,
@@ -61,7 +67,11 @@ fn save_clip(
       return ResultKind::Unavailable;
    }
    let live = || Instant::now() < deadline && still_current();
-   let DownloadedSound { bytes, extension } = match download_sound(sound_id, deadline, &live, send) {
+   let sound = download_sound(sound_id, deadline, &live, send).and_then(|sound| match format {
+      SaveFormat::Original => Ok(sound),
+      SaveFormat::Wav => decode_wav(sound, &live),
+   });
+   let DownloadedSound { bytes, extension } = match sound {
       Ok(sound) => sound,
       Err(DownloadError::Stale) => return ResultKind::Stale,
       Err(DownloadError::InvalidAudio) => return ResultKind::InvalidAudio,
@@ -157,6 +167,7 @@ fn audio_extension(bytes: &[u8]) -> Option<&'static str> {
 mod tests {
    use std::cell::Cell;
    use super::*;
+   use SaveFormat::{Original, Wav};
 
    const MP3: &[u8] = &[0xff, 0xfb, 0x90, 0x00, 0x00];
 
@@ -187,7 +198,7 @@ mod tests {
    #[test]
    fn only_uses_an_anonymous_bounded_get_and_the_explicit_file_chooser() {
       let stop = deadline();
-      let result = save_clip(42, stop, || true, |request, limits| {
+      let result = save_clip(42, Original, stop, || true, |request, limits| {
          assert_eq!(request.url, "https://cdn.discordapp.com/soundboard-sounds/42");
          assert_eq!(request.method, "GET");
          assert_eq!(limits.max_bytes, MAX_BYTES);
@@ -206,22 +217,22 @@ mod tests {
       for (status, body, expected) in [(302, MP3, ResultKind::Failed), (404, MP3, ResultKind::Failed),
          (200, b"this is text".as_slice(), ResultKind::InvalidAudio)]
       {
-         let result = save_clip(1, deadline(), || true, |_, _| Ok(response(status, body)), |_| panic!("unexpected picker"));
+         let result = save_clip(1, Original, deadline(), || true, |_, _| Ok(response(status, body)), |_| panic!("unexpected picker"));
          assert_eq!(result, expected);
       }
       let oversize = vec![0; MAX_BYTES + 1];
-      let result = save_clip(1, deadline(), || true, |_, _| Ok(response(200, &oversize)), |_| panic!("unexpected picker"));
+      let result = save_clip(1, Original, deadline(), || true, |_, _| Ok(response(200, &oversize)), |_| panic!("unexpected picker"));
       assert_eq!(result, ResultKind::InvalidAudio);
    }
 
    #[test]
    fn stale_requests_never_fetch_open_or_commit_the_selected_file() {
-      let expired = save_clip(42, Instant::now(), || true, |_, _| panic!("unexpected network"), |_| panic!("unexpected picker"));
+      let expired = save_clip(42, Original, Instant::now(), || true, |_, _| panic!("unexpected network"), |_| panic!("unexpected picker"));
       assert_eq!(expired, ResultKind::Stale);
       let live = Cell::new(false);
-      assert_eq!(save_clip(42, deadline(), || live.get(), |_, _| panic!("unexpected network"), |_| panic!("unexpected picker")), ResultKind::Stale);
+      assert_eq!(save_clip(42, Original, deadline(), || live.get(), |_, _| panic!("unexpected network"), |_| panic!("unexpected picker")), ResultKind::Stale);
       live.set(true);
-      let result = save_clip(42, deadline(), || live.get(), |_, _| {
+      let result = save_clip(42, Original, deadline(), || live.get(), |_, _| {
          live.set(false);
          Ok(response(200, MP3))
       }, |_| panic!("unexpected picker"));
@@ -231,7 +242,7 @@ mod tests {
       let output = folder.join(format!("sunbird-test-stale-{}.mp3", std::process::id()));
       assert!(!output.exists());
       live.set(true);
-      let result = save_clip(42, deadline(), || live.get(), |_, _| Ok(response(200, MP3)), |_| {
+      let result = save_clip(42, Original, deadline(), || live.get(), |_, _| Ok(response(200, MP3)), |_| {
          live.set(false);
          Ok(Some(output.clone()))
       });
@@ -246,9 +257,9 @@ mod tests {
       let wrong = folder.join("different.txt");
       let selected = folder.join("chosen.MP3");
       let send = |_: &Request, _| Ok(response(200, MP3));
-      let invalid = save_clip(42, deadline(), || true, send, |_| Ok(Some(wrong.clone())));
-      let saved = save_clip(42, deadline(), || true, send, |_| Ok(Some(selected.clone())));
-      let replacement = save_clip(42, deadline(), || true, |_, _| Ok(response(200, &[0xff, 0xfb, 0x90, 0x00, 0x01])),
+      let invalid = save_clip(42, Original, deadline(), || true, send, |_| Ok(Some(wrong.clone())));
+      let saved = save_clip(42, Original, deadline(), || true, send, |_| Ok(Some(selected.clone())));
+      let replacement = save_clip(42, Original, deadline(), || true, |_, _| Ok(response(200, &[0xff, 0xfb, 0x90, 0x00, 0x01])),
          |_| Ok(Some(selected.clone())));
       let bytes = std::fs::read(&selected);
       let wrong_exists = wrong.exists();
@@ -261,5 +272,50 @@ mod tests {
       assert_eq!(replacement, ResultKind::Exists);
       assert_eq!(bytes.unwrap(), MP3);
       assert!(!wrong_exists);
+   }
+
+   #[test]
+   fn wav_uses_the_same_picker_and_writes_the_decoded_amplitude() {
+      const TONE: &[u8] = include_bytes!("soundboard_preview/fixtures/tone-opus.ogg");
+      let folder = std::env::temp_dir().join(format!("sunbird-test-wav-save-{}", std::process::id()));
+      std::fs::create_dir(&folder).unwrap();
+      let target = folder.join("selected.WAV");
+      let send = |_: &Request, _| Ok(response(200, TONE));
+      let select = |name: &str| {
+         assert_eq!(name, "sound-42.wav");
+         Ok(Some(target.clone()))
+      };
+      let result = save_clip(42, Wav, deadline(), || true, send, select);
+      let second = save_clip(42, Wav, deadline(), || true, send, select);
+      let bytes = std::fs::read(&target);
+      if target.exists() {
+         std::fs::remove_file(target).unwrap();
+      }
+      std::fs::remove_dir(folder).unwrap();
+      assert_eq!(result, ResultKind::Saved);
+      assert_eq!(second, ResultKind::Exists);
+      let bytes = bytes.unwrap();
+      assert_eq!(&bytes[..4], b"RIFF");
+      assert_eq!(&bytes[8..12], b"WAVE");
+      assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 48_000);
+      let peak = bytes[44..].chunks_exact(2)
+         .map(|pair| i16::from_le_bytes(pair.try_into().unwrap()).unsigned_abs()).max().unwrap();
+      assert!(peak > 1_000, "the preview gain must not carry over to WAV");
+   }
+
+   #[test]
+   fn wave_decode_failure_or_revocation_never_creates_a_file() {
+      let result = save_clip(42, Wav, deadline(), || true, |_, _| Ok(response(200, MP3)), |_| panic!("unexpected picker"));
+      assert_eq!(result, ResultKind::InvalidAudio);
+      let live = Cell::new(true);
+      let output = std::env::temp_dir().join(format!("sunbird-test-wav-stale-{}.wav", std::process::id()));
+      let result = save_clip(42, Wav, deadline(), || live.get(), |_, _| {
+         Ok(response(200, include_bytes!("soundboard_preview/fixtures/tone-vorbis.ogg")))
+      }, |_| {
+         live.set(false);
+         Ok(Some(output.clone()))
+      });
+      assert_eq!(result, ResultKind::Stale);
+      assert!(!output.exists());
    }
 }

@@ -35,4 +35,8 @@ interface soundboard-media {
    /// The host checks the same foreground account, guild and selected voice or stage channel
    /// throughout the save. The save operation expires after one minute, including the dialog.
    save-for-foreground: async func(ticket: borrow<save-ticket>, clip: sound) -> save-result;
+
+   /// Saves a decoded clip as a 16-bit PCM WAV using the same scope, one-use ticket and dialog.
+   /// This preserves the clip's sample rate, channel count and amplitude up to PCM quantization.
+   save-wav-for-foreground: async func(ticket: borrow<save-ticket>, clip: sound) -> save-result;
 }

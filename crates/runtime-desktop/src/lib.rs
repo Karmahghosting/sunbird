@@ -977,7 +977,18 @@ impl Platform for Desktop {
       deadline: std::time::Instant,
       ticket_live: &dyn Fn() -> bool,
    ) -> phoenix_runtime::SoundboardSaveResult {
-      js::soundboard_media::save(clip, selection, deadline, ticket_live)
+      js::soundboard_media::save(clip, selection, deadline, ticket_live, js::soundboard_media::SaveFormat::Original)
+   }
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn save_soundboard_wav(
+      &self,
+      clip: phoenix_runtime::SoundboardSaveRequest,
+      selection: &store::SessionSelection,
+      deadline: std::time::Instant,
+      ticket_live: &dyn Fn() -> bool,
+   ) -> phoenix_runtime::SoundboardSaveResult {
+      js::soundboard_media::save(clip, selection, deadline, ticket_live, js::soundboard_media::SaveFormat::Wav)
    }
 
    #[cfg(all(windows, target_arch = "x86_64"))]

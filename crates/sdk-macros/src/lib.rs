@@ -51,6 +51,7 @@ enum Grant {
    DiscordWrite,
    Http,
    SoundboardSave,
+   SoundboardPreview,
    Messages,
    Native,
    GatewaySend,
@@ -65,6 +66,7 @@ impl Grant {
          "discord_write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
          "soundboard_save" => Ok(Self::SoundboardSave),
+         "soundboard_preview" => Ok(Self::SoundboardPreview),
          "messages" => Ok(Self::Messages),
          "native" => Ok(Self::Native),
          "gateway_send" => Ok(Self::GatewaySend),
@@ -72,7 +74,7 @@ impl Grant {
             Err(syn::Error::new(
                ident.span(),
                "not a grant: gateway, rewrite, discord_read, discord_write, http, messages, \
-                native, gateway_send, soundboard_save",
+                native, gateway_send, soundboard_save, soundboard_preview",
             ))
          },
       }
@@ -86,6 +88,7 @@ impl Grant {
          Self::DiscordWrite => "with-discord-write",
          Self::Http => "with-http",
          Self::SoundboardSave => "with-soundboard-media",
+         Self::SoundboardPreview => "with-soundboard-preview",
          Self::Messages => "with-messages",
          Self::Native => "with-native",
          Self::GatewaySend => "with-gateway-send",

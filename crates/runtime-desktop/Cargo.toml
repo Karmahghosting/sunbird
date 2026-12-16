@@ -22,6 +22,11 @@ brotli-decompressor = "5"
 sha2                = { default-features = false, version = "0.11" }
 tar                 = { default-features = false, version = "0.4" }
 
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+symphonia       = { default-features = false, features = [ "ogg", "mp3", "vorbis", "id3v2" ], version = "=0.6.1" }
+symphonia-opus  = "=0.1.3"
+windows         = { default-features = false, features = [ "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_System_Com_StructuredStorage", "Win32_System_Variant" ], version = "=0.62.2" }
+
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = { workspace = true }
 

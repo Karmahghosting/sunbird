@@ -55,6 +55,8 @@ pub enum Permission {
    Http,
    /// Saving one public Discord soundboard clip with the device's Save dialog.
    SoundboardSave,
+   /// Previewing one public Discord soundboard clip on the local audio output.
+   SoundboardPreview,
    /// Reading and rewriting message and composer text.
    Messages,
    /// Host modules and the raw view tree. Implies the rest but `Native`.
@@ -75,6 +77,7 @@ impl Permission {
          Self::DiscordWrite => "Discord API writes",
          Self::Http => "Web requests",
          Self::SoundboardSave => "Save soundboard clips",
+         Self::SoundboardPreview => "Preview soundboard clips",
          Self::Messages => "Messages",
          Self::Hooks => "Hooks",
          Self::Native => "Native code",
@@ -91,6 +94,7 @@ impl Permission {
          Self::DiscordWrite => "change anything as you",
          Self::Http => "any host",
          Self::SoundboardSave => "public Discord soundboard clips with the Save dialog",
+         Self::SoundboardPreview => "public Discord soundboard clips on the local audio output",
          Self::Messages => "read and rewrite",
          Self::Hooks => "full access",
          Self::Native => "runs its own code, unchecked",
@@ -108,6 +112,7 @@ impl fmt::Display for Permission {
          Self::DiscordWrite => "discord-write",
          Self::Http => "http",
          Self::SoundboardSave => "soundboard-save",
+         Self::SoundboardPreview => "soundboard-preview",
          Self::Messages => "messages",
          Self::Hooks => "hooks",
          Self::Native => "native",
@@ -127,6 +132,7 @@ impl FromStr for Permission {
          "discord-write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
          "soundboard-save" => Ok(Self::SoundboardSave),
+         "soundboard-preview" => Ok(Self::SoundboardPreview),
          "messages" => Ok(Self::Messages),
          "hooks" => Ok(Self::Hooks),
          "native" => Ok(Self::Native),

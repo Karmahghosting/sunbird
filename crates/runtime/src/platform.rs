@@ -936,7 +936,7 @@ pub enum CommandOutcome {
    Send(String),
 }
 
-/// Identifiers for a public soundboard save in an independently verified foreground room.
+/// Identifiers for a public soundboard clip in an independently verified foreground room.
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SoundboardSaveRequest {
@@ -955,6 +955,17 @@ pub enum SoundboardSaveResult {
    Unavailable,
    Exists,
    InvalidLocation,
+   InvalidAudio,
+   Failed,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SoundboardPreviewResult {
+   Played,
+   Cancelled,
+   Stale,
+   Unavailable,
    InvalidAudio,
    Failed,
 }
@@ -1009,6 +1020,19 @@ pub trait Platform: Sync {
       _ticket_live: &dyn Fn() -> bool,
    ) -> SoundboardSaveResult {
       SoundboardSaveResult::Unavailable
+   }
+
+   /// Previews one sound on an independent local output, with no guest path or media URL.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn preview_soundboard_sound(
+      &self,
+      _clip: SoundboardSaveRequest,
+      _volume: u8,
+      _selection: &crate::store::SessionSelection,
+      _deadline: std::time::Instant,
+      _ticket_live: &dyn Fn() -> bool,
+   ) -> SoundboardPreviewResult {
+      SoundboardPreviewResult::Unavailable
    }
 
    /// Runs `sql` with `args` bound to its `?`s over the cache at `database`.

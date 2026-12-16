@@ -19,6 +19,8 @@ mod scoped_pages;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) mod soundboard_media;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod soundboard_preview;
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod window_caption;
 
 use std::{

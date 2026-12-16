@@ -1,6 +1,6 @@
 //! Windows save dialog for the WASM soundboard media capability.
 
-use std::{path::PathBuf, time::{Duration, Instant}};
+use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 
 use phoenix_runtime::{
    SoundboardSaveRequest, SoundboardSaveResult as ResultKind,
@@ -17,18 +17,28 @@ const MAX_BYTES: usize = 1 << 20;
 const FETCH_TIME: Duration = Duration::from_secs(12);
 const CDN: &str = "https://cdn.discordapp.com/soundboard-sounds/";
 
+pub(super) struct DownloadedSound {
+   pub bytes: Vec<u8>,
+   pub extension: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DownloadError { Stale, InvalidAudio, Failed }
+
+pub(super) fn foreground_matches(files: &Path, selection: &SessionSelection, clip: SoundboardSaveRequest) -> bool {
+   verified_guild_voice_place(files).is_some_and(|(current, room)| {
+      current == *selection && current.account == clip.account
+         && room.channel.as_deref().and_then(canonical) == Some(clip.channel)
+         && room.guild.as_deref().and_then(canonical) == Some(clip.guild)
+   })
+}
+
 pub(crate) fn save(
    clip: SoundboardSaveRequest, selection: &SessionSelection, deadline: Instant, ticket_live: &dyn Fn() -> bool,
 ) -> ResultKind {
    let Some(state) = phoenix_runtime::state() else { return ResultKind::Unavailable };
    let files = state.files_dir();
-   let live = || {
-      ticket_live() && Instant::now() < deadline && verified_guild_voice_place(&files).is_some_and(|(current, room)| {
-         current == *selection && current.account == clip.account
-            && room.channel.as_deref().and_then(canonical) == Some(clip.channel)
-            && room.guild.as_deref().and_then(canonical) == Some(clip.guild)
-      }) && ticket_live()
-   };
+   let live = || ticket_live() && Instant::now() < deadline && foreground_matches(&files, selection, clip) && ticket_live();
    if !live() {
       return ResultKind::Stale;
    }
@@ -51,30 +61,14 @@ fn save_clip(
       return ResultKind::Unavailable;
    }
    let live = || Instant::now() < deadline && still_current();
-   if !live() {
-      return ResultKind::Stale;
-   }
-   let request = Request {
-      url: format!("{CDN}{sound_id}"),
-      method: "GET".to_owned(),
-      headers: Vec::new(),
-      body: None,
-      follow_redirects: false,
+   let DownloadedSound { bytes, extension } = match download_sound(sound_id, deadline, &live, send) {
+      Ok(sound) => sound,
+      Err(DownloadError::Stale) => return ResultKind::Stale,
+      Err(DownloadError::InvalidAudio) => return ResultKind::InvalidAudio,
+      Err(DownloadError::Failed) => return ResultKind::Failed,
    };
-   let response = send(&request, BinaryLimits { max_bytes: MAX_BYTES, deadline: deadline.min(Instant::now() + FETCH_TIME) });
-   if !live() {
-      return ResultKind::Stale;
-   }
-   let Ok(response) = response else { return ResultKind::Failed };
-   if response.status != 200 {
-      return ResultKind::Failed;
-   }
-   if response.body.len() > MAX_BYTES {
-      return ResultKind::InvalidAudio;
-   }
-   let Some(extension) = audio_extension(&response.body) else { return ResultKind::InvalidAudio };
    let filename = format!("sound-{sound_id}.{extension}");
-   let result = choose_and_save(&response.body, &live, || {
+   let result = choose_and_save(&bytes, &live, || {
       let selected = select(&filename)?;
       if selected.as_ref().is_some_and(|path| !path.extension().and_then(|value| value.to_str())
          .is_some_and(|value| value.eq_ignore_ascii_case(extension)))
@@ -92,6 +86,38 @@ fn save_clip(
       SaveResult::Unavailable => ResultKind::Unavailable,
       SaveResult::Failed => ResultKind::Failed,
    }
+}
+
+pub(super) fn download_sound(
+   sound_id: u64, deadline: Instant, live: &dyn Fn() -> bool,
+   send: impl FnOnce(&Request, BinaryLimits) -> Result<Response, FetchError>,
+) -> Result<DownloadedSound, DownloadError> {
+   if sound_id == 0 {
+      return Err(DownloadError::Failed);
+   }
+   if Instant::now() >= deadline || !live() {
+      return Err(DownloadError::Stale);
+   }
+   let request = Request {
+      url: format!("{CDN}{sound_id}"),
+      method: "GET".to_owned(),
+      headers: Vec::new(),
+      body: None,
+      follow_redirects: false,
+   };
+   let response = send(&request, BinaryLimits { max_bytes: MAX_BYTES, deadline: deadline.min(Instant::now() + FETCH_TIME) });
+   if Instant::now() >= deadline || !live() {
+      return Err(DownloadError::Stale);
+   }
+   let response = response.map_err(|_| DownloadError::Failed)?;
+   if response.status != 200 {
+      return Err(DownloadError::Failed);
+   }
+   if response.body.len() > MAX_BYTES {
+      return Err(DownloadError::InvalidAudio);
+   }
+   let extension = audio_extension(&response.body).ok_or(DownloadError::InvalidAudio)?;
+   Ok(DownloadedSound { bytes: response.body, extension })
 }
 
 /// Identifies the audio container for the filename without decoding untrusted media.

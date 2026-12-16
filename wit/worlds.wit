@@ -53,6 +53,10 @@ world with-soundboard-media {
    import soundboard-media;
 }
 
+world with-soundboard-preview {
+   import soundboard-preview;
+}
+
 world with-messages {
    import messages;
 }
@@ -73,6 +77,7 @@ world plugin {
    include with-discord-write;
    include with-http;
    include with-soundboard-media;
+   include with-soundboard-preview;
    include with-messages;
    include with-native;
    include with-gateway-send;

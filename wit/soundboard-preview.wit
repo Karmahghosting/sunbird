@@ -1,0 +1,37 @@
+package sunbird:plugin@0.1.0;
+
+/// A separate grant for playing a public Discord soundboard clip on the local output.
+interface soundboard-preview {
+   use types.{snowflake};
+
+   record sound {
+      account: snowflake,
+      guild: snowflake,
+      channel: snowflake,
+      sound-id: snowflake,
+      /// Percentage of the preview's own volume, capped at 20 by the host. Zero skips playback.
+      volume: u8,
+   }
+
+   enum preview-result {
+      played,
+      cancelled,
+      stale,
+      unavailable,
+      invalid-audio,
+      failed,
+   }
+
+   /// A one-use lease. Cancel or drop it when the owning view closes or changes voice scope.
+   resource preview-ticket {
+      cancel: func();
+   }
+
+   new-preview-ticket: func() -> result<preview-ticket, preview-result>;
+
+   /// Previews one verified log entry after an explicit UI action. Windows x64 only. The host
+   /// fetches the clip anonymously from Discord's public CDN and plays it from memory on a
+   /// separate local output. The host checks the same foreground account and selected voice or
+   /// stage channel throughout playback.
+   preview-for-foreground: async func(ticket: borrow<preview-ticket>, clip: sound) -> preview-result;
+}

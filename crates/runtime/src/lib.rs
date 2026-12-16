@@ -139,7 +139,7 @@ pub use platform::{
 
 pub use plugin_platform::PluginPlatform;
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub use platform::{SoundboardSaveRequest, SoundboardSaveResult};
+pub use platform::{SoundboardPreviewResult, SoundboardSaveRequest, SoundboardSaveResult};
 
 #[derive(Debug, flub::Error)]
 pub enum Error {

@@ -980,6 +980,18 @@ impl Platform for Desktop {
       js::soundboard_media::save(clip, selection, deadline, ticket_live)
    }
 
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn preview_soundboard_sound(
+      &self,
+      clip: phoenix_runtime::SoundboardSaveRequest,
+      volume: u8,
+      selection: &store::SessionSelection,
+      deadline: std::time::Instant,
+      ticket_live: &dyn Fn() -> bool,
+   ) -> phoenix_runtime::SoundboardPreviewResult {
+      js::soundboard_preview::preview(clip, volume, selection, deadline, ticket_live)
+   }
+
    fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
       phoenix_runtime::store::sqlite(database, sql, args)
    }

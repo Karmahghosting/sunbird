@@ -23,6 +23,7 @@
 //! The profile test uses the same isolated directories, requires no bundle,
 //! and runs separately as `js::sidecar_read::artifact_fixture::scoped_profile_patch_revokes_old_account`.
 //! The guild test is `js::sidecar_read::artifact_fixture::scoped_guild_profile_checks_selected_channel`.
+//! The emoji test is `js::sidecar_read::artifact_fixture::guild_emoji_does_not_confirm_after_channel_change`.
 
 use std::{
    env, fs,
@@ -34,6 +35,7 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::registry::GatewayRegistry;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rquickjs::{Ctx, Exception, FromJs, Function, JsLifetime, Object};
 use serde_json::{Value, json};
 
@@ -41,6 +43,7 @@ use crate::{
    Code, DiscordBuild, Holding, Notice, Plugin, Platform, PluginState, Tweak, UiRefusal,
    discord::{self, Authorization, DiscordError, ForegroundSession, SessionId},
    fetch::{FetchError, Request, Response},
+   guild_emoji::{GuildEmoji, Refusal as EmojiRefusal, Result as EmojiResult},
    permissions::Permissions,
    profile_images::{GuildPlace, GuildProfile, ProfileImages},
    sidecar_read::{ConsentChoice, ConsentPrompt},
@@ -170,6 +173,20 @@ impl Platform for Recorder {
       fixture.reply(account, request.body(), json!({
          "user":{"id":account.to_string()}, "guild_id":place.guild.to_string(), "nick":"Test", "roles":["1"],
       }))
+   }
+
+   fn discord_create_guild_emoji(
+      &self, scope: &ForegroundSession, request: &GuildEmoji, live: Arc<AtomicBool>,
+   ) -> EmojiResult {
+      let Some(fixture) = self.profile.as_ref() else { return EmojiResult::refused(EmojiRefusal::Unavailable) };
+      let place = request.place();
+      if !live.load(Ordering::Acquire) || !self.discord_guild_profile_is_current(scope, place) {
+         return EmojiResult::refused(EmojiRefusal::Stale);
+      }
+      let account = scope.selection.account;
+      fixture.reply(account, request.body(), json!({
+         "id":"55", "name":"fixture_emoji", "animated":false, "guild_id":place.guild.to_string(), "roles":["1"],
+      })).map_or(EmojiResult::Unconfirmed, |response| request.confirm(account, response))
    }
 
    fn authorize(&self, _request: &Authorization) -> Result<String, DiscordError> { Err(DiscordError::NoSession) }
@@ -466,4 +483,48 @@ fn scoped_guild_profile_checks_selected_channel() {
    wait(|| !js::<String>("fixture.error").is_empty());
    assert!(js::<String>("fixture.error").contains("channel"));
    assert!(js::<bool>("fixture.result === ''"));
+}
+
+#[test]
+#[ignore = "requires an isolated test process and empty test directories"]
+fn guild_emoji_does_not_confirm_after_channel_change() {
+   const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAADklEQVR4nGNsYGBiYAAAApIAhPd8o1gAAAAASUVORK5CYII=";
+   let root = isolated_root();
+   let place = GuildPlace { guild: 72_u64.try_into().unwrap(), channel: 73_u64.try_into().unwrap() };
+   let recorder = start_profile_fixture(&root, Some(place));
+   let fixture = recorder.profile.as_ref().unwrap();
+   let writes = &fixture.writes;
+   let bytes = serde_json::to_string(&STANDARD.decode(PNG).unwrap()).unwrap();
+   let run = |slot: &str| js::<()>(&format!(r#"(() => {{
+      fixture.{slot} = '';
+      fixture.phoenix.discord.createGuildEmojiForForeground('{ACCOUNT}', '72', '73', 'fixture_emoji',
+         {{ format: 'png', bytes: new Uint8Array({bytes}) }})
+         .then(result => {{ fixture.{slot} = JSON.stringify(result); }});
+   }})()"#));
+   let result = |slot: &str| {
+      let script = format!("fixture.{slot}");
+      wait(|| !js::<String>(&script).is_empty());
+      serde_json::from_str::<Value>(&js::<String>(&script)).unwrap()
+   };
+
+   run("first");
+   wait(|| lock(writes).len() == 1);
+   run("busy");
+   assert_eq!(result("busy"), json!({"status":"refused", "reason":"busy"}));
+   {
+      let recorded = lock(writes);
+      assert_eq!(recorded[0].0.to_string(), ACCOUNT);
+      assert_eq!(recorded[0].1, json!({"name":"fixture_emoji", "image":format!("data:image/png;base64,{PNG}")}));
+      recorded[0].2.answer(true);
+   }
+   assert_eq!(result("first"), json!({"status":"created", "emoji":{"id":"55", "name":"fixture_emoji", "animated":false}}));
+
+   run("changed");
+   wait(|| lock(writes).len() == 2);
+   *lock(&fixture.place) = Some(GuildPlace { channel: 74_u64.try_into().unwrap(), ..place });
+   lock(writes)[1].2.answer(true);
+   assert_eq!(result("changed"), json!({"status":"unconfirmed"}));
+   run("stale");
+   assert_eq!(result("stale"), json!({"status":"refused", "reason":"stale"}));
+   assert_eq!(lock(writes).len(), 2);
 }

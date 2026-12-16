@@ -2617,7 +2617,7 @@ pub fn open_page_freeing(spec: PageModalSpec, on_close: OnClose) -> u64 {
 
 fn open_page_with(spec: PageModalSpec, on_close: Option<OnClose>, on_replace: bool) -> u64 {
    let id = next_page_id();
-   open_registered_page(id, spec, on_close.map(|run| (run, on_replace)), None);
+   open_registered_page(id, spec, on_close.map(|run| (run, on_replace)), None, None);
    id
 }
 
@@ -2627,7 +2627,13 @@ pub fn next_page_id() -> u64 {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn open_scoped_page(id: u64, spec: PageModalSpec, on_close: OnClose) {
-   open_registered_page(id, spec, None, Some(on_close));
+   open_registered_page(id, spec, None, Some(on_close), None);
+}
+
+/// Replaces only the scoped page whose visible native button opened its companion.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn open_scoped_page_after(from: u64, id: u64, spec: PageModalSpec, on_close: OnClose) -> bool {
+   open_registered_page(id, spec, None, Some(on_close), Some(from))
 }
 
 fn open_registered_page(
@@ -2635,8 +2641,12 @@ fn open_registered_page(
    spec: PageModalSpec,
    legacy: Option<(OnClose, bool)>,
    scoped: Option<OnClose>,
-) {
+   from: Option<u64>,
+) -> bool {
    let mut guard = active_modal();
+   if from.is_some_and(|page| !scoped_page_is_active(&guard, page)) {
+      return false;
+   }
    if let Some(ActiveModal::Choice { choice, .. }) = &guard.active {
       choice.pick(-1);
    }
@@ -2652,6 +2662,7 @@ fn open_registered_page(
       page_work(move || run());
    }
    refresh_overlays();
+   true
 }
 
 /// Takes page `id`'s `on_close`, if it still has one.
@@ -2876,7 +2887,10 @@ pub fn close_page(id: u64) -> bool {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn scoped_page_active(id: u64) -> bool {
-   let state = active_modal();
+   scoped_page_is_active(&active_modal(), id)
+}
+
+fn scoped_page_is_active(state: &ModalState, id: u64) -> bool {
    state.scoped_id() == Some(id)
       && matches!(&state.active, Some(ActiveModal::Page { id: current, .. }) if *current == id)
 }
@@ -6541,7 +6555,7 @@ mod tests {
 mod scoped_tests {
    use super::{
       ActiveModal, Choice, MAX_PAGE_INPUT, ModalState, PageModalSpec, ScopedInput,
-      modal_page, scoped_input, valid_page_input,
+      modal_page, scoped_input, scoped_page_is_active, valid_page_input,
    };
    use std::{sync::Arc, time::Instant};
 
@@ -6572,6 +6586,21 @@ mod scoped_tests {
       assert!(!state.revoke_page(7));
       assert!(state.revoke_page(8));
       assert!(state.render_frame(now).is_none());
+   }
+
+   #[test]
+   fn companion_launch_requires_the_visible_source_page_instance() {
+      let now = Instant::now();
+      let mut state = scoped(now);
+      assert!(scoped_page_is_active(&state, 8));
+      assert!(!scoped_page_is_active(&state, 7));
+      assert!(state.open_scoped_input(8, String::new(), field(), now));
+      assert!(!scoped_page_is_active(&state, 8));
+      assert!(state.close(now));
+      assert!(scoped_page_is_active(&state, 8));
+      state.open(page(9), now);
+      assert!(!scoped_page_is_active(&state, 8));
+      assert!(!scoped_page_is_active(&state, 9));
    }
 
    #[test]

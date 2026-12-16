@@ -285,6 +285,7 @@ mod tests {
                header: Header::default(),
                state: Mutex::new(Lifecycle::Running { session, traps: 0 }),
                settings_share: Some(offer),
+               companion_settings: None,
             }
          });
          lock(&host.plugins).insert(name.clone(), plugin.clone());

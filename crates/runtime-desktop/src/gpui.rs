@@ -59,6 +59,9 @@ mod plugin_page;
 mod plugins;
 mod themes;
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use plugin_page::open_companion as open_companion_plugin;
+
 use crate::sret_wrap;
 
 /// `gpui::SharedString` (24 bytes): tag `0x18` is `Static(&'static str)` and

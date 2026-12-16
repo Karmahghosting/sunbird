@@ -126,13 +126,13 @@ fn declarations(source: &str) -> Option<BTreeMap<String, Peer>> {
    (!reads.is_empty()).then_some(reads)
 }
 
-fn identifier(value: &str) -> bool {
+pub(crate) fn identifier(value: &str) -> bool {
    (1..=96).contains(&value.len())
       && value.as_bytes()[0].is_ascii_alphabetic()
       && value.bytes().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
 }
 
-fn suite_id(value: &str) -> bool {
+pub(crate) fn suite_id(value: &str) -> bool {
    value.len() <= 96 && value.contains('.') && value.split('.').all(identifier)
 }
 

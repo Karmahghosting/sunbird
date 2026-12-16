@@ -1704,6 +1704,7 @@ declare namespace Phoenix {
   }
 
   interface PageButton {
+    companionPlugin?: never;
     label: string;
     /// A `res://` drawable URI, or a message action accessibility id to borrow its icon.
     icon?: Icon;
@@ -1714,6 +1715,12 @@ declare namespace Phoenix {
     primary?: boolean;
     onPress(): void;
   }
+
+  /// Opens a mutually declared companion's Sunbird settings on this native button press.
+  type CompanionPageButton = Pick<PageButton, "label" | "icon" | "size"> & {
+    companionPlugin: string;
+    onPress?: never;
+  };
 
   /// A track dragged in the section's own units. `onSlide` runs while a thumb moves and
   /// once more on release; until a moment after release the thumb shows the drag, not the
@@ -1793,7 +1800,8 @@ declare namespace Phoenix {
       }));
 
   type RevocablePageSection =
-    | PageSection
+    | Exclude<PageSection, { type: "buttons" }>
+    | (PageSectionLayout & { type: "buttons"; title?: string; buttons: (PageButton | CompanionPageButton)[] })
     | {
         type: "input";
         title?: string;
@@ -1901,6 +1909,10 @@ declare namespace Phoenix {
   /// land a moment after the screen they belong to. Everything goes away when the plugin is
   /// turned off.
   interface Ui {
+    /// States of installed WASM companions that declare this coordinator and match its digest pins.
+    /// Only available on the supported Windows x64 build and in the current foreground account.
+    companionPluginStates?(): Readonly<Record<string, "enabled" | "disabled" | "unsupported" | "failed">>;
+
     /// The selected Discord conversation and foreground account, on desktop.
     /// Snowflakes are decimal strings. The channel is null when its selection
     /// cannot be verified; a verified DM has a channel but no guild.

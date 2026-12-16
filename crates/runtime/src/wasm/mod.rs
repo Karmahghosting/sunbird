@@ -159,6 +159,8 @@ struct Manifest {
    restart:     bool,
    #[cfg(all(windows, target_arch = "x86_64"))]
    settings_share: Option<Box<serde_json::value::RawValue>>,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   companion_settings: Option<Box<serde_json::value::RawValue>>,
 }
 
 impl Manifest {
@@ -384,6 +386,8 @@ pub(crate) struct Plugin {
    state:  Mutex<Lifecycle>,
    #[cfg(all(windows, target_arch = "x86_64"))]
    settings_share: Option<crate::sidecar_read::Offer>,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   companion_settings: Option<crate::js::companion::Offer>,
 }
 
 pub(super) struct Checked {
@@ -787,7 +791,7 @@ impl Host {
       let Choices { enabled, chosen } = choices;
       let requested = manifest.starts(enabled);
       #[cfg(all(windows, target_arch = "x86_64"))]
-      let settings_share = sidecar_offer(bytes, &manifest);
+      let (settings_share, companion_settings) = settings_offers(bytes, &manifest);
       let header = Header {
          platform:    manifest.platform,
          description: manifest.description,
@@ -825,6 +829,8 @@ impl Host {
          state: Mutex::new(state),
          #[cfg(all(windows, target_arch = "x86_64"))]
          settings_share,
+         #[cfg(all(windows, target_arch = "x86_64"))]
+         companion_settings,
       });
       let previous = lock(&self.plugins).insert(name.to_owned(), Arc::clone(&plugin));
       if let Some(previous) = previous {
@@ -1014,6 +1020,30 @@ impl Host {
          .values()
          .map(|plugin| plugin.info())
          .collect()
+   }
+
+   /// Reads only the lifecycle flags of mutually declared WASM companions.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   pub(crate) fn companion_states(
+      &self,
+      coordinator: &str,
+      peers: &BTreeMap<String, crate::js::companion::Peer>,
+   ) -> Vec<(String, &'static str)> {
+      let plugins = lock(&self.plugins);
+      peers.iter().filter_map(|(id, peer)| {
+         let plugin = plugins.get(id)?;
+         let offer = plugin.companion_settings.as_ref()?;
+         if !offer.matches(coordinator, &plugin.sha256, peer) {
+            return None;
+         }
+         let status = match &*lock(&plugin.state) {
+            Lifecycle::Off => "disabled",
+            Lifecycle::Unsupported { .. } => "unsupported",
+            Lifecycle::Failed(_) => "failed",
+            Lifecycle::Starting { .. } | Lifecycle::Running { .. } | Lifecycle::Backoff { .. } => "enabled",
+         };
+         Some((id.clone(), status))
+      }).collect()
    }
 
    pub fn set_enabled(&'static self, name: &str, enabled: bool) -> Result<(), crate::ToggleError> {
@@ -1492,18 +1522,71 @@ pub fn grants_of(name: &str, bytes: &[u8]) -> Result<Permissions, WasmError> {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn sidecar_offer(bytes: &[u8], manifest: &Manifest) -> Option<crate::sidecar_read::Offer> {
-   let raw = manifest.settings_share.as_ref()?;
+fn settings_offers(
+   bytes: &[u8],
+   manifest: &Manifest,
+) -> (Option<crate::sidecar_read::Offer>, Option<crate::js::companion::Offer>) {
+   if manifest.settings_share.is_none() && manifest.companion_settings.is_none() {
+      return (None, None);
+   }
+   if !has_unique_manifest(bytes) {
+      return (None, None);
+   }
+   (
+      manifest.settings_share.as_ref().and_then(|raw| crate::sidecar_read::Offer::parse(raw.get())),
+      manifest.companion_settings.as_ref().and_then(|raw| crate::js::companion::Offer::parse(raw.get())),
+   )
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn has_unique_manifest(bytes: &[u8]) -> bool {
    let mut seen = false;
    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
-      if let wasmparser::Payload::CustomSection(section) = payload.ok()?
+      let Ok(payload) = payload else {
+         return false;
+      };
+      if let wasmparser::Payload::CustomSection(section) = payload
          && section.name() == "sunbird:manifest"
       {
-         if seen { return None; }
+         if seen {
+            return false;
+         }
          seen = true;
       }
    }
-   crate::sidecar_read::Offer::parse(raw.get())
+   seen
+}
+
+/// Immutable target of a native companion page, including its loaded package identity.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) struct CompanionBinding {
+   host: &'static Host,
+   name: String,
+   plugin: Weak<Plugin>,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl CompanionBinding {
+   pub(crate) fn capture(coordinator: &str, name: &str, peer: &crate::js::companion::Peer) -> Option<Self> {
+      let host = host()?;
+      let plugin = host.plugin(name)?;
+      let offer = plugin.companion_settings.as_ref()?;
+      if !offer.matches(coordinator, &plugin.sha256, peer)
+         || matches!(*lock(&plugin.state), Lifecycle::Unsupported { .. })
+      {
+         return None;
+      }
+      Some(Self { host, name: name.to_owned(), plugin: Arc::downgrade(&plugin) })
+   }
+
+   pub(crate) fn name(&self) -> &str {
+      &self.name
+   }
+
+   pub(crate) fn info(&self) -> Option<PluginInfo> {
+      let current = self.host.plugin(&self.name)?;
+      self.plugin.ptr_eq(&Arc::downgrade(&current)).then(|| current.info())
+   }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1681,11 +1764,63 @@ mod platform_tests {
    fn read_sidecar_accepts_only_one_real_manifest_section() {
       let mut bytes = component(r#"{"settings-share":{"suite":"x.y","coordinator":"Desk","keys":[{"key":"x","kind":{"type":"switch"}}]}}"#);
       let parsed = manifest(&bytes).unwrap();
-      assert_eq!(sidecar_offer(&bytes, &parsed).unwrap().coordinator, "Desk");
+      assert_eq!(settings_offers(&bytes, &parsed).0.unwrap().coordinator, "Desk");
       bytes.extend_from_within(8..);
-      assert!(sidecar_offer(&bytes, &parsed).is_none());
+      assert!(settings_offers(&bytes, &parsed).0.is_none());
       let legacy = component(r#"{"version":"1.0.0"}"#);
-      assert!(sidecar_offer(&legacy, &manifest(&legacy).unwrap()).is_none());
+      assert!(settings_offers(&legacy, &manifest(&legacy).unwrap()).0.is_none());
+   }
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   #[test]
+   fn companion_offer_only_trusts_the_unique_component_manifest() {
+      let mut bytes = component(r#"{"companion-settings":{"suite":"x.y","coordinator":"Desk"}}"#);
+      let parsed = manifest(&bytes).unwrap();
+      assert!(settings_offers(&bytes, &parsed).1.is_some());
+      bytes.extend_from_within(8..);
+      assert!(settings_offers(&bytes, &parsed).1.is_none());
+      let malformed = component(r#"{"companion-settings":{"suite":"x.y","coordinator":"Desk","extra":false}}"#);
+      assert!(settings_offers(&malformed, &manifest(&malformed).unwrap()).1.is_none());
+   }
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   #[test]
+   fn companion_states_cover_disabled_packages_and_refuse_changed_installs() {
+      use crate::js::companion::Peer;
+      let inactive = component(r#"{"enabled":false,"companion-settings":{"suite":"x.y","coordinator":"Desk"}}"#);
+      let foreign = component(r#"{"platform":"unknown","companion-settings":{"suite":"x.y","coordinator":"Desk"}}"#);
+      let dir = std::env::temp_dir().join("sunbird-companion-state-test");
+      let host = start(&dir).unwrap();
+      let load = |name, bytes: &[u8]| {
+         let choices = Choices { enabled: Some(false), ..Choices::default() };
+         let checked = host.check_for_choices(name, bytes, &choices).unwrap();
+         assert!(!host.load_checked(name, Source::Bytes(bytes.to_vec().into()), bytes, choices, checked, dir.join(name)));
+      };
+      load("CompanionStateOff", &inactive);
+      load("CompanionStateForeign", &foreign);
+      load("CompanionStateUnlisted", &inactive);
+      let peer = |bytes| Peer { suite: "x.y".to_owned(), sha256: crate::repos::sha256(bytes) };
+      let mut declared = BTreeMap::from([
+         ("CompanionStateOff".to_owned(), peer(&inactive)),
+         ("CompanionStateForeign".to_owned(), peer(&foreign)),
+         ("CompanionStateMissing".to_owned(), peer(&inactive)),
+      ]);
+      assert_eq!(host.companion_states("Desk", &declared), [
+         ("CompanionStateForeign".to_owned(), "unsupported"),
+         ("CompanionStateOff".to_owned(), "disabled"),
+      ]);
+      assert!(host.companion_states("Other", &declared).is_empty());
+      assert!(CompanionBinding::capture("Desk", "CompanionStateForeign", &declared["CompanionStateForeign"]).is_none());
+      let pin = CompanionBinding::capture("Desk", "CompanionStateOff", &declared["CompanionStateOff"]).unwrap();
+      assert!(!pin.info().unwrap().state.is_on());
+      load("CompanionStateOff", &inactive);
+      assert!(pin.info().is_none());
+      declared.get_mut("CompanionStateOff").unwrap().sha256 = "f".repeat(64);
+      assert_eq!(host.companion_states("Desk", &declared), [("CompanionStateForeign".to_owned(), "unsupported")]);
+      assert!(CompanionBinding::capture("Desk", "CompanionStateOff", &declared["CompanionStateOff"]).is_none());
+      for name in ["CompanionStateOff", "CompanionStateForeign", "CompanionStateUnlisted"] {
+         host.unload(name);
+      }
    }
 
    #[cfg(all(windows, target_arch = "x86_64"))]

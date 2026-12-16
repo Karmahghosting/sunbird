@@ -1615,6 +1615,32 @@ pub(super) fn page_sections<'js>(
                         _ => None,
                      };
                      let on_press = btn.get::<_, Option<Function<'js>>>("onPress")?;
+                     let companion = btn.get::<_, Option<String>>("companionPlugin")?;
+                     if let Some(companion) = companion {
+                        if on_press.is_some() {
+                           return Err(Exception::throw_type(ctx, "A companion button cannot run a JavaScript callback"));
+                        }
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        if let Some(source) = view.scoped_modal
+                           && let Some(link) = phoenix_runtime::js::companion::Link::capture(ctx, plugin, &companion)
+                        {
+                           let link = Arc::new(link);
+                           buttons.push(ModalButton {
+                              label,
+                              icon,
+                              size,
+                              danger: false,
+                              primary: false,
+                              on_press: Arc::new(move || {
+                                 let fields = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
+                                 crate::gpui::open_companion_plugin(source, fields, Arc::clone(&link));
+                              }),
+                           });
+                        }
+                        #[cfg(not(all(windows, target_arch = "x86_64")))]
+                        let _ = companion;
+                        continue;
+                     }
                      let btn_id = NEXT_BTN.fetch_add(1, Ordering::Relaxed);
                      if let Some(func) = on_press {
                         new_buttons.push((btn_id, func));

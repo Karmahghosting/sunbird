@@ -15,6 +15,8 @@ use phoenix_runtime::{
    Chosen,
    Control,
 };
+#[cfg(all(windows, target_arch = "x86_64"))]
+use phoenix_runtime::{PluginInfo, js::companion::{Link, MountedPage}};
 
 use super::{
    Action,
@@ -58,16 +60,18 @@ pub(super) fn open(name: &str, window: *mut c_void, app: *mut c_void) {
    }
    crate::modal::refill_page_fields(&format!("sunbird-set-{name}-"));
    stop_recording();
-   {
-      let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
-      open.opened += 1;
-      open.select = None;
-   }
+   reset_select();
    if let Some(spec) = page(name) {
       crate::modal::prime_page(&spec, app, window);
       *PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner) =
          Some((crate::modal::open_page(spec), name.to_owned()));
    }
+}
+
+fn reset_select() {
+   let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
+   open.opened += 1;
+   open.select = None;
 }
 
 /// The open plugin page's id, if it is `name`'s. A press handled after
@@ -116,6 +120,14 @@ fn page(name: &str) -> Option<PageModalSpec> {
    let plugin = phoenix_runtime::plugins()
       .into_iter()
       .find(|p| p.name == name)?;
+   Some(page_spec(&plugin, page_actions(&plugin), |setting| setting_section(name, setting)))
+}
+
+fn page_spec(
+   plugin: &phoenix_runtime::PluginInfo,
+   actions: Vec<ModalButton>,
+   section: impl Fn(&phoenix_runtime::Setting) -> ModalSection,
+) -> PageModalSpec {
    let mut sections = Vec::new();
    if let Some(desc) = &plugin.header.description {
       sections.push(ModalSection::Text {
@@ -125,31 +137,175 @@ fn page(name: &str) -> Option<PageModalSpec> {
    }
    sections.push(ModalSection::Text {
       title: Some("About".to_owned()),
-      text:  about(&plugin),
+      text:  about(plugin),
    });
-   sections.push(ModalSection::Footer(page_actions(&plugin)));
-   if plugin.settings.is_empty() {
-      return Some(PageModalSpec {
-         title: plugin.name,
-         sections,
-         frames: Vec::new(),
-      });
-   }
-   if plugin.state.is_on() {
-      for setting in &plugin.settings {
-         sections.push(setting_section(&plugin.name, setting));
+   sections.push(ModalSection::Footer(actions));
+   if !plugin.settings.is_empty() {
+      if plugin.state.is_on() {
+         sections.extend(plugin.settings.iter().map(section));
+      } else {
+         sections.push(ModalSection::Text {
+            title: Some("Settings".to_owned()),
+            text:  "Turn the plugin on to change them.".to_owned(),
+         });
       }
-   } else {
-      sections.push(ModalSection::Text {
-         title: Some("Settings".to_owned()),
-         text:  "Turn the plugin on to change them.".to_owned(),
-      });
    }
-   Some(PageModalSpec {
-      title: plugin.name,
+   PageModalSpec {
+      title: plugin.name.clone(),
       sections,
       frames: Vec::new(),
-   })
+   }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn open_companion(from: u64, fields: u64, link: Arc<Link>) {
+   if !supports_accessories() || !crate::modal::scoped_page_active(from) {
+      return;
+   }
+   let id = crate::modal::next_page_id();
+   link.mount(move || crate::modal::revoke_scoped_page(id), |plugin, mounted| {
+      if !crate::modal::scoped_page_active(from) {
+         return false;
+      }
+      stop_recording();
+      reset_select();
+      let page = Arc::new(CompanionPage { id, fields, link: Arc::clone(&link), mounted });
+      let cleanup = CompanionFields { owner: fields, queued: std::sync::atomic::AtomicBool::new(false) };
+      let spec = page.spec(&plugin);
+      page.mounted.active() && link.foreground_is_current()
+         && crate::modal::open_scoped_page_after(from, id, spec, Arc::new(move || cleanup.recycle()))
+   });
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+struct CompanionFields {
+   owner:  u64,
+   queued: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl CompanionFields {
+   fn recycle(&self) {
+      if !self.queued.swap(true, std::sync::atomic::Ordering::AcqRel) {
+         let owner = self.owner;
+         crate::modal::page_work(move || crate::modal::recycle_page_later(Some(owner), &[]));
+      }
+   }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl Drop for CompanionFields {
+   fn drop(&mut self) {
+      self.recycle();
+   }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+struct CompanionPage {
+   id:   u64,
+   fields: u64,
+   link: Arc<Link>,
+   mounted: Arc<MountedPage>,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl CompanionPage {
+   fn active(&self) -> bool {
+      self.mounted.active() && crate::modal::scoped_page_active(self.id)
+   }
+
+   fn perform(self: &Arc<Self>, rebuild: bool, action: impl FnOnce(&PluginInfo)) {
+      if !self.active() {
+         return;
+      }
+      let ran = self.link.with_plugin(|plugin| self.active().then(|| action(&plugin))).flatten().is_some();
+      if !self.active() {
+         return;
+      }
+      if ran {
+         if !rebuild || self.link.with_plugin(|plugin| {
+            let spec = self.spec(&plugin);
+            let kept = crate::modal::kept_fields(&spec.sections);
+            if crate::modal::replace_page(self.id, spec) {
+               crate::modal::keep_page_fields(self.fields, &kept);
+            }
+         }).is_some() {
+            return;
+         }
+      }
+      crate::modal::revoke_scoped_page(self.id);
+   }
+
+   fn spec(self: &Arc<Self>, plugin: &PluginInfo) -> PageModalSpec {
+      let mut spec = page_spec(plugin, Vec::new(), |setting| self.setting(setting));
+      let checked = plugin.state.is_on();
+      let page = Arc::clone(self);
+      spec.sections.insert(0, ModalSection::Switch {
+         id: format!("sunbird-companion-{}-enabled", self.id),
+         label: "Enabled".to_owned(),
+         description: None,
+         checked,
+         on_toggle: Arc::new(move |on| {
+            if on != checked {
+               page.perform(true, |current| {
+                  if current.state.supported() && current.state.is_on() == checked {
+                     phoenix_runtime::set_enabled(page.link.name(), on);
+                  }
+               });
+            }
+         }),
+      });
+      crate::modal::name_sections(self.fields, &mut spec.sections);
+      spec
+   }
+
+   fn on_press(self: &Arc<Self>, action: OnPress) -> OnPress {
+      let page = Arc::clone(self);
+      Arc::new(move || page.setting_action(true, || action()))
+   }
+
+   fn setting_action(self: &Arc<Self>, rebuild: bool, action: impl FnOnce()) {
+      self.perform(rebuild, |current| {
+         if current.state.is_on() {
+            action();
+         }
+      });
+   }
+
+   fn setting(self: &Arc<Self>, setting: &phoenix_runtime::Setting) -> ModalSection {
+      // These controls open a separate editor or start capturing keys. Keep those
+      // lifetimes exclusively on the direct Sunbird Plugins tab.
+      if matches!(&setting.control, Control::Secret(_) | Control::Shortcut { .. }) {
+         return ModalSection::Text {
+            title: Some(setting.title.clone()),
+            text:  "Edit this setting in Sunbird’s Plugins tab.".to_owned(),
+         };
+      }
+      let mut section = setting_section(self.link.name(), setting);
+      match &mut section {
+         ModalSection::Switch { on_toggle, .. } => {
+            let (page, run) = (Arc::clone(self), Arc::clone(on_toggle));
+            *on_toggle = Arc::new(move |value| page.setting_action(true, || run(value)));
+         },
+         ModalSection::Field { on_change, .. } => {
+            let (page, run) = (Arc::clone(self), Arc::clone(on_change));
+            *on_change = Arc::new(move |value| page.setting_action(false, || run(value)));
+         },
+         ModalSection::Select { toggle, options, .. } => {
+            *toggle = self.on_press(Arc::clone(toggle));
+            for (_, _, press) in options {
+               *press = self.on_press(Arc::clone(press));
+            }
+         },
+         ModalSection::Buttons { buttons, .. } => {
+            for button in buttons {
+               button.on_press = self.on_press(Arc::clone(&button.on_press));
+            }
+         },
+         _ => {},
+      }
+      section
+   }
 }
 
 /// What the plugin is, reaches, supports on desktop, and last failed with.

@@ -1,6 +1,8 @@
 pub mod background;
 pub mod commands;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod companion;
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod favorite_gifs;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod foreground_read;
@@ -330,6 +332,8 @@ pub struct Registry<'js> {
    /// What each loaded plugin may reach, for the checks platform code makes by
    /// plugin name.
    granted:            RefCell<HashMap<String, Arc<Permissions>>>,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   companion_catalogues: RefCell<BTreeMap<String, Arc<companion::Catalogue>>>,
    seen:               RefCell<SeenUrls>,
    /// `phoenix.messages.onSend` interceptors in registration order, by id.
    pub interceptors:   RefCell<Vec<(u64, String, Function<'js>)>>,
@@ -590,7 +594,10 @@ impl Engine {
    /// Runs every `phoenix.onAccountSwitch` handler with `user`'s id.
    pub fn account_switched(&self, user: u64) {
       #[cfg(all(windows, target_arch = "x86_64"))]
-      sidecar_read::revoke(None);
+      {
+         companion::account_switched();
+         sidecar_read::revoke(None);
+      }
       self.with(|ctx| {
          let Some(registry) = ctx.userdata::<Registry<'_>>() else {
             return;
@@ -616,7 +623,10 @@ impl Engine {
    /// listens to.
    pub(super) fn unload(&self, name: &str) {
       #[cfg(all(windows, target_arch = "x86_64"))]
-      sidecar_read::revoke(Some(name));
+      {
+         companion::unload(name);
+         sidecar_read::revoke(Some(name));
+      }
       self.with(|ctx| {
          let Some(registry) = ctx.userdata::<Registry<'_>>() else {
             return;
@@ -634,6 +644,8 @@ impl Engine {
          registry.switches.borrow_mut().remove(name);
          registry.defined.borrow_mut().remove(name);
          registry.granted.borrow_mut().remove(name);
+         #[cfg(all(windows, target_arch = "x86_64"))]
+         registry.companion_catalogues.borrow_mut().remove(name);
          registry
             .pending
             .borrow_mut()
@@ -1015,6 +1027,8 @@ fn registry<'js>(
       response_hooks: RefCell::default(),
       gateway_send_hooks: RefCell::default(),
       granted: RefCell::default(),
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      companion_catalogues: RefCell::default(),
       seen: RefCell::default(),
       interceptors: RefCell::default(),
    })
@@ -1059,6 +1073,8 @@ fn api<'js>(
    if let Some(platform) = crate::platform() {
       platform.api(ctx, plugin, permissions, &api, &messages)?;
    }
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   companion::bind(ctx, &api, plugin, permissions, source)?;
    if permissions.allows(Permission::Messages) {
       api.set("messages", messages)?;
    }

@@ -1,5 +1,9 @@
 //! Consent for reading and changing jointly declared WASM settings.
 
+#[cfg(test)]
+#[path = "sidecar_sync_artifact_fixture.rs"]
+mod artifact_fixture;
+
 use std::{
    collections::BTreeSet,
    sync::{

@@ -1089,6 +1089,10 @@ fn api<'js>(
       api.set("native", native)?;
    }
    api.set("platform", PLATFORM)?;
+   api.set(
+      "startupTimings",
+      Function::new(ctx.clone(), |ctx: Ctx<'js>| startup_timings(ctx, crate::STARTUP_TIMINGS.get()))?,
+   )?;
    api.set("log", log_object(ctx, plugin)?)?;
    api.set("storage", storage(ctx, plugin)?)?;
    let settings = settings_object(ctx, plugin)?;
@@ -1155,6 +1159,22 @@ fn api<'js>(
       })?,
    )?;
    Ok(api)
+}
+
+fn startup_timings<'js>(
+   ctx: Ctx<'js>, timings: Option<&crate::StartupTimings>,
+) -> rquickjs::Result<Value<'js>> {
+   let Some(timings) = timings else {
+      return Ok(Value::new_null(ctx));
+   };
+   let result = Object::new(ctx)?;
+   result.set("engineMs", timings.engine_ms)?;
+   result.set("pluginsPreparedMs", timings.plugins_prepared_ms)?;
+   result.set("javascriptMs", timings.javascript_ms)?;
+   result.set("wasmMs", timings.wasm_ms)?;
+   result.set("totalMs", timings.total_ms)?;
+   result.set("wasmAvailable", timings.wasm_available)?;
+   Ok(result.into_value())
 }
 
 /// `phoenix.log`, whose lines carry the plugin's name.
@@ -1307,6 +1327,30 @@ pub fn load_plugins(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn startup_timings_are_unavailable_before_completion_and_return_a_fresh_snapshot() {
+      let runtime = Runtime::new().unwrap();
+      let context = Context::full(&runtime).unwrap();
+      let sample = crate::StartupTimings {
+         engine_ms: 2.0, plugins_prepared_ms: 8.0, javascript_ms: 18.0,
+         wasm_ms: 47.0, total_ms: 51.0, wasm_available: false,
+      };
+      context.with(|ctx| {
+         assert!(startup_timings(ctx.clone(), None).unwrap().is_null());
+         let first = startup_timings(ctx.clone(), Some(&sample)).unwrap().into_object().unwrap();
+         assert_eq!(first.keys::<String>().count(), 6);
+         assert_eq!(first.get::<_, f64>("engineMs").unwrap(), 2.0);
+         assert_eq!(first.get::<_, f64>("pluginsPreparedMs").unwrap(), 8.0);
+         assert_eq!(first.get::<_, f64>("javascriptMs").unwrap(), 18.0);
+         assert_eq!(first.get::<_, f64>("wasmMs").unwrap(), 47.0);
+         assert_eq!(first.get::<_, f64>("totalMs").unwrap(), 51.0);
+         assert!(!first.get::<_, bool>("wasmAvailable").unwrap());
+         first.set("totalMs", 0).unwrap();
+         let next = startup_timings(ctx, Some(&sample)).unwrap().into_object().unwrap();
+         assert_eq!(next.get::<_, f64>("totalMs").unwrap(), 51.0);
+      });
+   }
 
    #[test]
    fn a_file_that_cannot_be_read_leaves_the_other_plugins() {

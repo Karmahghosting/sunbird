@@ -1081,6 +1081,16 @@ declare namespace Phoenix {
     /// without `http`.
     readonly ui: Ui;
     readonly platform: Platform;
+    /// Cumulative monotonic milliseconds from the start of the Sunbird runtime.
+    /// Null until initialization finishes. Contains no Discord or plugin data.
+    startupTimings?(): {
+      readonly engineMs: number;
+      readonly pluginsPreparedMs: number;
+      readonly javascriptMs: number;
+      readonly wasmMs: number;
+      readonly totalMs: number;
+      readonly wasmAvailable: boolean;
+    } | null;
     readonly commands: Commands;
     readonly log: Log;
     readonly storage: Storage;

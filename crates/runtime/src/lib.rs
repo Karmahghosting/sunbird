@@ -24,6 +24,7 @@ use std::{
          Ordering,
       },
    },
+   time::Instant,
 };
 
 use phoenix_hook::image::{
@@ -1265,6 +1266,18 @@ pub fn hook_walked(
    gateway::swap(image, walked)
 }
 
+/// Cumulative monotonic measurements for one invocation of the runtime.
+struct StartupTimings {
+   engine_ms: f64,
+   plugins_prepared_ms: f64,
+   javascript_ms: f64,
+   wasm_ms: f64,
+   total_ms: f64,
+   wasm_available: bool,
+}
+
+static STARTUP_TIMINGS: OnceLock<StartupTimings> = OnceLock::new();
+
 /// What [`start`] found and loaded.
 pub struct Started {
    pub target:  String,
@@ -1293,6 +1306,8 @@ pub fn start_hooked(
    home: PathBuf,
    bundled: Vec<Plugin>,
 ) -> Result<Started, Error> {
+   let start = Instant::now();
+   let elapsed_ms = || start.elapsed().as_secs_f64() * 1_000.0;
    set_platform(platform);
    let engine = js::Engine::new(registry)?;
    let state = State {
@@ -1302,6 +1317,7 @@ pub fn start_hooked(
    };
    STATE.set(state).map_err(|_| Error::AlreadyStarted)?;
    let state = STATE.get().expect("STATE was set above");
+   let engine_ms = elapsed_ms();
 
    let first_run = !state.choices_path().exists();
    platform.before_plugins(&state.home);
@@ -1315,19 +1331,29 @@ pub fn start_hooked(
       }
    }
    js.retain(|(name, _)| !components.contains_key(name));
+   let plugins_prepared_ms = elapsed_ms();
    #[allow(unused_mut, reason = "iOS has no wasm plugins to add")]
    let mut plugins = js::load_plugins(state, js)?;
-   match wasm::start(&state.home) {
+   let javascript_ms = elapsed_ms();
+   let wasm_available = match wasm::start(&state.home) {
       Ok(host) => {
          plugins.extend(host.load_installed(
             &state.plugins_dir(),
             &state.choices_path(),
             components,
          ));
+         true
       },
-      Err(err) => log::error!("wasm plugins are off: {err}"),
-   }
+      Err(err) => {
+         log::error!("wasm plugins are off: {err}");
+         false
+      },
+   };
+   let wasm_ms = elapsed_ms();
    platform.started(first_run, &plugins);
+   let _ = STARTUP_TIMINGS.set(StartupTimings {
+      engine_ms, plugins_prepared_ms, javascript_ms, wasm_ms, total_ms: elapsed_ms(), wasm_available,
+   });
    Ok(Started {
       target: state.image.path.clone(),
       build: state.image.build_id,

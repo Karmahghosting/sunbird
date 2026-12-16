@@ -241,6 +241,12 @@ fn built_coordinator_and_wasm_complete_scoped_sync() {
          "{name} did not start: {:?}", plugin.state);
    }
    assert!(crate::wasm::session::settle(Duration::from_secs(5)));
+   assert!(js::<bool>(r#"(() => {
+      const modules = fixture.phoenix.ui.companionPluginStates();
+      return Object.getPrototypeOf(modules) === null &&
+         Object.keys(modules).join() === "Midnightcord-NotificationVolume" &&
+         modules["Midnightcord-NotificationVolume"] === "enabled";
+   })()"#));
    js::<()>(r#"(() => {
       fixture.lease = fixture.phoenix.settings.requestSidecarSync("Midnightcord-NotificationVolume");
       fixture.accepted = null;

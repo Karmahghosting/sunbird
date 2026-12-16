@@ -1859,6 +1859,20 @@ fn scoped_json_request(scope: &ForegroundSession, path: &str) -> Result<(String,
    scoped_content_request(scope, path, "application/json".to_owned())
 }
 
+/// Dispatches a validated own-message operation without logging the message response body.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn send_owned_embed_request(
+   edit: &crate::js::owned_embeds::Edit, request: crate::js::owned_embeds::Request,
+) -> (Option<Response>, bool) {
+   if !edit.current() { return (None, false); }
+   let (path, body) = request.transport();
+   let (method, body) = body.map_or(("GET", Vec::new()), |body| ("PATCH", body));
+   let Ok((url, headers)) = scoped_json_request(&edit.session, &path) else { return (None, false); };
+   let gate = edit.clone();
+   let (response, claimed) = outgoing::send_media_if_current(method, &url, headers, body, move || gate.current());
+   (response.ok(), claimed)
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn scoped_content_request(
    scope: &ForegroundSession, path: &str, content_type: String,

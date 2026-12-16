@@ -2061,6 +2061,11 @@ declare namespace Phoenix {
       /// build without one to copy; phones ignore it for now and need `onPress`.
       children?: { label: string; icon?: Icon; danger?: boolean; onPress(ctx: MessageContext): void }[];
     }): Remover;
+    /// Windows x64 only, with discord-read and discord-write and native message menus.
+    /// Registers SDK-labelled rows to hide or show link previews on the foreground user's
+    /// own message in the active conversation. An actual menu press authorizes one operation.
+    /// An unconfirmed write may have reached Discord. Reopen the menu to check the outcome.
+    addOwnEmbedVisibilityActions?(onResult: (status: "hidden" | "shown" | "stale" | "refused" | "unavailable" | "unconfirmed") => void): Remover;
     /// A row in the context menu on a person (the member list, a message's
     /// author, a voice channel, a DM), on a channel in the channel list, or on
     /// a server in the server list, under Discord's own rows. The menu closes

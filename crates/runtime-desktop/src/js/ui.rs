@@ -168,10 +168,15 @@ pub struct DesktopAction<'js> {
    pub parent:   Option<u64>,
    /// Which context menu the row is in.
    pub kind:     MenuTarget,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   pub(super) owned_embeds: Option<super::owned_embeds::Registration>,
 }
 
 impl DesktopAction<'_> {
    pub fn meta(&self) -> ActionMeta {
+      let owner = context_menu::Owner::Js;
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      let owner = if self.owned_embeds.is_some() { context_menu::Owner::JsOwnedEmbeds } else { owner };
       ActionMeta {
          id:          self.id,
          label:       self.label.clone(),
@@ -180,8 +185,10 @@ impl DesktopAction<'_> {
          priority:    self.priority,
          has_visible: self.visible.is_some(),
          parent:      self.parent,
-         owner:       context_menu::Owner::Js,
+         owner,
          kind:        self.kind,
+         #[cfg(all(windows, target_arch = "x86_64"))]
+         embed_press: None,
       }
    }
 }
@@ -996,6 +1003,23 @@ pub fn invoke_message_action(engine: &Engine, action_id: u64, message_id: u64, c
    });
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn issue_owned_embed_press(engine: &Engine, action: u64, message: u64, channel: u64) -> Option<super::owned_embeds::MenuPress> {
+   engine.with(|ctx| {
+      let registry = ctx.userdata::<Desktop<'_>>()?;
+      let actions = registry.actions.borrow();
+      let row = actions.iter().find(|row| row.id == action && row.kind == MenuTarget::Message)?;
+      let registration = row.owned_embeds.as_ref()?;
+      if !registration.allowed(&ctx, &row.plugin) { return None; }
+      super::owned_embeds::MenuPress::issue(action, message, channel, registration.direction)
+   })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn invoke_owned_embed_press(engine: &Engine, action: u64, press: super::owned_embeds::MenuPress) {
+   engine.with(|ctx| super::owned_embeds::dispatch(&ctx, action, press));
+}
+
 /// The `ctx` a menu row's callbacks get: the id of the thing the menu is on,
 /// under `id` and under the name its own kind carries, like `userId`.
 fn build_menu_context<'js>(
@@ -1163,6 +1187,8 @@ fn add_action<'js>(
             on_press: child.get("onPress")?,
             parent: Some(id),
             kind,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            owned_embeds: None,
          })
       })
       .collect::<rquickjs::Result<Vec<_>>>()?;
@@ -1180,6 +1206,8 @@ fn add_action<'js>(
          on_press,
          parent: None,
          kind,
+         #[cfg(all(windows, target_arch = "x86_64"))]
+         owned_embeds: None,
       },
       children,
    )?;
@@ -1194,6 +1222,49 @@ fn add_message_action<'js>(
    options: &Object<'js>,
 ) -> rquickjs::Result<Function<'js>> {
    add_action(ctx, plugin, options, MenuTarget::Message, "addMessageAction")
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn bind_owned_embed_actions<'js>(ctx: &Ctx<'js>, ui: &Object<'js>, plugin: &str) -> rquickjs::Result<()> {
+   use phoenix_runtime::{js::register_unload, permissions::Permission};
+   use std::sync::atomic::AtomicBool;
+   use super::owned_embeds::{Direction, Registration};
+
+   let Some(grant) = granted(ctx, plugin).filter(|grant| {
+      context_menu::supports_own_embed_actions()
+         && grant.allows(Permission::DiscordRead) && grant.allows(Permission::DiscordWrite)
+   }) else { return Ok(()); };
+   let owner = plugin.to_owned();
+   ui.set("addOwnEmbedVisibilityActions", Function::new(ctx.clone(), move |ctx: Ctx<'js>, result: Function<'js>| {
+      let live = Arc::new(AtomicBool::new(true));
+      let on_hide = Registration { direction: Direction::Hide, grant: Arc::clone(&grant), live: Arc::clone(&live) };
+      if !on_hide.allowed(&ctx, &owner) {
+         return Err(Exception::throw_message(&ctx, "Link preview actions require a loaded plugin"));
+      }
+      let on_show = Registration { direction: Direction::Show, ..on_hide.clone() };
+      let revoke = Arc::clone(&live);
+      register_unload(&ctx, &owner, Function::new(ctx.clone(), move || revoke.store(false, Ordering::Release))?)?;
+      let row = |registration: Registration| DesktopAction {
+         id: NEXT_ACTION.fetch_add(1, Ordering::Relaxed), plugin: owner.clone(),
+         label: registration.direction.label().to_owned(), icon: None, danger: false, priority: 0,
+         visible: None, relabel: None, on_press: result.clone(), parent: None,
+         kind: MenuTarget::Message, owned_embeds: Some(registration),
+      };
+      let hide = row(on_hide);
+      let show = row(on_show);
+      let [first, second] = [hide.id, show.id];
+      let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+         live.store(false, Ordering::Release);
+         if let Some(registry) = ctx.userdata::<Desktop<'_>>() {
+            let mut list = registry.actions.borrow_mut();
+            list.retain(|entry| entry.id != first && entry.id != second);
+            context_menu::sync_actions(list.iter().map(DesktopAction::meta).collect());
+         }
+      })?;
+      register_actions(&ctx, hide, vec![show])?;
+      Ok(remove)
+   })?)?;
+   Ok(())
 }
 
 /// Which menu a row asked for, as `target` names it.
@@ -2453,6 +2524,8 @@ fn add_profile_tab<'js>(
          on_press,
          parent: None,
          kind: MenuTarget::Message,
+         #[cfg(all(windows, target_arch = "x86_64"))]
+         owned_embeds: None,
       },
       Vec::new(),
    )?;
@@ -3823,6 +3896,8 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          add_message_action(&ctx, &action_owner, &options)
       })?,
    )?;
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   bind_owned_embed_actions(ctx, &ui, plugin)?;
 
    if context_menu::supports_target_menus() {
       let menu_owner = plugin.to_owned();

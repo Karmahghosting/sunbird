@@ -255,12 +255,16 @@ pub struct ActionMeta {
    pub owner:       Owner,
    /// Which menu it belongs in.
    pub kind:        MenuTarget,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   pub(crate) embed_press: Option<crate::js::owned_embeds::MenuPress>,
 }
 
 /// Which engine runs an action.
 #[derive(Clone, Copy, Debug)]
 pub enum Owner {
    Js,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   JsOwnedEmbeds,
    /// Wasm action `action`, or its submenu row `child`.
    Wasm { action: u64, child: Option<u32> },
    /// Wasm profile tab `tab`, opened for the message's author.
@@ -284,10 +288,36 @@ static WASM_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
 
 /// Maps an opaque click token stored inside `RcInner::action_id` to the
 /// `(action_id, message_id, channel_id)` to invoke when the user clicks it.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PendingClick {
    action: u64,
    target: Target,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   embed_press: Option<crate::js::owned_embeds::MenuPress>,
+}
+
+impl PendingClick {
+   fn new(meta: &ActionMeta, target: Target) -> Self {
+      Self {
+         action: meta.id, target,
+         #[cfg(all(windows, target_arch = "x86_64"))]
+         embed_press: meta.embed_press.clone(),
+      }
+   }
+
+   fn single_use(&self) -> bool {
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      return self.embed_press.is_some();
+      #[cfg(not(all(windows, target_arch = "x86_64")))]
+      false
+   }
+
+   fn authorize(&self) -> bool {
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      return self.embed_press.as_ref().is_none_or(crate::js::owned_embeds::MenuPress::authorize_click);
+      #[cfg(not(all(windows, target_arch = "x86_64")))]
+      true
+   }
 }
 
 const MAX_PENDING_CLICKS: usize = 512;
@@ -310,6 +340,11 @@ impl<T> ClickTable<T> {
       self.order.push_back(token);
       self.map.insert(token, value);
       token
+   }
+
+   fn take_press(&mut self, token: u64, single_use: impl FnOnce(&T) -> bool) -> Option<T> where T: Clone {
+      let item = self.map.get(&token)?;
+      if single_use(item) { self.map.remove(&token) } else { Some(item.clone()) }
    }
 }
 
@@ -379,6 +414,8 @@ pub fn wasm_added(action: &WasmAction) {
             child,
          },
          kind: action.target,
+         #[cfg(all(windows, target_arch = "x86_64"))]
+         embed_press: None,
       }
    };
    let row = meta(&action.row, None, None);
@@ -409,6 +446,8 @@ pub fn tab_added(tab: &WasmTab) {
       parent:      None,
       owner:       Owner::Tab(tab.id),
       kind:        MenuTarget::Message,
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      embed_press: None,
    };
    if let Ok(mut guard) = WASM_ACTIONS.write() {
       guard.push(row);
@@ -474,6 +513,8 @@ fn merge() {
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .clear();
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   OWNED_EMBED_ROWS.lock().unwrap_or_else(PoisonError::into_inner).clear();
    if len > 0 {
       ensure_worker();
    }
@@ -530,6 +571,14 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
                         );
                      }
                   },
+                  #[cfg(all(windows, target_arch = "x86_64"))]
+                  (Some(Owner::JsOwnedEmbeds), _) => {
+                     if let Some(press) = click.embed_press.filter(crate::js::owned_embeds::MenuPress::still_issued)
+                        && let Some(engine) = phoenix_runtime::engine()
+                     {
+                        crate::js::ui::invoke_owned_embed_press(&engine, click.action, press);
+                     }
+                  },
                   // A profile tab's row is registered for the message menu
                   // alone, so its press arrives with a message or not at all.
                   (Some(Owner::Tab(_)), None) | (None, _) => {},
@@ -572,12 +621,54 @@ unsafe extern "C" fn menu_action_callback(
    let click = CLICKS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .map
-      .get(&token)
-      .copied();
-   if let Some(click) = click {
+      .take_press(token, PendingClick::single_use);
+   if let Some(click) = click.filter(PendingClick::authorize) {
       let _ = ensure_worker().send(click);
    }
+}
+
+#[cfg(test)]
+mod click_tests {
+   use super::*;
+
+   #[test]
+   fn protected_clicks_are_consumed_once_without_changing_normal_clicks() {
+      let mut clicks = ClickTable { order: VecDeque::new(), map: HashMap::new() };
+      let protected = clicks.insert(true);
+      let regular = clicks.insert(false);
+      assert_eq!(clicks.take_press(protected, |&single| single), Some(true));
+      assert_eq!(clicks.take_press(protected, |&single| single), None);
+      assert_eq!(clicks.take_press(regular, |&single| single), Some(false));
+      assert_eq!(clicks.take_press(regular, |&single| single), Some(false));
+   }
+
+   #[test]
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn protected_repaints_reuse_negative_proofs_until_the_exact_row_or_epoch_changes() {
+      use std::cell::Cell;
+
+      let cache = Mutex::new(MenuCache::new());
+      let start = std::time::Instant::now();
+      let calls = Cell::new(0);
+      let ask = || { calls.set(calls.get() + 1); None };
+      assert!(cached_owned_embed(&cache, 1, 2, 3, start, ask).is_none());
+      assert!(cached_owned_embed(&cache, 1, 2, 3, start + ASKED_FRESH / 2, ask).is_none());
+      assert_eq!(calls.get(), 1);
+      assert!(cached_owned_embed(&cache, 1, 2, 4, start + ASKED_FRESH / 2, ask).is_none());
+      assert!(cached_owned_embed(&cache, 2, 2, 4, start + ASKED_FRESH / 2, ask).is_none());
+      assert_eq!(calls.get(), 3);
+      assert!(cached_owned_embed(&cache, 1, 2, 4, start + ASKED_FRESH * 2, || {
+         cache.lock().unwrap().clear();
+         ask()
+      }).is_none());
+      assert!(cached_owned_embed(&cache, 1, 2, 4, start + ASKED_FRESH * 2, ask).is_none());
+      assert_eq!(calls.get(), 5);
+   }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn supports_own_embed_actions() -> bool {
+   MENU_SYMS.get().is_some_and(|menu| menu.orig_build.is_some())
 }
 
 /// Message `message_id` as the menu or Phoenix's cache has it, or only its
@@ -1111,6 +1202,61 @@ impl<V> MenuCache<V> {
 /// What a conditional row last answered for the thing a menu is on.
 static ASKED: LazyLock<Mutex<MenuCache<bool>>> = LazyLock::new(|| Mutex::new(MenuCache::new()));
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+struct OwnedEmbedRow {
+   channel: u64,
+   press: Option<crate::js::owned_embeds::MenuPress>,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl OwnedEmbedRow {
+   fn render(&self) -> Option<crate::js::owned_embeds::MenuPress> {
+      self.press.as_ref().filter(|press| press.can_render()).cloned()
+   }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl Drop for OwnedEmbedRow {
+   fn drop(&mut self) {
+      if let Some(press) = &self.press { press.revoke(); }
+   }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+static OWNED_EMBED_ROWS: LazyLock<Mutex<MenuCache<OwnedEmbedRow>>> =
+   LazyLock::new(|| Mutex::new(MenuCache::new()));
+
+/// Native menus can rebuild every frame. Reuse the short-lived display proof, including
+/// a negative result, but never let several native click tokens authorize several edits.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn cached_owned_embed(
+   cache: &Mutex<MenuCache<OwnedEmbedRow>>, action: u64, message: u64, channel: u64, now: std::time::Instant,
+   ask: impl FnOnce() -> Option<crate::js::owned_embeds::MenuPress>,
+) -> Option<crate::js::owned_embeds::MenuPress> {
+   let key = (action, message);
+   let epoch = {
+      let held = cache.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(row) = held.fresh(&key, now).filter(|row| row.channel == channel) {
+         return row.render();
+      }
+      held.epoch
+   };
+   let candidate = OwnedEmbedRow { channel, press: ask() };
+   let mut held = cache.lock().unwrap_or_else(PoisonError::into_inner);
+   if held.epoch != epoch { return None; }
+   if let Some((previous, checked)) = held.map.get_mut(&key).filter(|(row, _)| row.channel == channel)
+      && let Some(press) = previous.render().filter(|press| {
+         candidate.press.as_ref().is_some_and(|next| press.same_scope(next))
+      })
+   {
+      *checked = now;
+      return Some(press);
+   }
+   let press = candidate.render();
+   held.insert_if_current(epoch, key, candidate, now);
+   press
+}
+
 /// Whether `action`'s row shows, caching the answer across frame rebuilds.
 ///
 /// If the guest engine is busy or trapped (`None`), an already-cached answer
@@ -1174,6 +1320,8 @@ fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
                })
             },
             (Owner::Tab(_), _) => true,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            (Owner::JsOwnedEmbeds, _) => false,
             (Owner::Js, Target::Message { id, channel }) => shown(action.id, target, || {
                phoenix_runtime::try_engine().map(|engine| {
                   crate::js::ui::check_action_visible(&engine, action.id, id, channel)
@@ -1193,6 +1341,8 @@ fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
 
 fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Target) {
    let (actions, visible) = menu_actions(target);
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   let visible = issue_owned_embed_rows(visible, target);
    if visible.is_empty() {
       return;
    }
@@ -1240,6 +1390,20 @@ fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Targe
    }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn issue_owned_embed_rows(mut ordered: Vec<ActionMeta>, target: Target) -> Vec<ActionMeta> {
+   let Target::Message { id, channel } = target else { return ordered; };
+   ordered.retain_mut(|action| {
+      if !matches!(action.owner, Owner::JsOwnedEmbeds) { return true; }
+      action.embed_press = cached_owned_embed(&OWNED_EMBED_ROWS, action.id, id, channel, std::time::Instant::now(), || {
+         let engine = phoenix_runtime::try_engine()?;
+         crate::js::ui::issue_owned_embed_press(&engine, action.id, id, channel)
+      });
+      action.embed_press.is_some()
+   });
+   ordered
+}
+
 /// Appends `target`'s plugin rows as [`ItemMenu`] items. Their ids carry a
 /// click token, which [`select_detour`] turns into the row's handler. These
 /// items have no submenus to copy, so children go flat.
@@ -1271,10 +1435,7 @@ fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
       }
    }
    for action in rows {
-      let token = register_click(PendingClick {
-         action: action.id,
-         target,
-      });
+      let token = register_click(PendingClick::new(&action, target));
       let id = format!("{ITEM_ID}{token}");
       let mut label: Text = [0; 3];
       let mut item = RawMenuItem::zeroed();
@@ -1387,10 +1548,9 @@ fn finish_item(
 /// A native `MenuItem::Action` with our `Rc<dyn Fn>` click handler, at the
 /// offsets `sigs` decoded.
 fn action_item(syms: &MenuSymbols, action: &ActionMeta, target: Target) -> Option<RawMenuItem> {
-   let token = register_click(PendingClick {
-      action: action.id,
-      target,
-   });
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   if matches!(action.owner, Owner::JsOwnedEmbeds) && action.embed_press.is_none() { return None; }
+   let token = register_click(PendingClick::new(action, target));
    let rc_ptr = gpui::alloc_rc_u64(token)
       .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))?;
    let at = &syms.layout;
@@ -1532,6 +1692,8 @@ fn ask_children(owner: Owner, parent: u64, target: Target) -> Option<Vec<ChoiceS
          let engine = phoenix_runtime::try_engine()?;
          crate::js::ui::menu_children(&engine, parent, target.kind(), target.id())
       },
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      Owner::JsOwnedEmbeds => None,
       Owner::Tab(_) => None,
    }
 }

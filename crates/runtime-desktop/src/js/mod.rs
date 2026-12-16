@@ -12,6 +12,8 @@ mod install_theme;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod local_file;
 pub mod native;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod owned_embeds;
 pub mod themes;
 pub mod ui;
 #[cfg(all(windows, target_arch = "x86_64"))]

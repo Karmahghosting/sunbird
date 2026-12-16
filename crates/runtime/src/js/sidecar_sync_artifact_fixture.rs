@@ -24,6 +24,7 @@
 //! and runs separately as `js::sidecar_read::artifact_fixture::scoped_profile_patch_revokes_old_account`.
 //! The guild test is `js::sidecar_read::artifact_fixture::scoped_guild_profile_checks_selected_channel`.
 //! The emoji test is `js::sidecar_read::artifact_fixture::guild_emoji_does_not_confirm_after_channel_change`.
+//! The sticker test is `js::sidecar_read::artifact_fixture::guild_sticker_does_not_confirm_after_lease_expiry`.
 
 use std::{
    env, fs,
@@ -44,6 +45,7 @@ use crate::{
    discord::{self, Authorization, DiscordError, ForegroundSession, SessionId},
    fetch::{FetchError, Request, Response},
    guild_emoji::{GuildEmoji, Refusal as EmojiRefusal, Result as EmojiResult},
+   guild_sticker::{GuildSticker, Result as StickerResult, tests::png_sticker},
    permissions::Permissions,
    profile_images::{GuildPlace, GuildProfile, ProfileImages},
    sidecar_read::{ConsentChoice, ConsentPrompt},
@@ -96,8 +98,12 @@ struct ProfileFixture {
 
 impl ProfileFixture {
    fn reply(&self, account: u64, body: &[u8], result: Value) -> Result<Response, DiscordError> {
-      let reply = Arc::new(Choice::default());
       let body = serde_json::from_slice(body).unwrap();
+      self.reply_recorded(account, body, result)
+   }
+
+   fn reply_recorded(&self, account: u64, body: Value, result: Value) -> Result<Response, DiscordError> {
+      let reply = Arc::new(Choice::default());
       lock(&self.writes).push((account, body, Arc::clone(&reply)));
       if !reply.wait(Duration::from_secs(8)) {
          return Err(DiscordError::NoSession);
@@ -187,6 +193,25 @@ impl Platform for Recorder {
       fixture.reply(account, request.body(), json!({
          "id":"55", "name":"fixture_emoji", "animated":false, "guild_id":place.guild.to_string(), "roles":["1"],
       })).map_or(EmojiResult::Unconfirmed, |response| request.confirm(account, response))
+   }
+
+   fn discord_create_guild_sticker(
+      &self, scope: &ForegroundSession, request: &GuildSticker, live: Arc<AtomicBool>,
+   ) -> StickerResult {
+      let Some(fixture) = self.profile.as_ref() else { return StickerResult::refused(EmojiRefusal::Unavailable) };
+      let place = request.place();
+      if Instant::now() >= request.deadline() || !live.load(Ordering::Acquire) || !self.discord_guild_profile_is_current(scope, place) {
+         return StickerResult::refused(EmojiRefusal::Stale);
+      }
+      let account = scope.selection.account;
+      let content_type = request.content_type();
+      let boundary = content_type.strip_prefix("multipart/form-data; boundary=").unwrap();
+      let ending = format!("\r\n--{boundary}--\r\n");
+      assert!(request.body().ends_with(ending.as_bytes()));
+      let captures = json!({"path":request.path(), "body":String::from_utf8_lossy(request.body())});
+      fixture.reply_recorded(account, captures, json!({
+         "id":"55", "name":"Sticker Noël", "format_type":1, "type":2, "guild_id":place.guild.to_string(), "user":{"id":account.to_string()},
+      })).map_or(StickerResult::Unconfirmed, |response| request.confirm(account, response))
    }
 
    fn authorize(&self, _request: &Authorization) -> Result<String, DiscordError> { Err(DiscordError::NoSession) }
@@ -526,5 +551,52 @@ fn guild_emoji_does_not_confirm_after_channel_change() {
    assert_eq!(result("changed"), json!({"status":"unconfirmed"}));
    run("stale");
    assert_eq!(result("stale"), json!({"status":"refused", "reason":"stale"}));
+   assert_eq!(lock(writes).len(), 2);
+}
+
+#[test]
+#[ignore = "requires an isolated test process and empty test directories"]
+fn guild_sticker_does_not_confirm_after_lease_expiry() {
+   let root = isolated_root();
+   let place = GuildPlace { guild: 72_u64.try_into().unwrap(), channel: 73_u64.try_into().unwrap() };
+   let recorder = start_profile_fixture(&root, Some(place));
+   let fixture = recorder.profile.as_ref().unwrap();
+   let writes = &fixture.writes;
+   let bytes = serde_json::to_string(&png_sticker(320)).unwrap();
+   let run = |slot: &str, channel, timeframe| js::<()>(&format!(r#"(() => {{
+      fixture.{slot} = '';
+      fixture.phoenix.discord.createGuildStickerForForeground('{ACCOUNT}', '72', '{channel}', {{
+         name:'Sticker Noël', description:'Un sticker', tags:'👋', format:'png', bytes:new Uint8Array({bytes}), remainingMs:{timeframe}
+      }}).then(result => {{ fixture.{slot} = JSON.stringify(result); }});
+   }})()"#));
+   let result = |slot: &str| {
+      let script = format!("fixture.{slot}");
+      wait(|| !js::<String>(&script).is_empty());
+      serde_json::from_str::<Value>(&js::<String>(&script)).unwrap()
+   };
+   run("foreign", 74, 30_000);
+   assert_eq!(result("foreign"), json!({"status":"refused", "reason":"stale"}));
+   assert!(lock(writes).is_empty());
+   run("created", 73, 30_000);
+   wait(|| lock(writes).len() == 1);
+   {
+      let recorded = lock(writes);
+      assert_eq!(recorded[0].0.to_string(), ACCOUNT);
+      assert_eq!(recorded[0].1["path"], "/guilds/72/stickers");
+      let body = recorded[0].1["body"].as_str().unwrap();
+      for field in ["name", "description", "tags", "file"] {
+         assert!(body.contains(&format!("Content-Disposition: form-data; name=\"{field}\"")));
+      }
+      recorded[0].2.answer(true);
+   }
+   assert_eq!(result("created"), json!({"status":"created", "sticker":{"id":"55", "name":"Sticker Noël", "format":"png"}}));
+
+   run("expired", 73, 500);
+   wait(|| lock(writes).len() == 2);
+   std::thread::sleep(Duration::from_millis(550));
+   lock(writes)[1].2.answer(true);
+   assert_eq!(result("expired"), json!({"status":"unconfirmed"}));
+   run("invalid", 73, 0);
+   assert_eq!(result("invalid"), json!({"status":"refused", "reason":"invalid"}));
    assert_eq!(lock(writes).len(), 2);
 }

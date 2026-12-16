@@ -1041,6 +1041,13 @@ declare namespace Phoenix {
         read(): Record<string, boolean | number> | null;
         close(): void;
     } | null;
+    /// Confirms one declared local change in native UI. Requires an approved read lease for
+    /// that same component. expected is rechecked just before the change is saved.
+    /// Close cancels a pending confirmation. A change already saved is never rolled back.
+    requestSidecarWrite?(id: string, key: string, expected: boolean | number, next: boolean | number): {
+        result: Promise<"applied" | "applied-stale" | "callback-failed" | "save-failed" | "busy" | "conflict" | "unchanged" | "unavailable" | "denied">;
+        close(): void;
+    } | null;
   }
 
   interface Api {

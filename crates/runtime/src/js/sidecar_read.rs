@@ -1,9 +1,9 @@
-//! An ephemeral read lease for jointly declared WASM settings.
+//! Consent for reading and changing jointly declared WASM settings.
 
 use std::{
    sync::{
       Arc, Mutex, MutexGuard, PoisonError, Weak,
-      atomic::{AtomicU8, Ordering},
+      atomic::{AtomicBool, AtomicU8, Ordering},
    },
    time::{Duration, Instant},
 };
@@ -15,7 +15,7 @@ use crate::{
    DiscordBuild,
    permissions::Permissions,
    sidecar_read::{ConsentChoice, ConsentPrompt, Requester, SettingValue},
-   wasm::ReadSidecar,
+   wasm::{ReadSidecar, WriteSidecar, WriteStatus},
 };
 
 const PENDING: u8 = 0;
@@ -26,6 +26,7 @@ const CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
 const LEASE_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 static LEASES: Mutex<Vec<Weak<ReadLease>>> = Mutex::new(Vec::new());
+static WRITE: Mutex<Weak<WriteRequest>> = Mutex::new(Weak::new());
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
    mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -66,6 +67,14 @@ impl ConsentState {
       self.close();
       false
    }
+
+   fn wait_for_choice(&self, open: impl FnOnce() -> Option<Arc<dyn ConsentChoice>>) -> bool {
+      if !self.pending() { return false; }
+      let Some(choice) = open() else { return false; };
+      let answer = self.set_choice(Arc::clone(&choice)) && choice.wait(CONSENT_TIMEOUT);
+      choice.dismiss();
+      answer
+   }
 }
 
 pub struct ReadLease {
@@ -92,6 +101,64 @@ impl ReadLease {
 
    fn value<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
       projected(ctx, &self.consent, || self.current(ctx), || self.provider.snapshot())
+   }
+
+   fn close(&self) {
+      self.consent.close();
+      let write = lock(&WRITE).upgrade().filter(|write| std::ptr::eq(self, &*write.lease));
+      if let Some(write) = write { write.close(); }
+   }
+}
+
+struct WriteRequest {
+   lease: Arc<ReadLease>,
+   consent: ConsentState,
+   commit: Mutex<bool>,
+   finished: AtomicBool,
+}
+
+impl WriteRequest {
+   fn close(&self) {
+      *lock(&self.commit) = false;
+      self.consent.close();
+   }
+
+   fn foreground_approved(&self) -> bool {
+      self.consent.approved() && self.lease.consent.approved()
+         && self.lease.started.elapsed() < LEASE_LIFETIME && self.lease.scope.foreground_is_current()
+   }
+
+   fn authorize_commit(&self) -> Option<MutexGuard<'_, bool>> {
+      let ready = lock(&self.commit);
+      (*ready && self.foreground_approved()).then_some(ready)
+   }
+
+   fn apply(&self, change: WriteSidecar, open: impl FnOnce() -> Option<Arc<dyn ConsentChoice>>) -> WriteStatus {
+      let ready = || self.lease.consent.approved() && self.lease.foreground_current();
+      let accepted = ready() && self.consent.wait_for_choice(open);
+      if !self.consent.approve(accepted && ready()) { return WriteStatus::Denied; }
+      change.commit(|| self.authorize_commit(), || self.foreground_approved() && self.lease.provider.is_current())
+   }
+
+}
+
+pub struct WriteResult {
+   write: Arc<WriteRequest>,
+   status: WriteStatus,
+}
+
+impl WriteResult {
+   pub(super) fn project(&self, ctx: &Ctx<'_>) -> &'static str {
+      use WriteStatus::{Applied, AppliedStale, CallbackFailed, Denied, Unavailable};
+      let write = &self.write;
+      if write.consent.approved() && write.lease.consent.approved() && write.lease.current(ctx) {
+         return self.status.as_str();
+      }
+      match self.status {
+         Applied | CallbackFailed | AppliedStale => AppliedStale,
+         Denied => Denied,
+         _ => Unavailable,
+      }.as_str()
    }
 }
 
@@ -123,6 +190,8 @@ fn projected<'js>(
 }
 
 fn reserve(lease: &Arc<ReadLease>) -> bool {
+   let write = lock(&WRITE);
+   if write.upgrade().is_some_and(|write| !write.finished.load(Ordering::Acquire)) { return false; }
    let mut leases = lock(&LEASES);
    leases.retain(|candidate| candidate.upgrade().is_some_and(|candidate| {
       !candidate.consent.closed() && candidate.started.elapsed() < LEASE_LIFETIME
@@ -132,6 +201,22 @@ fn reserve(lease: &Arc<ReadLease>) -> bool {
    }) { return false; }
    leases.push(Arc::downgrade(lease));
    true
+}
+
+fn reserve_write(write: &Arc<WriteRequest>) -> bool {
+   let mut slot = lock(&WRITE);
+   if slot.upgrade().is_some_and(|active| !active.finished.load(Ordering::Acquire)) { return false; }
+   let leases = lock(&LEASES);
+   if !write.lease.consent.approved() || leases.iter().filter_map(Weak::upgrade)
+      .any(|lease| lease.consent.pending()) { return false; }
+   *slot = Arc::downgrade(write);
+   true
+}
+
+fn setting(value: &Value<'_>) -> Option<SettingValue> {
+   if let Some(value) = value.as_bool() { return Some(SettingValue::Switch(value)); }
+   let number = value.as_number().filter(|number| number.is_finite())?;
+   Some(SettingValue::Number(number))
 }
 
 pub(super) fn revoke(owner: Option<&str>) {
@@ -146,7 +231,7 @@ pub(super) fn revoke(owner: Option<&str>) {
       true
    });
    drop(leases);
-   for lease in close { lease.consent.close(); }
+   for lease in close { lease.close(); }
 }
 
 fn supported(build: Option<DiscordBuild>) -> bool {
@@ -162,6 +247,7 @@ pub(super) fn bind<'js>(
 ) -> rquickjs::Result<()> {
    let Some(platform) = crate::platform().filter(|platform| supported(platform.discord_build())) else { return Ok(()); };
    let Some(requester) = requester else { return Ok(()); };
+   bind_write(ctx, settings, owner, Arc::clone(&requester), platform)?;
    let (owner, grant) = (owner.to_owned(), Arc::clone(grant));
    let request = Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> rquickjs::Result<Option<Object<'js>>> {
       let Some(peer) = requester.peers.get(&id) else { return Ok(None); };
@@ -182,18 +268,8 @@ pub(super) fn bind<'js>(
       if !reserve(&lease) { return Ok(None); }
       let pending = Arc::clone(&lease);
       let approval = in_background(&ctx, &owner, move || {
-         let accepted = if pending.consent.pending() && pending.foreground_current() {
-            if let Some(choice) = platform.open_sidecar_read_consent(prompt) {
-               if pending.consent.set_choice(Arc::clone(&choice)) {
-                  let answer = choice.wait(CONSENT_TIMEOUT);
-                  choice.dismiss();
-                  answer
-               } else {
-                  choice.dismiss();
-                  false
-               }
-            } else { false }
-         } else { false };
+         let accepted = pending.foreground_current()
+            && pending.consent.wait_for_choice(|| platform.open_sidecar_read_consent(prompt));
          Settlement::SidecarRead { lease: pending, accepted }
       })?;
       let object = Object::new(ctx.clone())?;
@@ -201,10 +277,65 @@ pub(super) fn bind<'js>(
       object.set("approved", approval)?;
       let reader = Arc::clone(&lease);
       object.set("read", Function::new(ctx.clone(), move |ctx: Ctx<'js>| reader.value(&ctx))?)?;
-      object.set("close", Function::new(ctx.clone(), move || lease.consent.close())?)?;
+      object.set("close", Function::new(ctx.clone(), move || lease.close())?)?;
       Ok(Some(object))
    })?;
    settings.prop("requestSidecarRead", Property::from(request).enumerable())
+}
+
+fn bind_write<'js>(
+   ctx: &Ctx<'js>,
+   settings: &Object<'js>,
+   owner: &str,
+   requester: Arc<Requester>,
+   platform: &'static dyn crate::platform::Platform,
+) -> rquickjs::Result<()> {
+   if !requester.peers.values().any(|peer| peer.write) { return Ok(()); }
+   let owner = owner.to_owned();
+   let request = Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String, key: String, expected: Value<'js>, next: Value<'js>|
+      -> rquickjs::Result<Option<Object<'js>>> {
+      let Some(peer) = requester.peers.get(&id).filter(|peer| peer.write) else { return Ok(None); };
+      let (Some(expected), Some(next)) = (setting(&expected), setting(&next)) else { return Ok(None); };
+      let lease = lock(&LEASES).iter().filter_map(Weak::upgrade)
+         .find(|lease| lease.coordinator == owner && lease.name == id && lease.consent.approved());
+      let Some(lease) = lease.filter(|lease| lease.current(&ctx)) else { return Ok(None); };
+      let change = lease.provider.prepare_write(&key, expected, next);
+      let object = Object::new(ctx.clone())?;
+      object.set_prototype(None)?;
+      let change = match change {
+         Ok(change) => change,
+         Err(status) => {
+            let (result, resolve, _) = ctx.promise()?;
+            resolve.call::<_, ()>((status.as_str(),))?;
+            object.set("result", result)?;
+            object.set("close", Function::new(ctx.clone(), || ())?)?;
+            return Ok(Some(object));
+         },
+      };
+      let (previous, next) = change.preview();
+      let identity = ConsentPrompt {
+         coordinator: owner.clone(),
+         source: requester.source.clone(),
+         coordinator_sha256: requester.sha256.clone(),
+         provider: id,
+         provider_sha256: peer.sha256.clone(),
+         keys: vec![key.clone()],
+      };
+      let write = Arc::new(WriteRequest {
+         lease, consent: ConsentState::new(), commit: Mutex::new(true), finished: AtomicBool::new(false),
+      });
+      if !reserve_write(&write) { return Ok(None); }
+      let pending = Arc::clone(&write);
+      object.set("close", Function::new(ctx.clone(), move || write.close())?)?;
+      let result = in_background(&ctx, &owner, move || {
+         let status = pending.apply(change, || platform.open_sidecar_write_consent(identity, &key, &previous, &next));
+         pending.finished.store(true, Ordering::Release);
+         Settlement::SidecarWrite(WriteResult { write: pending, status })
+      })?;
+      object.set("result", result)?;
+      Ok(Some(object))
+   })?;
+   settings.prop("requestSidecarWrite", Property::from(request).enumerable())
 }
 
 #[cfg(test)]
@@ -275,5 +406,22 @@ mod tests {
       assert!(!supported(Some(DiscordBuild { build: "2.0.101321".to_owned(), distro: "windows-aarch64" })));
       assert!(!supported(Some(DiscordBuild { build: "2.0.101322".to_owned(), distro: "windows-x86_64" })));
       assert!(!supported(None));
+   }
+
+   #[test]
+   fn write_arguments_take_only_finite_js_numbers_and_boolean_primitives() {
+      let runtime = rquickjs::Runtime::new().unwrap();
+      rquickjs::Context::full(&runtime).unwrap().with(|ctx| {
+         for (source, expected) in [
+            ("true", Some(SettingValue::Switch(true))),
+            ("false", Some(SettingValue::Switch(false))),
+            ("12", Some(SettingValue::Number(12.0))),
+            ("1.5", Some(SettingValue::Number(1.5))),
+            ("NaN", None), ("Infinity", None), ("null", None), ("undefined", None),
+            ("'12'", None), ("new Number(12)", None), ("({valueOf: () => 12})", None),
+         ] {
+            assert_eq!(setting(&ctx.eval::<Value<'_>, _>(source).unwrap()), expected, "{source}");
+         }
+      });
    }
 }

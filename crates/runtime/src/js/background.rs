@@ -89,6 +89,10 @@ impl Engine {
             #[cfg(all(windows, target_arch = "x86_64"))]
             Settlement::SidecarRead { lease, accepted } => Ok(Ok(Value::new_bool(ctx.clone(), lease.settle(&ctx, accepted)))),
             #[cfg(all(windows, target_arch = "x86_64"))]
+            Settlement::SidecarWrite(result) => {
+               rquickjs::String::from_str(ctx.clone(), result.project(&ctx)).map(|status| Ok(status.into_value()))
+            },
+            #[cfg(all(windows, target_arch = "x86_64"))]
             Settlement::LocalFile { scope, result } => {
                let live = || scope.is_current(&ctx);
                match result {
@@ -161,6 +165,8 @@ pub enum Settlement {
       lease: std::sync::Arc<super::sidecar_read::ReadLease>,
       accepted: bool,
    },
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   SidecarWrite(super::sidecar_read::WriteResult),
    Fetch(Result<fetch::Response, fetch::FetchError>),
    #[cfg(all(windows, target_arch = "x86_64"))]
    BinaryFetch(super::http::BinaryFetch),

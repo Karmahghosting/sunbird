@@ -916,6 +916,29 @@ impl Platform for Desktop {
       Some(Arc::new(SidecarChoice(choice)))
    }
 
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn open_sidecar_write_consent(
+      &self,
+      identity: phoenix_runtime::sidecar_read::ConsentPrompt,
+      key: &str,
+      previous: &str,
+      next: &str,
+   ) -> Option<Arc<dyn phoenix_runtime::sidecar_read::ConsentChoice>> {
+      let text = format!(
+         "{} asks to change one local setting in {}.\n\nSetting: {key}\nCurrent value: {previous}\nNew value: {next}\n\n{}\nRequester SHA-256: {}\nProvider SHA-256: {}",
+         identity.coordinator, identity.provider, identity.source, identity.coordinator_sha256, identity.provider_sha256,
+      );
+      let choice = modal::open_choice(
+         "Change a setting in another plugin?".to_owned(),
+         Some(modal::ModalSection::Text { title: None, text }),
+         vec![
+            modal::ChoiceOption { label: "Apply this change".to_owned(), danger: false },
+            modal::ChoiceOption { label: "Cancel".to_owned(), danger: false },
+         ],
+      );
+      Some(Arc::new(SidecarChoice(choice)))
+   }
+
    fn send(&self, request: &Request) -> Result<Response, FetchError> {
       fetch::send(request)
    }

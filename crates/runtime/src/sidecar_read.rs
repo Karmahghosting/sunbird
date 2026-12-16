@@ -12,6 +12,7 @@ const MAX_SHARE_BYTES: usize = 8192;
 pub(crate) struct Peer {
    pub suite:  String,
    pub sha256: String,
+   pub write:  bool,
 }
 
 #[derive(Clone)]
@@ -74,21 +75,45 @@ fn label(value: &str) -> String {
    value.chars().filter(|ch| !ch.is_control() && !matches!(*ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(1_024).collect()
 }
 
-fn declarations(source: &str) -> Option<BTreeMap<String, Peer>> {
-   let mut peers = BTreeMap::new();
-   for (tag, value) in crate::banner(source) {
-      if tag != "sidecar-read" { continue; }
-      let mut parts = value.split_ascii_whitespace();
-      let (suite, id, hash) = (parts.next()?, parts.next()?, parts.next()?);
-      if parts.next().is_some() || !suite_id(suite) || !identifier(id)
-         || hash.len() != 64 || !hash.bytes().all(|ch| matches!(ch, b'0'..=b'9' | b'a'..=b'f'))
-         || peers.len() == MAX_PEERS || peers.contains_key(id)
-      {
-         return None;
-      }
-      peers.insert(id.to_owned(), Peer { suite: suite.to_owned(), sha256: hash.to_owned() });
+fn declaration(value: &str) -> Option<(String, Peer)> {
+   let mut parts = value.split_ascii_whitespace();
+   let (suite, id, hash) = (parts.next()?, parts.next()?, parts.next()?);
+   if parts.next().is_some() || !suite_id(suite) || !identifier(id)
+      || hash.len() != 64 || !hash.bytes().all(|ch| matches!(ch, b'0'..=b'9' | b'a'..=b'f'))
+   {
+      return None;
    }
-   (!peers.is_empty()).then_some(peers)
+   Some((id.to_owned(), Peer { suite: suite.to_owned(), sha256: hash.to_owned(), write: false }))
+}
+
+fn declarations(source: &str) -> Option<BTreeMap<String, Peer>> {
+   let mut reads = BTreeMap::new();
+   let mut writes = BTreeMap::new();
+   let mut valid_writes = true;
+   for (tag, value) in crate::banner(source) {
+      match tag {
+         "sidecar-read" => {
+            let (id, peer) = declaration(value)?;
+            if reads.len() == MAX_PEERS || reads.insert(id, peer).is_some() { return None; }
+         },
+         "sidecar-write" if valid_writes => {
+            if let Some((id, peer)) = declaration(value)
+               && writes.len() < MAX_PEERS && !writes.contains_key(&id)
+            {
+               writes.insert(id, peer);
+            } else {
+               valid_writes = false;
+            }
+         },
+         _ => {},
+      }
+   }
+   if valid_writes {
+      for (id, peer) in &mut reads {
+         peer.write = writes.get(id).is_some_and(|writer| writer.suite == peer.suite && writer.sha256 == peer.sha256);
+      }
+   }
+   (!reads.is_empty()).then_some(reads)
 }
 
 fn identifier(value: &str) -> bool {
@@ -115,7 +140,9 @@ pub(crate) struct Field {
    pub key:  String,
    pub kind: Kind,
    #[serde(default, rename = "write")]
-   _write:   bool,
+   pub write: bool,
+   #[serde(default, rename = "integer-only")]
+   pub integer_only: bool,
    #[serde(default, rename = "sync")]
    _sync:    bool,
 }
@@ -144,10 +171,30 @@ impl Offer {
          && offer.keys.iter().all(|field| {
             identifier(&field.key) && seen.insert(&field.key) && match field.kind {
                Kind::Number { min, max } => min.is_finite() && max.is_finite() && min <= max,
-               _ => true,
+               _ => !field.integer_only,
             }
          })).then_some(offer)
    }
+}
+
+impl Field {
+   pub(crate) fn accepts(&self, value: SettingValue) -> bool {
+      match (&self.kind, value) {
+         (Kind::Switch, SettingValue::Switch(_)) => true,
+         (Kind::Number { min, max }, SettingValue::Number(value)) =>
+            value.is_finite() && value >= *min && value <= *max && (!self.integer_only || value.fract() == 0.0),
+         (Kind::LocalTime, SettingValue::Number(value)) => valid_minutes(value),
+         _ => false,
+      }
+   }
+}
+
+fn valid_minutes(value: f64) -> bool { (0.0..=1439.0).contains(&value) && value.fract() == 0.0 }
+
+pub(crate) fn clock_text(value: f64) -> Option<String> {
+   if !valid_minutes(value) { return None; }
+   let minutes = value as u16;
+   Some(format!("{:02}:{:02}", minutes / 60, minutes % 60))
 }
 
 pub(crate) fn local_time(value: &str) -> Option<SettingValue> {
@@ -175,6 +222,19 @@ mod tests {
    }
 
    #[test]
+   fn write_requires_the_same_declared_peer_and_never_grants_reads() {
+      let hash = "1".repeat(64);
+      let read = format!("// @sidecar-read org.midnightcord.display NativeSettings {hash}");
+      let write = read.replace("@sidecar-read", "@sidecar-write");
+      assert!(declarations(&write).is_none());
+      let parsed = declarations(&format!("{read}\n{write}")).unwrap();
+      assert!(parsed["NativeSettings"].write);
+      let wrong = write.replace(&hash, &"2".repeat(64));
+      assert!(!declarations(&format!("{read}\n{wrong}")).unwrap()["NativeSettings"].write);
+      assert!(!declarations(&format!("{read}\n{write}\n{write}")).unwrap()["NativeSettings"].write);
+   }
+
+   #[test]
    fn provider_fields_are_finite_typed_and_unique() {
       let offer = r#"{"suite":"org.midnightcord.display","coordinator":"DesktopSuite","keys":[
          {"key":"enabled","kind":{"type":"switch"},"write":true,"sync":true},
@@ -193,6 +253,10 @@ mod tests {
    fn local_time_returns_only_whole_minutes_and_never_exposes_strings() {
       for (text, minutes) in [("00:00", 0.0), ("22:40", 1360.0), ("23:59", 1439.0)] {
          assert_eq!(local_time(text), Some(SettingValue::Number(minutes)));
+      }
+      assert_eq!(clock_text(1360.0).as_deref(), Some("22:40"));
+      for value in [-1.0, 1440.0, 123.5, f64::NAN] {
+         assert_eq!(clock_text(value), None);
       }
       for text in ["24:00", "12:60", "1:03", " 12:45", "12:45\n", "１２:４５", "secret"] {
          assert_eq!(local_time(text), None);

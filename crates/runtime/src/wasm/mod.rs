@@ -27,6 +27,10 @@ pub mod picks;
 pub mod regex;
 pub mod session;
 pub mod tabs;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod sidecar_write;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use sidecar_write::{WriteSidecar, WriteStatus};
 
 use std::{
    borrow::Cow,
@@ -1150,23 +1154,10 @@ impl Host {
       };
       lock(&plugin.shared.chosen).insert(key.to_owned(), value.clone());
       plugin.shared.redact_secrets();
-      let key = key.to_owned();
       let Some(session) = plugin.session() else {
          return;
       };
-      session.run(Box::new(move |accessor, instance| {
-         Box::pin(async move {
-            accessor.with(|mut access| access.get().sync_holds());
-            match instance.settings.as_ref() {
-               Some(handler) => {
-                  handler
-                     .call_on_change(accessor, key, imports::value_of(&value))
-                     .await
-               },
-               None => Ok(()),
-            }
-         })
-      }));
+      session.run(setting_change(key.to_owned(), value, |_| {}));
    }
 
    pub fn press(&self, name: &str, key: &str) {
@@ -1212,6 +1203,20 @@ impl Host {
          .filter(|(_, chosen)| !chosen.is_empty())
          .collect()
    }
+}
+
+fn setting_change(key: String, value: Chosen, receipt: impl FnOnce(bool) + Send + 'static) -> Job {
+   Box::new(move |accessor, instance| {
+      Box::pin(async move {
+         accessor.with(|mut access| access.get().sync_holds());
+         let result = match instance.settings.as_ref() {
+            Some(handler) => handler.call_on_change(accessor, key, imports::value_of(&value)).await,
+            None => Ok(()),
+         };
+         receipt(result.is_ok());
+         result
+      })
+   })
 }
 
 impl Plugin {
@@ -1502,12 +1507,14 @@ fn sidecar_offer(bytes: &[u8], manifest: &Manifest) -> Option<crate::sidecar_rea
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(Clone)]
 pub(crate) struct ReadSidecar {
    host:     &'static Host,
    name:     String,
    plugin:   Weak<Plugin>,
    session:  Weak<Session>,
    keys:     Vec<crate::sidecar_read::Field>,
+   writable: bool,
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1524,6 +1531,7 @@ impl ReadSidecar {
          plugin: Arc::downgrade(&plugin),
          session: Arc::downgrade(&session),
          keys: offer.keys.clone(),
+         writable: peer.write,
       })
    }
 
@@ -1555,30 +1563,32 @@ fn sidecar_values(
    specs: &[bindings::sunbird::plugin::settings::Spec],
    chosen: &BTreeMap<String, Chosen>,
 ) -> Option<Vec<(String, crate::sidecar_read::SettingValue)>> {
+   fields.iter().map(|field| {
+      Some((field.key.clone(), sidecar_value(field, specs, chosen.get(&field.key))?))
+   }).collect()
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn sidecar_value(
+   field: &crate::sidecar_read::Field,
+   specs: &[bindings::sunbird::plugin::settings::Spec],
+   chosen: Option<&Chosen>,
+) -> Option<crate::sidecar_read::SettingValue> {
    use bindings::sunbird::plugin::settings::Kind as SpecKind;
    use crate::sidecar_read::{Kind, SettingValue, local_time};
-   fields.iter().map(|field| {
-      let mut matches = specs.iter().filter(|spec| spec.key == field.key);
-      let spec = matches.next()?;
-      if matches.next().is_some() { return None; }
-      let value = match (&field.kind, &spec.kind, chosen.get(&field.key)) {
-         (Kind::Switch, SpecKind::Switch(spec), None) => SettingValue::Switch(spec.default),
-         (Kind::Switch, SpecKind::Switch(_), Some(Chosen::Switch(value))) => SettingValue::Switch(*value),
-         (Kind::Number { min, max }, SpecKind::Number(default), selected) => {
-            let value = match selected {
-               None => *default,
-               Some(Chosen::Number(value)) => *value,
-               _ => return None,
-            };
-            if !value.is_finite() || value < *min || value > *max { return None; }
-            SettingValue::Number(value)
-         },
-         (Kind::LocalTime, SpecKind::Text(default), None) => local_time(default)?,
-         (Kind::LocalTime, SpecKind::Text(_), Some(Chosen::Text(value))) => local_time(value)?,
-         _ => return None,
-      };
-      Some((field.key.clone(), value))
-   }).collect()
+   let mut matches = specs.iter().filter(|spec| spec.key == field.key);
+   let spec = matches.next()?;
+   if matches.next().is_some() { return None; }
+   let value = match (&field.kind, &spec.kind, chosen) {
+      (Kind::Switch, SpecKind::Switch(spec), None) => SettingValue::Switch(spec.default),
+      (Kind::Switch, SpecKind::Switch(_), Some(Chosen::Switch(value))) => SettingValue::Switch(*value),
+      (Kind::Number { .. }, SpecKind::Number(default), None) => SettingValue::Number(*default),
+      (Kind::Number { .. }, SpecKind::Number(_), Some(Chosen::Number(value))) => SettingValue::Number(*value),
+      (Kind::LocalTime, SpecKind::Text(default), None) => local_time(default)?,
+      (Kind::LocalTime, SpecKind::Text(_), Some(Chosen::Text(value))) => local_time(value)?,
+      _ => return None,
+   };
+   field.accepts(value).then_some(value)
 }
 
 /// The version a component's manifest names.

@@ -946,6 +946,18 @@ pub trait Platform: Sync {
       None
    }
 
+   /// Confirms one compare-and-set of a declared peer setting in native UI.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn open_sidecar_write_consent(
+      &self,
+      _identity: crate::sidecar_read::ConsentPrompt,
+      _key: &str,
+      _previous: &str,
+      _next: &str,
+   ) -> Option<Arc<dyn crate::sidecar_read::ConsentChoice>> {
+      None
+   }
+
    /// Sends `request` through the platform's own HTTP stack.
    fn send(&self, request: &Request) -> Result<Response, FetchError>;
 

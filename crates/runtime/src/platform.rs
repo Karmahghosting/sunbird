@@ -936,6 +936,29 @@ pub enum CommandOutcome {
    Send(String),
 }
 
+/// Identifiers for a public soundboard save in an independently verified foreground room.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SoundboardSaveRequest {
+   pub account: u64,
+   pub guild: u64,
+   pub channel: u64,
+   pub sound_id: u64,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SoundboardSaveResult {
+   Saved,
+   Cancelled,
+   Stale,
+   Unavailable,
+   Exists,
+   InvalidLocation,
+   InvalidAudio,
+   Failed,
+}
+
 pub trait Platform: Sync {
    /// Presents the native opt-in for reading a peer component's declared settings.
    #[cfg(all(windows, target_arch = "x86_64"))]
@@ -974,6 +997,18 @@ pub trait Platform: Sync {
    #[cfg(all(windows, target_arch = "x86_64"))]
    fn send_bounded_http(&self, request: &Request, _limits: crate::fetch::BinaryLimits) -> Result<Response, FetchError> {
       Err(FetchError::Platform { url: request.url.clone(), message: "bounded HTTP is unavailable".to_owned() })
+   }
+
+   /// Saves one sound through a native chooser with no guest path or media URL.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn save_soundboard_sound(
+      &self,
+      _clip: SoundboardSaveRequest,
+      _selection: &crate::store::SessionSelection,
+      _deadline: std::time::Instant,
+      _ticket_live: &dyn Fn() -> bool,
+   ) -> SoundboardSaveResult {
+      SoundboardSaveResult::Unavailable
    }
 
    /// Runs `sql` with `args` bound to its `?`s over the cache at `database`.

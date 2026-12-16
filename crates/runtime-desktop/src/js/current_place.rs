@@ -54,7 +54,7 @@ pub(super) fn canonical(text: &str) -> Option<u64> {
    (value != 0 && value.to_string() == text).then_some(value)
 }
 
-fn place_from_rows(rows: &Rows, account: u64) -> Option<(String, Option<String>)> {
+fn place_from_rows(rows: &Rows, account: u64, guild_voice_only: bool) -> Option<(String, Option<String>)> {
    #[derive(Deserialize)]
    struct Owner {
       id: Id,
@@ -85,6 +85,7 @@ fn place_from_rows(rows: &Rows, account: u64) -> Option<(String, Option<String>)
       || channel.id.value() != Some(id)
       || channel.deleted
       || (guild == 0) != matches!(channel.kind, 1 | 3)
+      || (guild_voice_only && (guild == 0 || !matches!(channel.kind, 2 | 13)))
       || channel
          .guild_id
          .is_some_and(|declared| guild == 0 || declared.value() != Some(guild))
@@ -95,13 +96,25 @@ fn place_from_rows(rows: &Rows, account: u64) -> Option<(String, Option<String>)
 }
 
 pub(super) fn verified_place(files: &Path) -> Option<(SessionSelection, Here)> {
+   verified_place_with_kind(files, false)
+}
+
+/// Verifies a selected server voice or stage channel. Selection does not prove a joined call.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn verified_guild_voice_place(files: &Path) -> Option<(SessionSelection, Here)> {
+   let (selection, place) = verified_place_with_kind(files, true)?;
+   place.guild.as_ref()?;
+   Some((selection, place))
+}
+
+fn verified_place_with_kind(files: &Path, guild_voice_only: bool) -> Option<(SessionSelection, Here)> {
    let selection = store::session_selection(files)?;
    let account = selection.account;
    let me = account.to_string();
    let database = files.join("store").join(&me).join("cache.sqlite");
    let place = store::sqlite_without_wait(&database, PLACE_SQL, &[])
       .ok()
-      .and_then(|rows| place_from_rows(&rows, account));
+      .and_then(|rows| place_from_rows(&rows, account, guild_voice_only));
    // Opening settings can race an account switch, even when both accounts have
    // the same selected channel. Check the selection record, not just its id.
    if store::session_selection(files).as_ref() != Some(&selection) {
@@ -163,15 +176,25 @@ mod tests {
          &format!(r#"{{"id": "{CHANNEL}", "guild_id": "{GUILD}", "type": 0}}"#),
       );
       assert_eq!(
-         place_from_rows(&input, OWNER),
+         place_from_rows(&input, OWNER, false),
          Some((CHANNEL.into(), Some(GUILD.into())))
       );
-      assert_eq!(place_from_rows(&input, OWNER + 1), None);
+      assert_eq!(place_from_rows(&input, OWNER + 1, false), None);
       let direct = rows(
          "0",
          &format!(r#"{{"id": {CHANNEL}, "guild_id": null, "type": 3}}"#),
       );
-      assert_eq!(place_from_rows(&direct, OWNER), Some((CHANNEL.into(), None)));
+      assert_eq!(place_from_rows(&direct, OWNER, false), Some((CHANNEL.into(), None)));
+      assert_eq!(place_from_rows(&direct, OWNER, true), None);
+   }
+
+   #[test]
+   fn the_voice_selection_refuses_text_and_foreign_rooms() {
+      for kind in [0, 2, 13] {
+         let input = rows(GUILD, &format!(r#"{{"id": "{CHANNEL}", "guild_id": "{GUILD}", "type": {kind}}}"#));
+         assert_eq!(place_from_rows(&input, OWNER, true).is_some(), kind != 0);
+         assert_eq!(place_from_rows(&input, OWNER + 1, true), None);
+      }
    }
 
    #[test]
@@ -189,11 +212,11 @@ mod tests {
          ),
          (GUILD, r#"{"id": "10", "type": 0}"#.to_owned()),
       ] {
-         assert_eq!(place_from_rows(&rows(guild, &body), OWNER), None);
+         assert_eq!(place_from_rows(&rows(guild, &body), OWNER, false), None);
       }
       let mut duplicate = rows(GUILD, &format!(r#"{{"id":"{CHANNEL}","type":0}}"#));
       duplicate.rows.push(vec![]);
-      assert_eq!(place_from_rows(&duplicate, OWNER), None);
+      assert_eq!(place_from_rows(&duplicate, OWNER, false), None);
    }
 
    #[test]

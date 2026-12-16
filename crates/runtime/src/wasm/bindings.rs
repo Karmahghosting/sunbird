@@ -31,6 +31,7 @@ wasmtime::component::bindgen!({
       "sunbird:plugin/messages.pick-hook": crate::wasm::picks::PickHook,
       "sunbird:plugin/messages.send-hook": crate::wasm::imports::SendHook,
       "sunbird:plugin/regex.pattern": crate::wasm::regex::Pattern,
+      "sunbird:plugin/soundboard-media.save-ticket": crate::wasm::soundboard_media::SaveTicket,
       "sunbird:plugin/tweaks.held": crate::wasm::imports::Held,
       "sunbird:plugin/ui.action": crate::wasm::actions::Action,
       "sunbird:plugin/ui.completions": crate::wasm::completions::Completions,

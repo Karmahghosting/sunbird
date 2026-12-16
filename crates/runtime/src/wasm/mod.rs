@@ -26,6 +26,7 @@ pub mod pages;
 pub mod picks;
 pub mod regex;
 pub mod session;
+mod soundboard_media;
 pub mod tabs;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod sidecar_write;
@@ -171,7 +172,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 23] = [
+const GRANTED: [(&str, Option<Permission>); 24] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -190,6 +191,7 @@ const GRANTED: [(&str, Option<Permission>); 23] = [
    ("discord", Some(Permission::DiscordRead)),
    ("discord-write", Some(Permission::DiscordWrite)),
    ("http", Some(Permission::Http)),
+   ("soundboard-media", Some(Permission::SoundboardSave)),
    ("messages", Some(Permission::Messages)),
    ("native", Some(Permission::Native)),
    ("gateway-send", Some(Permission::GatewaySend)),

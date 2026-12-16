@@ -73,10 +73,10 @@ unsafe extern "system" {
 static PICKING: AtomicBool = AtomicBool::new(false);
 
 // Keep one native dialog open, even when unloading drops its pending JS result.
-struct OpenDialog;
+pub(super) struct OpenDialog;
 
 impl OpenDialog {
-   fn acquire() -> Option<Self> {
+   pub(super) fn acquire() -> Option<Self> {
       PICKING
          .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
          .ok()
@@ -318,7 +318,7 @@ fn choose_and_read(
    result.map(|()| Some(selection))
 }
 
-fn choose_and_save(
+pub(super) fn choose_and_save(
    bytes: &[u8],
    live: impl Fn() -> bool,
    select: impl FnOnce() -> Result<Option<PathBuf>, SaveResult>,

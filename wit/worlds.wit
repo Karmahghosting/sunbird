@@ -49,6 +49,10 @@ world with-http {
    import http;
 }
 
+world with-soundboard-media {
+   import soundboard-media;
+}
+
 world with-messages {
    import messages;
 }
@@ -68,6 +72,7 @@ world plugin {
    include with-rewrite;
    include with-discord-write;
    include with-http;
+   include with-soundboard-media;
    include with-messages;
    include with-native;
    include with-gateway-send;

@@ -969,6 +969,17 @@ impl Platform for Desktop {
       fetch::send_bounded(request, limits)
    }
 
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn save_soundboard_sound(
+      &self,
+      clip: phoenix_runtime::SoundboardSaveRequest,
+      selection: &store::SessionSelection,
+      deadline: std::time::Instant,
+      ticket_live: &dyn Fn() -> bool,
+   ) -> phoenix_runtime::SoundboardSaveResult {
+      js::soundboard_media::save(clip, selection, deadline, ticket_live)
+   }
+
    fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
       phoenix_runtime::store::sqlite(database, sql, args)
    }

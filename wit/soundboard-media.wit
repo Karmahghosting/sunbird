@@ -1,0 +1,38 @@
+package sunbird:plugin@0.1.0;
+
+/// A separate grant for locally saving a public Discord soundboard clip.
+interface soundboard-media {
+   use types.{snowflake};
+
+   record sound {
+      account: snowflake,
+      guild: snowflake,
+      channel: snowflake,
+      sound-id: snowflake,
+   }
+
+   enum save-result {
+      saved,
+      cancelled,
+      stale,
+      unavailable,
+      exists,
+      invalid-location,
+      invalid-audio,
+      failed,
+   }
+
+   /// A one-use lease. Cancel or drop it when the owning view closes or its voice scope changes.
+   /// An already-open Windows dialog may remain visible. Its stale choice is discarded.
+   resource save-ticket {
+      cancel: func();
+   }
+
+   new-save-ticket: func() -> result<save-ticket, save-result>;
+
+   /// Fetches the public sound and offers the native Save dialog on Windows x64. Call from an
+   /// explicit UI action after verifying the logged sound belongs to the active voice view.
+   /// The host checks the same foreground account, guild and selected voice or stage channel
+   /// throughout the save. The save operation expires after one minute, including the dialog.
+   save-for-foreground: async func(ticket: borrow<save-ticket>, clip: sound) -> save-result;
+}

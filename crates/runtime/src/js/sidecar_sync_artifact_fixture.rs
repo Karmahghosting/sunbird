@@ -20,12 +20,14 @@
 //!
 //! The test loads only these two input artifacts. It creates all account and
 //! plugin state under the fresh root and uses neither a network nor a window.
+//! The profile test uses the same isolated directories, requires no bundle,
+//! and runs separately as `js::sidecar_read::artifact_fixture::scoped_profile_patch_revokes_old_account`.
 
 use std::{
    env, fs,
    os::windows::fs::MetadataExt as _,
    path::{Path, PathBuf},
-   sync::{Condvar, Mutex, Arc},
+   sync::{Arc, Condvar, Mutex, atomic::{AtomicBool, Ordering}},
    time::{Duration, Instant},
 };
 
@@ -36,9 +38,10 @@ use serde_json::{Value, json};
 
 use crate::{
    Code, DiscordBuild, Holding, Notice, Plugin, Platform, PluginState, Tweak, UiRefusal,
-   discord::{Authorization, DiscordError},
+   discord::{self, Authorization, DiscordError, ForegroundSession, SessionId},
    fetch::{FetchError, Request, Response},
    permissions::Permissions,
+   profile_images::ProfileImages,
    sidecar_read::{ConsentChoice, ConsentPrompt},
    store::{Rows, StoreError},
 };
@@ -49,6 +52,8 @@ const COORDINATOR: &str = "Midnightcord-DesktopSuite";
 const PROVIDER: &str = "Midnightcord-NotificationVolume";
 const ACCOUNT: &str = "100000000000000010";
 const OTHER_ACCOUNT: &str = "100000000000000011";
+const PROFILE_IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNS0AAAAASUVORK5CYII=";
+const PROFILE_HASH: &str = "0123456789abcdef0123456789abcdef";
 
 #[derive(Default)]
 struct Choice {
@@ -76,6 +81,12 @@ impl ConsentChoice for Choice {
 struct Recorder {
    prompts: Mutex<Vec<(ConsentPrompt, Arc<Choice>)>>,
    volumes: Mutex<Vec<u8>>,
+   profile: Option<ProfileFixture>,
+}
+
+struct ProfileFixture {
+   transport: SessionId,
+   writes: Mutex<Vec<(u64, Value, Arc<Choice>)>>,
 }
 
 struct FixtureJs<'js>(Object<'js>);
@@ -102,6 +113,34 @@ impl Platform for Recorder {
 
    fn discord(&self, _method: &str, _path: &str, _headers: Vec<(String, String)>, _body: Vec<u8>) -> Result<Response, DiscordError> {
       Err(DiscordError::NoSession)
+   }
+
+   fn discord_foreground_session(&self, account: u64) -> Option<ForegroundSession> {
+      let profile = self.profile.as_ref()?;
+      let selection = crate::store::session_selection(&crate::state()?.files_dir())?;
+      (selection.account == account).then_some(ForegroundSession { selection, transport: profile.transport })
+   }
+
+   fn discord_patch_profile_images(
+      &self, scope: &ForegroundSession, request: &ProfileImages, live: Arc<AtomicBool>,
+   ) -> Result<Response, DiscordError> {
+      let fixture = self.profile.as_ref().ok_or(DiscordError::NoSession)?;
+      let account = scope.selection.account;
+      if !live.load(Ordering::Acquire) || self.discord_foreground_session(account).as_ref() != Some(scope) {
+         return Err(DiscordError::NoSession);
+      }
+      let reply = Arc::new(Choice::default());
+      let body = serde_json::from_slice(request.body()).unwrap();
+      lock(&fixture.writes).push((account, body, Arc::clone(&reply)));
+      if !reply.wait(Duration::from_secs(8)) {
+         return Err(DiscordError::NoSession);
+      }
+      // Return the previous account's success even if it is now stale. The JS adapter must discard it.
+      Ok(Response {
+         status: 200,
+         headers: vec![("set-cookie".to_owned(), "offline fixture".to_owned())],
+         body: serde_json::to_vec(&json!({"id":account.to_string(), "avatar":PROFILE_HASH, "email":"fixture@example.invalid"})).unwrap(),
+      })
    }
 
    fn authorize(&self, _request: &Authorization) -> Result<String, DiscordError> { Err(DiscordError::NoSession) }
@@ -223,7 +262,7 @@ fn built_coordinator_and_wasm_complete_scoped_sync() {
    fs::write(&session_file, json!({ "user_id": ACCOUNT }).to_string()).unwrap();
    let choices_path = home.join("plugins.json");
    fs::write(&choices_path, json!({ "enabled": [COORDINATOR] }).to_string()).unwrap();
-   let recorder = Box::leak(Box::new(Recorder { prompts: Mutex::default(), volumes: Mutex::default() }));
+   let recorder = Box::leak(Box::new(Recorder { prompts: Mutex::default(), volumes: Mutex::default(), profile: None }));
 
    // The test executable supplies its own image. It has no installed Discord
    // code and no gateway to hook. The fixture uses no native DLLs or network.
@@ -292,4 +331,66 @@ fn built_coordinator_and_wasm_complete_scoped_sync() {
    let final_saved: Value = serde_json::from_slice(&fs::read(choices_path).unwrap()).unwrap();
    assert_eq!(final_saved, saved);
    eprintln!("Verified loaded coordinator {js_sha} provider {wasm_sha}, consent, real callback and account-switch revocation");
+}
+
+#[test]
+#[ignore = "requires an isolated test process and empty test directories"]
+fn scoped_profile_patch_revokes_old_account() {
+   let root = isolated_root();
+   let home = root.join("fixture-state");
+   fs::create_dir(&home).unwrap();
+   let session_file = root.join("session.json");
+   let select = |account| fs::write(&session_file, json!({"user_id":account}).to_string()).unwrap();
+   select(ACCOUNT);
+   fs::write(home.join("plugins.json"), json!({"enabled":[COORDINATOR]}).to_string()).unwrap();
+
+   // Seed an opaque in-memory transport ID without dispatching a request.
+   const OFFLINE_MARKER: &str = "synthetic-offline-profile-fixture";
+   let _ = discord::observe_request("GET", "https://discord.com/api/v10/users/@me", &[
+      ("authorization".to_owned(), OFFLINE_MARKER.to_owned()),
+   ], &[]);
+   let transport = discord::held_session_id(&|marker| marker == OFFLINE_MARKER).unwrap();
+   let recorder = Box::leak(Box::new(Recorder {
+      prompts: Mutex::default(), volumes: Mutex::default(),
+      profile: Some(ProfileFixture { transport, writes: Mutex::default() }),
+   }));
+   let image = crate::target().unwrap();
+   let registry = Box::leak(Box::new(GatewayRegistry::default()));
+   let started = crate::start_hooked(recorder, image, registry, home, vec![Plugin {
+      name: COORDINATOR.to_owned(),
+      code: Code::Js("// @permissions discord-read discord-write\nvoid phoenix;".to_owned()),
+   }]).unwrap();
+   assert!(started.plugins.iter().any(|name| name == COORDINATOR));
+   assert!(js::<bool>(r#"fixture.phoenix.discord.canPatchForForeground("/users/@me")"#));
+
+   let writes = &recorder.profile.as_ref().unwrap().writes;
+   let script = format!(r#"(() => {{
+      fixture.status = 0;
+      fixture.result = '';
+      fixture.error = '';
+      fixture.phoenix.discord.patchForForeground('{ACCOUNT}', '/users/@me', {{ avatar: '{PROFILE_IMAGE}' }})
+         .then(async response => {{ fixture.status = response.status; fixture.result = await response.text(); }},
+            error => {{ fixture.error = error.message; }});
+   }})()"#);
+
+   js::<()>(&script);
+   wait(|| lock(writes).len() == 1);
+   {
+      let recorded = lock(writes);
+      assert_eq!(recorded[0].0.to_string(), ACCOUNT);
+      assert_eq!(recorded[0].1, json!({"avatar":PROFILE_IMAGE}));
+      recorded[0].2.answer(true);
+   }
+   wait(|| !js::<String>("fixture.result").is_empty());
+   assert_eq!(js::<i32>("fixture.status"), 200);
+   let projected: Value = serde_json::from_str(&js::<String>("fixture.result")).unwrap();
+   assert_eq!(projected, json!({"id":ACCOUNT, "avatar":PROFILE_HASH}));
+
+   js::<()>(&script);
+   wait(|| lock(writes).len() == 2);
+   select(OTHER_ACCOUNT);
+   lock(writes)[1].2.answer(true);
+   wait(|| !js::<String>("fixture.error").is_empty());
+   assert!(js::<String>("fixture.error").contains("active account"));
+   assert!(js::<bool>("fixture.status === 0 && fixture.result === ''"));
 }

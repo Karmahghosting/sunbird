@@ -1042,6 +1042,23 @@ impl Platform for Desktop {
    }
 
    #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_guild_profile_is_current(
+      &self, session: &phoenix_runtime::discord::ForegroundSession, place: phoenix_runtime::profile_images::GuildPlace,
+   ) -> bool {
+      discord::guild_profile_is_current(session, place)
+   }
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_patch_guild_profile(
+      &self,
+      session: &phoenix_runtime::discord::ForegroundSession,
+      request: &phoenix_runtime::profile_images::GuildProfile,
+      live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+   ) -> Result<Response, DiscordError> {
+      discord::patch_guild_profile(session, request, live)
+   }
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
    fn discord_apply_new_guild_notifications(
       &self,
       session: &phoenix_runtime::discord::ForegroundSession,

@@ -1087,6 +1087,21 @@ pub trait Platform: Sync {
       Err(DiscordError::NoSession)
    }
 
+   /// Checks that the exact account's selected channel belongs to the expected guild.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_guild_profile_is_current(
+      &self, _session: &ForegroundSession, _place: crate::profile_images::GuildPlace,
+   ) -> bool { false }
+
+   /// Updates only the current user's own selected guild profile.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_patch_guild_profile(
+      &self,
+      _session: &ForegroundSession,
+      _request: &crate::profile_images::GuildProfile,
+      _live: Arc<std::sync::atomic::AtomicBool>,
+   ) -> Result<Response, DiscordError> { Err(DiscordError::NoSession) }
+
    /// Applies the personal notification settings for a verified new guild membership.
    #[cfg(all(windows, target_arch = "x86_64"))]
    fn discord_apply_new_guild_notifications(

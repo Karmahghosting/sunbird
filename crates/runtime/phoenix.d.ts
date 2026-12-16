@@ -1394,6 +1394,13 @@ declare namespace Phoenix {
     /// only the account ID and image hashes. A session change can prevent confirmation of an
     /// already-dispatched write.
     patchForForeground?(expectedAccount: string, path: "/users/@me", images: { avatar?: string; banner?: string }): Promise<FetchResponse>;
+    /// Windows x64 only, with `discord-read` and `discord-write`. Changes one or more fields of
+    /// the current user's own selected server profile while the exact guild and channel match.
+    /// Nonempty nickname and bio are limited to 32 and 190 UTF-16 code units. Images follow the
+    /// global profile limits. Success includes only verified returned IDs and requested values,
+    /// which Discord may omit. Recheck the current member before confirming the change.
+    patchGuildProfileForForeground?(expectedAccount: string, guild: string, channel: string,
+        fields: { nick?: string; bio?: string; avatar?: string; banner?: string }): Promise<FetchResponse>;
     /// Reads up to five accounts for one message reaction with the exact selected Windows
     /// x64 session. Needs discord-read. Rejects if the account, session or grant changes.
     reactingUsers?(query: {

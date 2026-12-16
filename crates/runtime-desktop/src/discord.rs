@@ -66,6 +66,7 @@ use phoenix_runtime::{
       held_session_request,
    },
    guild_notifications::{NewGuildNotifications, UpdateResult},
+   profile_images::{GuildPlace, GuildProfile, ProfileImages},
    store::{
       SessionSelection,
       session_selection,
@@ -1797,25 +1798,54 @@ pub fn read_for_session(scope: &ForegroundSession, path: &str) -> Result<Respons
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn patch_profile_images(
    scope: &ForegroundSession,
-   request: &phoenix_runtime::profile_images::ProfileImages,
+   request: &ProfileImages,
    live: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Response, DiscordError> {
+   patch_profile(scope, phoenix_runtime::profile_images::PATH, request.body(), live, None)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn guild_profile_is_current(scope: &ForegroundSession, place: GuildPlace) -> bool {
+   phoenix_runtime::state().is_some_and(|state| {
+      crate::js::current_place::matches_guild_place(&state.files_dir(), &scope.selection, place)
+   })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn patch_guild_profile(
+   scope: &ForegroundSession,
+   request: &GuildProfile,
+   live: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Response, DiscordError> {
+   patch_profile(scope, &request.path(), request.body(), live, Some(request.place()))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn patch_profile(
+   scope: &ForegroundSession, path: &str, body: &[u8], live: Arc<std::sync::atomic::AtomicBool>,
+   place: Option<GuildPlace>,
+) -> Result<Response, DiscordError> {
    let account = scope.selection.account;
-   if !live.load(Ordering::Acquire) || selected_account(account).as_ref() != Some(&scope.selection) {
+   if !live.load(Ordering::Acquire) || selected_account(account).as_ref() != Some(&scope.selection)
+      || place.is_some_and(|place| !guild_profile_is_current(scope, place))
+   {
       return Err(DiscordError::NoSession);
    }
    let (url, mut headers) = with_account_credentials(account, |holds| {
-      held_session_request(scope.transport, holds, phoenix_runtime::profile_images::PATH)
+      held_session_request(scope.transport, holds, path)
    }).ok_or(DiscordError::NoSession)??;
    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
    headers.push(("content-type".to_owned(), "application/json".to_owned()));
    let expected = scope.clone();
    let dispatch_live = Arc::clone(&live);
-   let (response, claimed) = outgoing::send_if_current("PATCH", &url, headers, request.body().to_vec(), move || {
+   let (response, claimed) = outgoing::send_if_current("PATCH", &url, headers, body.to_vec(), move || {
       dispatch_live.load(Ordering::Acquire) && foreground_session(account).as_ref() == Some(&expected)
+         && place.is_none_or(|place| guild_profile_is_current(&expected, place))
          && dispatch_live.load(Ordering::Acquire)
    });
-   if !claimed || !live.load(Ordering::Acquire) || foreground_session(account).as_ref() != Some(scope) {
+   if !claimed || !live.load(Ordering::Acquire) || foreground_session(account).as_ref() != Some(scope)
+      || place.is_some_and(|place| !guild_profile_is_current(scope, place))
+   {
       return Err(DiscordError::NoSession);
    }
    response

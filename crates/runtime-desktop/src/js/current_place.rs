@@ -99,6 +99,18 @@ pub(super) fn verified_place(files: &Path) -> Option<(SessionSelection, Here)> {
    verified_place_with_kind(files, false)
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn matches_guild_place(
+   files: &Path,
+   session: &SessionSelection,
+   expected: phoenix_runtime::profile_images::GuildPlace,
+) -> bool {
+   verified_place(files).is_some_and(|(current, place)| {
+      current == *session && place.channel.as_deref().and_then(canonical) == Some(expected.channel.get())
+         && place.guild.as_deref().and_then(canonical) == Some(expected.guild.get())
+   })
+}
+
 /// Verifies a selected server voice or stage channel. Selection does not prove a joined call.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) fn verified_guild_voice_place(files: &Path) -> Option<(SessionSelection, Here)> {

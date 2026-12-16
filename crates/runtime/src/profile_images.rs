@@ -1,5 +1,7 @@
 //! Validated image data for the current user's profile update.
 
+use std::num::NonZeroU64;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -24,6 +26,104 @@ pub struct ProfileImages {
    body: Vec<u8>,
    avatar: bool,
    banner: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct GuildPlace {
+   pub guild: NonZeroU64,
+   pub channel: NonZeroU64,
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct GuildFields {
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub(crate) nick: Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub(crate) bio: Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub(crate) avatar: Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub(crate) banner: Option<String>,
+}
+
+pub struct GuildProfile {
+   place: GuildPlace,
+   body: Vec<u8>,
+   requested: [bool; 4],
+}
+
+impl GuildProfile {
+   pub(crate) fn new(place: GuildPlace, fields: GuildFields) -> Option<Self> {
+      let requested = [fields.nick.is_some(), fields.bio.is_some(), fields.avatar.is_some(), fields.banner.is_some()];
+      if !requested.into_iter().any(|field| field)
+         || fields.nick.as_deref().is_some_and(|text| !valid_guild_text(text, false))
+         || fields.bio.as_deref().is_some_and(|text| !valid_guild_text(text, true))
+         || fields.avatar.iter().chain(&fields.banner).any(|image| !valid_data_uri(image))
+      {
+         return None;
+      }
+      let body = serde_json::to_vec(&fields).ok()?;
+      (body.len() <= MAX_BODY_BYTES).then_some(Self { place, body, requested })
+   }
+
+   pub fn place(&self) -> GuildPlace { self.place }
+
+   pub fn path(&self) -> String { format!("/guilds/{}/members/@me", self.place.guild) }
+
+   pub fn body(&self) -> &[u8] { &self.body }
+
+   pub(crate) fn project(&self, account: u64, response: Response) -> Option<Response> {
+      let status = response.status;
+      if (400..600).contains(&status) {
+         return Some(Response { status, headers: Vec::new(), body: b"{}".to_vec() });
+      }
+      if status != 200 || response.body.len() > MAX_RESPONSE_BYTES {
+         return None;
+      }
+      let value: Value = serde_json::from_slice(&response.body).ok()?;
+      let member = value.as_object()?;
+      let mut result = Map::new();
+      if let Some(user) = member.get("user") {
+         let id = user.get("id")?.as_str()?;
+         if id != account.to_string() {
+            return None;
+         }
+         result.insert("user".to_owned(), serde_json::json!({"id":id}));
+      }
+      if let Some(guild) = member.get("guild_id") {
+         if guild.as_str()? != self.place.guild.to_string() {
+            return None;
+         }
+         result.insert("guild_id".to_owned(), guild.clone());
+      }
+      if member.get("pending").is_some_and(|pending| !matches!(pending, Value::Bool(false) | Value::Null)) {
+         return None;
+      }
+      for (field, requested) in ["nick", "bio", "avatar", "banner"].into_iter().zip(self.requested) {
+         if !requested {
+            continue;
+         }
+         let Some(text) = member.get(field).and_then(Value::as_str) else { continue };
+         if match field {
+            "nick" => valid_guild_text(text, false),
+            "bio" => valid_guild_text(text, true),
+            _ => image_hash(text),
+         } {
+            result.insert(field.to_owned(), Value::String(text.to_owned()));
+         }
+      }
+      Some(Response { status, headers: Vec::new(), body: serde_json::to_vec(&result).ok()? })
+   }
+}
+
+fn valid_guild_text(text: &str, bio: bool) -> bool {
+   let max = if bio { 190 } else { 32 };
+   !text.trim().is_empty() && text.len() <= max * 3 && text.encode_utf16().count() <= max
+      && text.chars().all(|c| {
+         (bio && matches!(c, '\n' | '\t')) || (!c.is_control() && !matches!(c,
+            '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+         ))
+      })
 }
 
 impl ProfileImages {
@@ -203,6 +303,10 @@ mod tests {
    const JPEG_HEADER: &[u8] = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9";
    const HASH: &str = "0123456789abcdef0123456789abcdef";
 
+   fn guild_place() -> GuildPlace {
+      GuildPlace { guild: NonZeroU64::new(72).unwrap(), channel: NonZeroU64::new(73).unwrap() }
+   }
+
    fn data_url(kind: &str, bytes: &[u8]) -> String {
       format!("data:image/{kind};base64,{}", STANDARD.encode(bytes))
    }
@@ -293,5 +397,51 @@ mod tests {
       assert_eq!(refused.status, 429);
       assert_eq!(refused.body, b"{}");
       assert!(refused.headers.is_empty());
+   }
+
+   #[test]
+   fn guild_profile_keeps_the_endpoint_and_validates_each_field() {
+      let bio = "bonjour\n👋\tCoding";
+      let fields = GuildFields { nick: Some("Renée".to_owned()), bio: Some(bio.to_owned()), avatar: Some(PNG.to_owned()), banner: Some(GIF.to_owned()) };
+      let request = GuildProfile::new(guild_place(), fields).unwrap();
+      assert_eq!(request.path(), "/guilds/72/members/@me");
+      assert_eq!(request.place().channel.get(), 73);
+      assert_eq!(serde_json::from_slice::<Value>(request.body()).unwrap(), json!({
+         "nick":"Renée", "bio":bio, "avatar":PNG, "banner":GIF,
+      }));
+      assert!(GuildProfile::new(guild_place(), GuildFields::default()).is_none());
+      assert!(valid_guild_text(&"😀".repeat(16), false));
+      assert!(!valid_guild_text(&"😀".repeat(17), false));
+      assert!(valid_guild_text(&"a".repeat(190), true));
+      assert!(!valid_guild_text(&"a".repeat(191), true));
+      for text in [" \t\n", "\u{061c}bio", "nick\u{008f}", "nick\rline", "nick\u{2029}", "nick\u{2069}"] {
+         assert!(!valid_guild_text(text, true), "{text:?}");
+      }
+      assert!(!valid_guild_text("nick\nline", false));
+      let fields = GuildFields { nick: Some("valid".to_owned()), banner: Some("https://example.invalid".to_owned()), ..GuildFields::default() };
+      assert!(GuildProfile::new(guild_place(), fields).is_none());
+   }
+
+   #[test]
+   fn guild_profile_projects_only_confirmed_requested_fields_and_present_matching_ids() {
+      let fields = GuildFields { nick: Some("Renée".to_owned()), avatar: Some(PNG.to_owned()), ..GuildFields::default() };
+      let request = GuildProfile::new(guild_place(), fields).unwrap();
+      let projected = |status, body| request.project(42, response(status, body));
+      let allowed = projected(200, json!({"user":{"id":"42","email":"fixture@example.invalid"}, "guild_id":"72",
+         "nick":"Renée", "bio":"unrequested", "avatar":HASH, "roles":["1"], "pending":false})).unwrap();
+      assert_eq!(serde_json::from_slice::<Value>(&allowed.body).unwrap(), json!({"user":{"id":"42"},"guild_id":"72","nick":"Renée","avatar":HASH}));
+      assert!(allowed.headers.is_empty());
+      let partial = projected(200, json!({"nick":"Renée", "avatar":"invalid"})).unwrap();
+      assert_eq!(serde_json::from_slice::<Value>(&partial.body).unwrap(), json!({"nick":"Renée"}));
+      for body in [json!({"guild_id":"73"}), json!({"user":{"id":"43"}}), json!({"user":null}), json!({"pending":true}), json!([])] {
+         assert!(projected(200, body).is_none());
+      }
+      for status in [403, 429] {
+         let refused = projected(status, json!({"fixture":"private"})).unwrap();
+         assert_eq!(refused.status, status);
+         assert_eq!(refused.body, b"{}");
+         assert!(refused.headers.is_empty());
+      }
+      assert!(projected(302, json!({"role":"private"})).is_none());
    }
 }

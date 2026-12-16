@@ -4,7 +4,7 @@
 pub mod commands;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod composer_draft;
-mod current_place;
+pub(crate) mod current_place;
 pub mod fonts;
 mod gif_actions;
 #[cfg(all(windows, target_arch = "x86_64"))]

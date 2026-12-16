@@ -1401,6 +1401,15 @@ declare namespace Phoenix {
     /// which Discord may omit. Recheck the current member before confirming the change.
     patchGuildProfileForForeground?(expectedAccount: string, guild: string, channel: string,
         fields: { nick?: string; bio?: string; avatar?: string; banner?: string }): Promise<FetchResponse>;
+    /// Windows x64 only, with `discord-read` and `discord-write`. Creates one emoji in the
+    /// foreground guild and channel. Accepts a static PNG or animated GIF up to 128 × 128 and
+    /// 256 KiB. Discord enforces the guild's permissions. Do not retry an unconfirmed write.
+    createGuildEmojiForForeground?(expectedAccount: string, guild: string, channel: string, name: string,
+        image: { format: "png" | "gif"; bytes: Uint8Array }): Promise<
+        | { status: "created"; emoji: { id: string; name: string; animated: boolean } }
+        | { status: "refused"; reason: "invalid" | "permission" | "rate-limited" | "unavailable" | "stale" | "busy" }
+        | { status: "unconfirmed" }
+    >;
     /// Reads up to five accounts for one message reaction with the exact selected Windows
     /// x64 session. Needs discord-read. Rejects if the account, session or grant changes.
     reactingUsers?(query: {

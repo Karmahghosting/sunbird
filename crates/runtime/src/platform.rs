@@ -1102,6 +1102,17 @@ pub trait Platform: Sync {
       _live: Arc<std::sync::atomic::AtomicBool>,
    ) -> Result<Response, DiscordError> { Err(DiscordError::NoSession) }
 
+   /// Creates an emoji in the foreground account's verified selected guild.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_create_guild_emoji(
+      &self,
+      _session: &ForegroundSession,
+      _request: &crate::guild_emoji::GuildEmoji,
+      _live: Arc<std::sync::atomic::AtomicBool>,
+   ) -> crate::guild_emoji::Result {
+      crate::guild_emoji::Result::refused(crate::guild_emoji::Refusal::Unavailable)
+   }
+
    /// Applies the personal notification settings for a verified new guild membership.
    #[cfg(all(windows, target_arch = "x86_64"))]
    fn discord_apply_new_guild_notifications(

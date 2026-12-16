@@ -48,7 +48,7 @@ fn patch_body<'js>(ctx: &Ctx<'js>, body: Value<'js>) -> Option<ProfileImages> {
    ProfileImages::new(fields.avatar, fields.banner)
 }
 
-fn own_fields<'js>(ctx: &Ctx<'js>, body: Value<'js>, guild: bool) -> Option<GuildFields> {
+pub(super) fn own_data_descriptors<'js>(ctx: &Ctx<'js>, body: Value<'js>) -> Option<Object<'js>> {
    if body.is_proxy() || body.is_array() || body.is_function() {
       return None;
    }
@@ -64,6 +64,19 @@ fn own_fields<'js>(ctx: &Ctx<'js>, body: Value<'js>, guild: bool) -> Option<Guil
    if entries.own_keys::<rquickjs::Atom<'_>>(Filter::new().symbol()).next().is_some() {
       return None;
    }
+   Some(entries)
+}
+
+pub(super) fn own_data_value<'js>(entries: &Object<'js>, key: &str) -> Option<Value<'js>> {
+   let entry: Object<'_> = entries.get(key).ok()?;
+   if !entry.keys::<String>().any(|key| matches!(key.as_deref(), Ok("value"))) || !entry.get::<_, bool>("enumerable").ok()? {
+      return None;
+   }
+   entry.get("value").ok()
+}
+
+fn own_fields<'js>(ctx: &Ctx<'js>, body: Value<'js>, guild: bool) -> Option<GuildFields> {
+   let entries = own_data_descriptors(ctx, body)?;
    let fits: Function<'_> = ctx.eval("(text, max) => text.length <= max").catch(ctx).ok()?;
    let mut fields = GuildFields::default();
    for key in entries.own_keys::<String>(Filter::new().string()) {
@@ -75,11 +88,7 @@ fn own_fields<'js>(ctx: &Ctx<'js>, body: Value<'js>, guild: bool) -> Option<Guil
          "bio" if guild => (&mut fields.bio, 190),
          _ => return None,
       };
-      let entry: Object<'_> = entries.get(key.as_str()).ok()?;
-      if !entry.keys::<String>().any(|key| matches!(key.as_deref(), Ok("value"))) || !entry.get::<_, bool>("enumerable").ok()? {
-         return None;
-      }
-      let value: rquickjs::String<'_> = entry.get("value").ok()?;
+      let value = own_data_value(&entries, &key)?.into_string()?;
       if !fits.call::<_, bool>((value.clone(), maximum)).ok()? {
          return None;
       }
@@ -88,7 +97,7 @@ fn own_fields<'js>(ctx: &Ctx<'js>, body: Value<'js>, guild: bool) -> Option<Guil
    Some(fields)
 }
 
-fn place_is_current(scope: &Scope, place: GuildPlace) -> bool {
+pub(super) fn place_is_current(scope: &Scope, place: GuildPlace) -> bool {
    crate::platform().is_some_and(|platform| platform.discord_guild_profile_is_current(scope.session(), place))
 }
 

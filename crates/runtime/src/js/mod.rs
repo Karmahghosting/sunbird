@@ -7,6 +7,8 @@ mod favorite_gifs;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod foreground_read;
 #[cfg(all(windows, target_arch = "x86_64"))]
+mod guild_emoji;
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod guild_notifications;
 mod hooks;
 pub mod http;

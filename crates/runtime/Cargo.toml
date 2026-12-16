@@ -27,6 +27,10 @@ wasmtime     = { workspace = true }
 # rquickjs-sys ships pregenerated bindings for desktop triples only.
 rquickjs = { features = [ "bindgen" ], workspace = true }
 
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+gif = { default-features = false, features = [ "std" ], version = "0.14.2" }
+png = "0.18.1"
+
 [target."cfg(unix)".dependencies]
 libc = { workspace = true }
 

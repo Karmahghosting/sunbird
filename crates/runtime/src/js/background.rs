@@ -87,6 +87,8 @@ impl Engine {
             #[cfg(all(windows, target_arch = "x86_64"))]
             Settlement::ProfileImages(write) => write.project(&ctx),
             #[cfg(all(windows, target_arch = "x86_64"))]
+            Settlement::GuildEmoji(create) => create.project(&ctx).map(Ok),
+            #[cfg(all(windows, target_arch = "x86_64"))]
             Settlement::NewGuildNotifications(update) => update.project(&ctx),
             #[cfg(all(windows, target_arch = "x86_64"))]
             Settlement::SidecarRead { lease, accepted } => Ok(Ok(Value::new_bool(ctx.clone(), lease.settle(&ctx, accepted)))),
@@ -166,6 +168,8 @@ pub enum Settlement {
    ForegroundRead(super::foreground_read::ForegroundRead),
    #[cfg(all(windows, target_arch = "x86_64"))]
    ProfileImages(super::profile_images::PatchSettlement),
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   GuildEmoji(super::guild_emoji::CreateSettlement),
    #[cfg(all(windows, target_arch = "x86_64"))]
    NewGuildNotifications(super::guild_notifications::SettlementUpdate),
    #[cfg(all(windows, target_arch = "x86_64"))]

@@ -65,6 +65,7 @@ use phoenix_runtime::{
       held_session_id,
       held_session_request,
    },
+   guild_emoji::{GuildEmoji, Refusal as EmojiRefusal, Result as EmojiResult},
    guild_notifications::{NewGuildNotifications, UpdateResult},
    profile_images::{GuildPlace, GuildProfile, ProfileImages},
    store::{
@@ -1831,11 +1832,7 @@ fn patch_profile(
    {
       return Err(DiscordError::NoSession);
    }
-   let (url, mut headers) = with_account_credentials(account, |holds| {
-      held_session_request(scope.transport, holds, path)
-   }).ok_or(DiscordError::NoSession)??;
-   headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
-   headers.push(("content-type".to_owned(), "application/json".to_owned()));
+   let (url, headers) = scoped_json_request(scope, path)?;
    let expected = scope.clone();
    let dispatch_live = Arc::clone(&live);
    let (response, claimed) = outgoing::send_if_current("PATCH", &url, headers, body.to_vec(), move || {
@@ -1849,6 +1846,51 @@ fn patch_profile(
       return Err(DiscordError::NoSession);
    }
    response
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn scoped_json_request(scope: &ForegroundSession, path: &str) -> Result<(String, Vec<(String, String)>), DiscordError> {
+   let (url, mut headers) = with_account_credentials(scope.selection.account, |holds| {
+      held_session_request(scope.transport, holds, path)
+   }).ok_or(DiscordError::NoSession)??;
+   headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+   headers.push(("content-type".to_owned(), "application/json".to_owned()));
+   Ok((url, headers))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn emoji_scope_current(scope: &ForegroundSession, place: GuildPlace, live: &std::sync::atomic::AtomicBool) -> bool {
+   live.load(Ordering::Acquire)
+      && foreground_session(scope.selection.account).as_ref() == Some(scope)
+      && guild_profile_is_current(scope, place)
+      && live.load(Ordering::Acquire)
+}
+
+/// Sends one authorized emoji creation and only accepts a response from the same foreground scope.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn create_guild_emoji(
+   scope: &ForegroundSession, request: &GuildEmoji, live: Arc<std::sync::atomic::AtomicBool>,
+) -> EmojiResult {
+   let place = request.place();
+   if !emoji_scope_current(scope, place, &live) {
+      return EmojiResult::refused(EmojiRefusal::Stale);
+   }
+   let Ok((url, headers)) = scoped_json_request(scope, &request.path()) else {
+      return EmojiResult::refused(EmojiRefusal::Unavailable);
+   };
+   let expected = scope.clone();
+   let dispatch_live = Arc::clone(&live);
+   let (response, claimed) = outgoing::send_if_current("POST", &url, headers, request.body().to_vec(), move || {
+      emoji_scope_current(&expected, place, &dispatch_live)
+   });
+   let current = emoji_scope_current(scope, place, &live);
+   if !claimed {
+      return EmojiResult::refused(if current { EmojiRefusal::Unavailable } else { EmojiRefusal::Stale });
+   }
+   if !current {
+      return EmojiResult::Unconfirmed;
+   }
+   response.map_or(EmojiResult::Unconfirmed, |response| request.confirm(scope.selection.account, response))
 }
 
 /// Applies new-guild preferences only through the session that verified the membership.

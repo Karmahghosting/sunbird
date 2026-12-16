@@ -186,7 +186,7 @@ fn valid_data_uri(uri: &str) -> bool {
       return false;
    }
    let dimensions: fn(&[u8]) -> Option<(u32, u32)> = match kind {
-      "data:image/png;base64" => png_dimensions,
+      "data:image/png;base64" => |bytes| png_dimensions(bytes, false),
       "data:image/gif;base64" => gif_dimensions,
       "data:image/jpeg;base64" => jpeg_dimensions,
       _ => return false,
@@ -196,19 +196,27 @@ fn valid_data_uri(uri: &str) -> bool {
       .is_some_and(|(width, height)| (1..=MAX_DIMENSION).contains(&width) && (1..=MAX_DIMENSION).contains(&height))
 }
 
-fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn png_dimensions(bytes: &[u8], strict_static: bool) -> Option<(u32, u32)> {
    let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")?;
    let width = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?);
    let height = u32::from_be_bytes(rest.get(4..8)?.try_into().ok()?);
+   if strict_static && crc32fast::hash(bytes.get(12..29)?) != u32::from_be_bytes(bytes.get(29..33)?.try_into().ok()?) {
+      return None;
+   }
    rest = rest.get(17..)?;
    let mut image_data = false;
    while let Some(header) = rest.get(..8) {
       let length = usize::try_from(u32::from_be_bytes(header[..4].try_into().ok()?)).ok()?;
-      let next = rest.get(length.checked_add(12)?..)?;
+      let end = length.checked_add(12)?;
+      let next = rest.get(end..)?;
+      if strict_static && crc32fast::hash(&rest[4..end - 4]) != u32::from_be_bytes(rest[end - 4..end].try_into().ok()?) {
+         return None;
+      }
       match &header[4..] {
          b"IEND" => return (image_data && rest == b"\0\0\0\0IEND\xae\x42\x60\x82").then_some((width, height)),
          b"IDAT" => image_data |= length != 0,
          b"IHDR" => return None,
+         b"acTL" | b"fcTL" | b"fdAT" if strict_static => return None,
          _ => (),
       }
       rest = next;
@@ -216,7 +224,7 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
    None
 }
 
-fn gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
    if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
       return None;
    }

@@ -1069,6 +1069,16 @@ impl Platform for Desktop {
    }
 
    #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_create_guild_sticker(
+      &self,
+      session: &phoenix_runtime::discord::ForegroundSession,
+      request: &phoenix_runtime::guild_sticker::GuildSticker,
+      live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+   ) -> phoenix_runtime::guild_sticker::Result {
+      discord::create_guild_sticker(session, request, live)
+   }
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
    fn discord_apply_new_guild_notifications(
       &self,
       session: &phoenix_runtime::discord::ForegroundSession,

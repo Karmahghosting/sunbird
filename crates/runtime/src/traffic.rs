@@ -51,6 +51,8 @@ struct Exchange {
    /// Sent for a plugin rather than by Discord.
    #[serde(skip_serializing_if = "std::ops::Not::not")]
    plugin:           bool,
+   #[serde(skip)]
+   metadata_only:    bool,
 }
 
 /// Headers whose values are credentials, matched without case.
@@ -106,6 +108,10 @@ impl Body {
          truncated: kept.len() < bytes.len(),
       }
    }
+
+   fn withheld(size: usize) -> Self {
+      Self { size, text: None, truncated: size != 0 }
+   }
 }
 
 /// Logins, MFA and `OAuth2` grants, and any body with a token or password
@@ -140,6 +146,15 @@ fn log() -> MutexGuard<'static, VecDeque<Exchange>> {
 /// Logs a request to `path` while the debug shell listens, returning its id
 /// for [`finish`].
 pub fn start(method: &str, path: &str, sent: &[(String, String)], body: &[u8]) -> Option<u64> {
+   start_exchange(method, path, body.len(), Some((sent, body)))
+}
+
+/// Records timings and body lengths for a scoped media upload, without headers or payloads.
+pub fn start_metadata(method: &str, path: &str, size: usize) -> Option<u64> {
+   start_exchange(method, path, size, None)
+}
+
+fn start_exchange(method: &str, path: &str, size: usize, payload: Option<(&[(String, String)], &[u8])>) -> Option<u64> {
    if !remote::listening() {
       return None;
    }
@@ -154,11 +169,12 @@ pub fn start(method: &str, path: &str, sent: &[(String, String)], body: &[u8]) -
       method: method.to_owned(),
       path: path.to_owned(),
       time,
-      request: Body::of(path, body),
-      request_headers: headers(sent),
+      request: payload.map_or_else(|| Body::withheld(size), |(_, body)| Body::of(path, body)),
+      request_headers: payload.map_or_else(Vec::new, |(sent, _)| headers(sent)),
       response: None,
       response_headers: None,
       plugin: false,
+      metadata_only: payload.is_none(),
    };
    let mut log = log();
    if log.len() == MAX_ENTRIES {
@@ -184,7 +200,7 @@ pub fn finish(id: u64, status: i32, body: &[u8], took: Duration) {
       entry.response = Some(Answer {
          status,
          ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
-         body: Body::of(&entry.path, body),
+         body: if entry.metadata_only { Body::withheld(body.len()) } else { Body::of(&entry.path, body) },
       });
    }
 }
@@ -192,7 +208,7 @@ pub fn finish(id: u64, status: i32, body: &[u8], took: Duration) {
 /// Adds the response headers to request `id`, unless it left the log.
 pub fn response_headers(id: u64, received: &[(String, String)]) {
    let mut log = log();
-   if let Some(entry) = log.iter_mut().rev().find(|entry| entry.id == id) {
+   if let Some(entry) = log.iter_mut().rev().find(|entry| entry.id == id && !entry.metadata_only) {
       entry.response_headers = Some(headers(received));
    }
 }
@@ -314,5 +330,28 @@ mod tests {
       let big = Body::of("/x", &vec![b'a'; MAX_BODY + 1]);
       assert!(big.truncated);
       assert_eq!(big.size, MAX_BODY + 1);
+   }
+
+   #[test]
+   fn metadata_trace_withholds_media_requests_responses_and_headers() {
+      let _shell = remote::testing::hold();
+      remote::set_flag(true);
+      remote::testing::listen();
+      let id = start_metadata("POST", "/guilds/1/stickers", 123).unwrap();
+      sent_for_plugin(id);
+      response_headers(id, &[("x-private-example".to_owned(), "header-fixture".to_owned())]);
+      finish(id, 201, b"response-fixture", Duration::from_millis(12));
+      let detail = text(&entry(&id.to_string()));
+      let parsed: serde_json::Value = serde_json::from_str(&detail).unwrap();
+      assert_eq!(parsed["method"], "POST");
+      assert_eq!(parsed["request"]["size"], 123);
+      assert!(parsed["request"]["text"].is_null());
+      assert_eq!(parsed["request_headers"], serde_json::json!([]));
+      assert_eq!(parsed["response"]["status"], 201);
+      assert_eq!(parsed["response"]["ms"], 12);
+      assert_eq!(parsed["response"]["body"]["size"], 16);
+      assert!(parsed["response"]["body"]["text"].is_null());
+      assert!(parsed["response_headers"].is_null());
+      assert!(!detail.contains("fixture"));
    }
 }

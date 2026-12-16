@@ -19,10 +19,10 @@ use super::{
 
 static PENDING: AtomicBool = AtomicBool::new(false);
 
-struct Pending;
+pub(super) struct Pending;
 
 impl Pending {
-   fn acquire() -> Option<Self> {
+   pub(super) fn acquire() -> Option<Self> {
       PENDING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).ok().map(|_| Self)
    }
 }
@@ -37,11 +37,11 @@ fn image_bytes<'js>(ctx: &Ctx<'js>, body: Value<'js>) -> Option<(Format, Vec<u8>
       return None;
    }
    let format = Format::parse(&own_data_value(&entries, "format")?.as_string()?.to_string().ok()?)?;
-   let bytes = copy_owned_view(ctx, own_data_value(&entries, "bytes")?)?;
+   let bytes = copy_owned_view(ctx, own_data_value(&entries, "bytes")?, MAX_BYTES)?;
    Some((format, bytes))
 }
 
-fn copy_owned_view<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Option<Vec<u8>> {
+pub(super) fn copy_owned_view<'js>(ctx: &Ctx<'js>, value: Value<'js>, max_bytes: usize) -> Option<Vec<u8>> {
    let input = TypedArray::<u8>::from_value(value).ok()?;
    let buffer = input.arraybuffer().catch(ctx).ok()?;
    let ordinary = ArrayBuffer::new_copy(ctx.clone(), [0_u8]).catch(ctx).ok()?;
@@ -57,7 +57,7 @@ fn copy_owned_view<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Option<Vec<u8>> {
    // SAFETY: the authenticated backing store isn't shared. No JS runs while the slice is live,
    // and the host copies the bounded view before it starts a worker or validates the image.
    let bytes = unsafe { input.as_bytes() }
-      .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_BYTES)
+      .filter(|bytes| !bytes.is_empty() && bytes.len() <= max_bytes)
       .map(<[u8]>::to_vec);
    if ctx.has_exception() {
       let _ = ctx.catch();
@@ -189,8 +189,8 @@ mod tests {
          let ordinary: Value<'_> = ctx.eval("new Uint8Array([9, 8])").unwrap();
          let shared: Value<'_> = ctx.eval("typeof SharedArrayBuffer === 'function' ? new Uint8Array(new SharedArrayBuffer(2)) : null").unwrap();
          ctx.eval::<(), _>("globalThis.Object = globalThis.ArrayBuffer = globalThis.SharedArrayBuffer = () => { throw Error('replaced global invoked') }; void 0").unwrap();
-         assert_eq!(copy_owned_view(&ctx, ordinary), Some(vec![9, 8]));
-         assert!(copy_owned_view(&ctx, shared).is_none());
+         assert_eq!(copy_owned_view(&ctx, ordinary, MAX_BYTES), Some(vec![9, 8]));
+         assert!(copy_owned_view(&ctx, shared, MAX_BYTES).is_none());
          assert!(!ctx.has_exception());
       });
    }

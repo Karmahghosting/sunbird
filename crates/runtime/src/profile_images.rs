@@ -72,6 +72,8 @@ impl GuildProfile {
 
    pub fn body(&self) -> &[u8] { &self.body }
 
+   pub fn contains_images(&self) -> bool { self.requested[2] || self.requested[3] }
+
    pub(crate) fn project(&self, account: u64, response: Response) -> Option<Response> {
       let status = response.status;
       if (400..600).contains(&status) {
@@ -197,26 +199,73 @@ fn valid_data_uri(uri: &str) -> bool {
 }
 
 pub(crate) fn png_dimensions(bytes: &[u8], strict_static: bool) -> Option<(u32, u32)> {
+   let policy = if strict_static { PngPolicy::Static } else { PngPolicy::Profile };
+   inspect_png(bytes, policy).map(|(dimensions, _)| dimensions)
+}
+
+pub(crate) fn apng_dimensions(bytes: &[u8]) -> Option<((u32, u32), u32)> {
+   let (dimensions, frames) = inspect_png(bytes, PngPolicy::Animated)?;
+   Some((dimensions, frames?))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PngPolicy { Profile, Static, Animated }
+
+fn inspect_png(bytes: &[u8], policy: PngPolicy) -> Option<((u32, u32), Option<u32>)> {
    let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")?;
    let width = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?);
    let height = u32::from_be_bytes(rest.get(4..8)?.try_into().ok()?);
-   if strict_static && crc32fast::hash(bytes.get(12..29)?) != u32::from_be_bytes(bytes.get(29..33)?.try_into().ok()?) {
+   if policy != PngPolicy::Profile && crc32fast::hash(bytes.get(12..29)?) != u32::from_be_bytes(bytes.get(29..33)?.try_into().ok()?) {
       return None;
    }
    rest = rest.get(17..)?;
    let mut image_data = false;
+   let mut seen_idat = false;
+   let mut animation = None;
+   let mut frame_controls = 0_u32;
+   let mut sequence = 0_u32;
    while let Some(header) = rest.get(..8) {
       let length = usize::try_from(u32::from_be_bytes(header[..4].try_into().ok()?)).ok()?;
       let end = length.checked_add(12)?;
       let next = rest.get(end..)?;
-      if strict_static && crc32fast::hash(&rest[4..end - 4]) != u32::from_be_bytes(rest[end - 4..end].try_into().ok()?) {
+      if policy != PngPolicy::Profile && crc32fast::hash(&rest[4..end - 4]) != u32::from_be_bytes(rest[end - 4..end].try_into().ok()?) {
          return None;
       }
       match &header[4..] {
-         b"IEND" => return (image_data && rest == b"\0\0\0\0IEND\xae\x42\x60\x82").then_some((width, height)),
-         b"IDAT" => image_data |= length != 0,
+         b"IEND" => return (image_data && rest == b"\0\0\0\0IEND\xae\x42\x60\x82"
+            && (policy != PngPolicy::Animated || animation == Some(frame_controls)))
+            .then_some(((width, height), animation)),
+         b"IDAT" => {
+            seen_idat = true;
+            image_data |= length != 0;
+         },
          b"IHDR" => return None,
-         b"acTL" | b"fcTL" | b"fdAT" if strict_static => return None,
+         b"acTL" | b"fcTL" | b"fdAT" if policy == PngPolicy::Static => return None,
+         b"acTL" if policy == PngPolicy::Animated => {
+            if animation.is_some() || seen_idat || length != 8 {
+               return None;
+            }
+            let frames = u32::from_be_bytes(rest.get(8..12)?.try_into().ok()?);
+            if frames == 0 {
+               return None;
+            }
+            animation = Some(frames);
+         },
+         chunk @ (b"fcTL" | b"fdAT") if policy == PngPolicy::Animated => {
+            let frames = animation?;
+            if length < 4 || u32::from_be_bytes(rest.get(8..12)?.try_into().ok()?) != sequence {
+               return None;
+            }
+            sequence = sequence.checked_add(1)?;
+            if chunk == b"fcTL" {
+               frame_controls = frame_controls.checked_add(1)?;
+               if length != 26 || frame_controls > frames {
+                  return None;
+               }
+            } else if !seen_idat || frame_controls == 0 {
+               return None;
+            }
+         },
          _ => (),
       }
       rest = next;

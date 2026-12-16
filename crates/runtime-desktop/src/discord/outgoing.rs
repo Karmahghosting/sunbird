@@ -526,7 +526,7 @@ pub fn send(
    headers: Vec<(String, String)>,
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
-   send_inner(method, url, headers, body, None)
+   send_inner(method, url, headers, body, None, Trace::Full)
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -537,9 +537,28 @@ pub(super) fn send_if_current(
    body: Vec<u8>,
    allowed: impl FnOnce() -> bool + Send + 'static,
 ) -> (Result<Response, DiscordError>, bool) {
+   send_with_gate(method, url, headers, body, allowed, Trace::Full)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn send_media_if_current(
+   method: &str,
+   url: &str,
+   headers: Vec<(String, String)>,
+   body: Vec<u8>,
+   allowed: impl FnOnce() -> bool + Send + 'static,
+) -> (Result<Response, DiscordError>, bool) {
+   send_with_gate(method, url, headers, body, allowed, Trace::Metadata)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn send_with_gate(
+   method: &str, url: &str, headers: Vec<(String, String)>, body: Vec<u8>,
+   allowed: impl FnOnce() -> bool + Send + 'static, trace: Trace,
+) -> (Result<Response, DiscordError>, bool) {
    let state = Arc::new(std::sync::atomic::AtomicU8::new(QUEUED));
    let gate = DispatchGate { state: Arc::clone(&state), allowed: Box::new(allowed) };
-   let response = send_inner(method, url, headers, body, Some(gate));
+   let response = send_inner(method, url, headers, body, Some(gate), trace);
    // A caller that stopped waiting must not leave an unclaimed job able to dispatch.
    (response, cancel_unclaimed(&state))
 }
@@ -550,6 +569,7 @@ fn send_inner(
    headers: Vec<(String, String)>,
    body: Vec<u8>,
    gate: Option<DispatchGate>,
+   trace: Trace,
 ) -> Result<Response, DiscordError> {
    let path = api_path(url).unwrap_or(url).to_owned();
    let failed = |message: &str| {
@@ -593,7 +613,7 @@ fn send_inner(
    let (reply, answer) = mpsc::sync_channel(1);
    worker()
       .map_err(|why| failed(&why))?
-      .send(Message::Request(Box::new(Job { request, reply, gate })))
+      .send(Message::Request(Box::new(Job { request, reply, gate, trace })))
       .map_err(|_| failed("the request thread is gone"))?;
    match answer.recv_timeout(TIMEOUT + Duration::from_secs(5)) {
       Ok(Ok(response)) => Ok(response),
@@ -678,22 +698,28 @@ impl Outgoing {
 
    /// Lays the request out for `send` in Discord's allocator, freeing what it allocated if any
    /// allocation fails.
-   fn lay_out(&mut self, runtime: &Runtime) -> Result<Vec<usize>, String> {
+   fn lay_out(&mut self, runtime: &Runtime, gate: Option<DispatchGate>) -> Result<Vec<usize>, Failure> {
       let (layout, extras) = (runtime.layout, runtime.extras);
       let mut held = Allocations {
          dealloc: runtime.dealloc,
          made:    Vec::new(),
       };
-      let url = held.copy(self.url.as_bytes())?;
+      let url = held.copy(self.url.as_bytes()).map_err(Failure::Other)?;
       let route_text = route(&self.path);
-      let route = held.arc_str(&route_text)?;
-      let map = header_map(&self.entries, &mut held)?;
+      let route = held.arc_str(&route_text).map_err(Failure::Other)?;
+      let map = header_map(&self.entries, &mut held).map_err(Failure::Other)?;
+      let upload = (!self.body.is_empty()).then(|| self.body.clone());
+      let mut raw = vec![0_usize; layout.size.div_ceil(8)];
+      // Check just before transferring allocations. The pending allocations still self-release
+      // on cancellation, and the worker cannot claim the job after the caller cancelled it.
+      if !gate.is_none_or(DispatchGate::claim) {
+         return Err(Failure::Cancelled);
+      }
       held.made.clear();
       // The request's own reference, which Discord drops with it.
       if let Some(policy) = self.policy.take() {
          policy.into_raw();
       }
-      let mut raw = vec![0_usize; layout.size.div_ceil(8)];
       let base = raw.as_mut_ptr().cast::<c_void>();
       // SAFETY: `raw` holds the request's `size` bytes and every field lies inside it, as
       // `RequestExtras::of` checked.
@@ -704,12 +730,11 @@ impl Outgoing {
          base.cast::<RawHeaderMap>().write(map);
          words(extras.redirect, &self.copied.redirect);
          let body = base.byte_add(layout.body).cast::<RawBody>();
-         if self.body.is_empty() {
-            (*body).tag = layout.empty_tag;
-         } else {
+         if let Some(upload) = upload {
             (*body).tag = layout.bytes_tag();
-            // A copy, since the network log shows the body.
-            ptr::addr_of_mut!((*body).bytes).write(make_owned_bytes(self.body.clone()));
+            ptr::addr_of_mut!((*body).bytes).write(make_owned_bytes(upload));
+         } else {
+            (*body).tag = layout.empty_tag;
          }
          base.byte_add(layout.url).cast::<RawVec>().write(RawVec {
             cap: self.url.len(),
@@ -1095,6 +1120,13 @@ struct Job {
    request: Outgoing,
    reply:   mpsc::SyncSender<Result<Response, Failure>>,
    gate:    Option<DispatchGate>,
+   trace:   Trace,
+}
+
+enum Trace {
+   Full,
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   Metadata,
 }
 
 enum Message {
@@ -1208,24 +1240,17 @@ fn serve(receiver: &Receiver<Message>, sender: Sender<Message>) {
 
 /// Lays `job`'s request out and hands it to Discord's `send`.
 fn start(runtime: &Runtime, job: Job) -> Option<Flight> {
-   let Job { mut request, reply, gate } = job;
-   if !gate.is_none_or(DispatchGate::claim) {
-      let _ = reply.send(Err(Failure::Cancelled));
-      return None;
-   }
-   let mut raw = match request.lay_out(runtime) {
+   let Job { mut request, reply, gate, trace } = job;
+   let mut raw = match request.lay_out(runtime, gate) {
       Ok(raw) => raw,
       Err(why) => {
-         let _ = reply.send(Err(Failure::Other(why)));
+         let _ = reply.send(Err(why));
          return None;
       },
    };
-   let logged = traffic::start(
-      STANDARD_METHODS[usize::from(request.method)],
-      &request.path,
-      &request.headers,
-      &request.body,
-   );
+   let method = STANDARD_METHODS[usize::from(request.method)];
+   let logged = matches!(trace, Trace::Full)
+      .then(|| traffic::start(method, &request.path, &request.headers, &request.body)).flatten();
    if let Some(logged) = logged {
       traffic::sent_for_plugin(logged);
    }
@@ -1237,6 +1262,14 @@ fn start(runtime: &Runtime, job: Job) -> Option<Flight> {
          raw.as_mut_ptr().cast(),
       )
    };
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   let logged = if matches!(trace, Trace::Metadata) {
+      let metadata = traffic::start_metadata(method, &request.path, request.body.len());
+      if let Some(id) = metadata {
+         traffic::sent_for_plugin(id);
+      }
+      metadata
+   } else { logged };
    Some(Flight {
       stage: Stage::Sending(Boxed(future)),
       _transport: request.transport,

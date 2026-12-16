@@ -1410,6 +1410,18 @@ declare namespace Phoenix {
         | { status: "refused"; reason: "invalid" | "permission" | "rate-limited" | "unavailable" | "stale" | "busy" }
         | { status: "unconfirmed" }
     >;
+    /// Windows x64 only, with `discord-read` and `discord-write`. Creates one sticker in the
+    /// exact foreground guild and channel. Requires an in-memory PNG, APNG or GIF, 320 × 320,
+    /// up to 512 KiB, and at most five seconds of animation. The lease is 1–30000 milliseconds.
+    /// Discord checks guild permissions. Do not retry an unconfirmed write.
+    createGuildStickerForForeground?(expectedAccount: string, guild: string, channel: string, sticker: {
+        name: string; description: string; tags: string; format: "png" | "apng" | "gif";
+        bytes: Uint8Array; remainingMs: number;
+    }): Promise<
+        | { status: "created"; sticker: { id: string; name: string; format: "png" | "apng" | "gif" } }
+        | { status: "refused"; reason: "invalid" | "permission" | "rate-limited" | "unavailable" | "stale" | "busy" }
+        | { status: "unconfirmed" }
+    >;
     /// Reads up to five accounts for one message reaction with the exact selected Windows
     /// x64 session. Needs discord-read. Rejects if the account, session or grant changes.
     reactingUsers?(query: {

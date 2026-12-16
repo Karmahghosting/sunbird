@@ -399,6 +399,7 @@ pub fn discord_object<'js>(
       super::favorite_gifs::add(ctx, plugin, &object, permissions)?;
       super::foreground_read::add(ctx, plugin, &object, permissions)?;
       super::guild_emoji::add(ctx, plugin, &object, permissions)?;
+      super::guild_sticker::add(ctx, plugin, &object, permissions)?;
       super::profile_images::add(ctx, plugin, &object, permissions)?;
       super::guild_notifications::add(ctx, plugin, &object, permissions)?;
    }

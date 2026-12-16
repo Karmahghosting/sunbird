@@ -143,29 +143,42 @@ fn static_png(bytes: &[u8]) -> Option<()> {
 }
 
 fn animated_gif(bytes: &[u8]) -> Option<()> {
-   if !bounded_dimensions(gif_dimensions(bytes)?) {
+   let dimensions = gif_dimensions(bytes)?;
+   if !bounded_dimensions(dimensions) {
       return None;
    }
+   (decode_gif_frames(bytes, dimensions, MAX_GIF_PIXELS, u64::MAX, usize::MAX)? >= 2).then_some(())
+}
+
+pub(crate) fn decode_gif_frames(
+   bytes: &[u8], (width, height): (u32, u32), max_pixels: u64, max_centiseconds: u64, max_frames: usize,
+) -> Option<usize> {
    let mut decoder = gif::DecodeOptions::new();
    decoder.check_frame_consistency(true);
    decoder.check_lzw_end_code(true);
-   decoder.set_memory_limit(gif::MemoryLimit::Bytes(NonZeroU64::new(MAX_FRAME_PIXELS)?));
+   decoder.set_memory_limit(gif::MemoryLimit::Bytes(NonZeroU64::new(u64::from(width) * u64::from(height))?));
    let mut image = decoder.read_info(bytes).ok()?;
+   if (u32::from(image.width()), u32::from(image.height())) != (width, height) {
+      return None;
+   }
    let global_colors = image.global_palette().map_or(0, |palette| palette.len() / 3);
    let mut frames = 0;
    let mut total_pixels = 0_u64;
+   let mut total_delay = 0_u64;
    while let Some(frame) = image.read_next_frame().ok()? {
       let pixels = u64::from(frame.width) * u64::from(frame.height);
       let colors = frame.palette.as_deref().map_or(global_colors, |palette| palette.len() / 3);
       total_pixels = total_pixels.checked_add(pixels)?;
-      if pixels == 0 || total_pixels > MAX_GIF_PIXELS || frame.buffer.len() as u64 != pixels
+      total_delay = total_delay.checked_add(u64::from(frame.delay))?;
+      if pixels == 0 || total_pixels > max_pixels || total_delay > max_centiseconds || frames >= max_frames
+         || frame.buffer.len() as u64 != pixels
          || frame.buffer.iter().any(|&index| usize::from(index) >= colors)
       {
          return None;
       }
       frames += 1;
    }
-   (frames >= 2).then_some(())
+   Some(frames)
 }
 
 #[cfg(test)]

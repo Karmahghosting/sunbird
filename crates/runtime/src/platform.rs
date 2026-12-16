@@ -1113,6 +1113,17 @@ pub trait Platform: Sync {
       crate::guild_emoji::Result::refused(crate::guild_emoji::Refusal::Unavailable)
    }
 
+   /// Uploads one validated sticker to the current account's selected guild.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_create_guild_sticker(
+      &self,
+      _session: &ForegroundSession,
+      _request: &crate::guild_sticker::GuildSticker,
+      _live: Arc<std::sync::atomic::AtomicBool>,
+   ) -> crate::guild_sticker::Result {
+      crate::guild_sticker::Result::refused(crate::guild_emoji::Refusal::Unavailable)
+   }
+
    /// Applies the personal notification settings for a verified new guild membership.
    #[cfg(all(windows, target_arch = "x86_64"))]
    fn discord_apply_new_guild_notifications(

@@ -56,6 +56,8 @@ pub mod gateway;
 pub mod guild_emoji;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod guild_notifications;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod guild_sticker;
 pub mod highlight;
 pub mod initial_plugins;
 pub mod installer;

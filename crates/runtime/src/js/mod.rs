@@ -10,6 +10,8 @@ mod foreground_read;
 mod guild_emoji;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod guild_notifications;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod guild_sticker;
 mod hooks;
 pub mod http;
 mod intercept;

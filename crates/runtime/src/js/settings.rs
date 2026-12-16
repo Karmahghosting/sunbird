@@ -1,8 +1,8 @@
 //! `phoenix.settings`, the settings a plugin defines and what the user chose.
 
-use std::sync::atomic::{
-   AtomicBool,
-   Ordering,
+use std::sync::{
+   Arc,
+   atomic::{AtomicBool, Ordering},
 };
 
 use rquickjs::{
@@ -14,7 +14,7 @@ use rquickjs::{
    IntoJs,
    Object,
    Value,
-   object::Accessor,
+   object::{Accessor, Filter},
 };
 
 use crate::{
@@ -44,18 +44,28 @@ impl<'js> IntoJs<'js> for Control {
 
 impl Engine {
    pub fn set_setting(&self, plugin: &str, key: &str, value: Chosen) {
-      let saved = self.with(|ctx| {
-         let notice = ctx.userdata::<Registry<'_>>().is_some_and(|registry| {
+      if self.apply_user_choice(plugin, key, value) {
+         self.save_choices();
+      }
+   }
+
+   fn apply_user_choice(&self, plugin: &str, key: &str, value: Chosen) -> bool {
+      self.with(|ctx| {
+         let rejected = ctx.userdata::<Registry<'_>>().is_some_and(|registry| {
             registry
                .defined
                .borrow()
                .get(plugin)
                .and_then(|list| list.iter().find(|definition| definition.key == key))
-               .is_some_and(|definition| matches!(definition.kind, Kind::Notice { .. }))
+               .is_some_and(|definition| match &definition.kind {
+                  Kind::Notice { .. } => true,
+                  Kind::Number { bounds: Some(bounds), .. } => {
+                     !matches!(value, Chosen::Number(number) if bounds.contains(number))
+                  },
+                  _ => false,
+               })
          });
-         // A notice carries no value, so a generic setter must not persist one
-         // or run its callback.
-         if notice {
+         if rejected {
             return false;
          }
          let change = ctx.userdata::<Registry<'_>>().and_then(|registry| {
@@ -84,10 +94,7 @@ impl Engine {
             log::error!("[{plugin}] {key} onChange: {err}");
          }
          true
-      });
-      if saved {
-         self.save_choices();
-      }
+      })
    }
 
    pub fn press(&self, plugin: &str, key: &str) {
@@ -127,21 +134,33 @@ pub struct Definition<'js> {
    on_change:       Option<Function<'js>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum WritableKind {
    Switch,
    Select,
    Text,
+   Number(Arc<NumberBounds>),
 }
 
 impl Definition<'_> {
-   const fn writable_kind(&self) -> Option<WritableKind> {
-      match self.kind {
+   fn writable_kind(&self) -> Option<WritableKind> {
+      match &self.kind {
          Kind::Switch(_) => Some(WritableKind::Switch),
          Kind::Select { .. } => Some(WritableKind::Select),
          Kind::Text(_) if self.writable_text => Some(WritableKind::Text),
+         Kind::Number { bounds: Some(bounds), .. } => Some(WritableKind::Number(Arc::clone(bounds))),
          _ => None,
       }
+   }
+}
+
+pub struct NumberBounds {
+   min: f64,
+   max: f64,
+}
+
+impl NumberBounds {
+   fn contains(&self, value: f64) -> bool {
+      value.is_finite() && (self.min..=self.max).contains(&value)
    }
 }
 
@@ -158,7 +177,10 @@ pub enum Kind<'js> {
       options: Vec<Choice>,
       default: Vec<String>,
    },
-   Number(f64),
+   Number {
+      default: f64,
+      bounds:  Option<Arc<NumberBounds>>,
+   },
    Button(Function<'js>),
    Notice {
       danger: bool,
@@ -201,8 +223,9 @@ impl Kind<'_> {
                options: options.clone(),
             }
          },
-         (Self::Number(_), Some(Chosen::Number(number))) => Control::Number(*number),
-         (Self::Number(default), _) => Control::Number(*default),
+         (Self::Number { bounds, .. }, Some(Chosen::Number(number)))
+            if bounds.as_ref().is_none_or(|bounds| bounds.contains(*number)) => Control::Number(*number),
+         (Self::Number { default, .. }, _) => Control::Number(*default),
          (Self::Button(_), _) => Control::Button,
          (Self::Notice { danger }, _) => Control::Notice { danger: *danger },
       }
@@ -293,7 +316,7 @@ fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs:
                .unwrap_or_default(),
          }
       },
-      "number" => Kind::Number(spec.get::<_, Option<f64>>("default")?.unwrap_or_default()),
+      "number" => number_kind(ctx, key, spec)?,
       "button" => Kind::Button(spec.get("onPress")?),
       "notice" => {
          Kind::Notice {
@@ -318,6 +341,34 @@ fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs:
             ),
          ));
       },
+   })
+}
+
+fn number_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs::Result<Kind<'js>> {
+   let fields = spec.own_keys::<String>(Filter::new().string()).collect::<rquickjs::Result<Vec<_>>>()?;
+   let owns = |name: &str| fields.iter().any(|field| field == name);
+   if owns("writable") && spec.get::<_, Value<'js>>("writable")?.as_bool() == Some(true) {
+      let number = |name: &str| -> rquickjs::Result<Option<f64>> {
+         if !owns(name) {
+            return Ok(None);
+         }
+         Ok(spec.get::<_, Value<'js>>(name)?.as_number().filter(|value| value.is_finite()))
+      };
+      if let (Some(min), Some(max), Some(default)) = (number("min")?, number("max")?, number("default")?) {
+         let bounds = NumberBounds { min, max };
+         if bounds.contains(default) {
+            return Ok(Kind::Number { default, bounds: Some(Arc::new(bounds)) });
+         }
+      }
+      return Err(Exception::throw_type(
+         ctx,
+         &format!("setting {key}: writable numbers need finite min, max and default with min <= default <= max"),
+      ));
+   }
+
+   Ok(Kind::Number {
+      default: spec.get::<_, Option<f64>>("default")?.unwrap_or_default(),
+      bounds:  None,
    })
 }
 
@@ -346,7 +397,7 @@ fn choose(
    ctx: &Ctx<'_>,
    plugin: &str,
    key: &str,
-   kind: WritableKind,
+   kind: &WritableKind,
    value: Chosen,
 ) -> rquickjs::Result<()> {
    let registry = ctx
@@ -356,11 +407,10 @@ fn choose(
       let defined = registry.defined.borrow();
       let current = defined
          .get(plugin)
-         .and_then(|list| list.iter().find(|definition| definition.key == key))
-         .filter(|definition| definition.writable_kind() == Some(kind));
-      match (current.map(|definition| &definition.kind), &value) {
-         (Some(Kind::Switch(_)), Chosen::Switch(_)) => {},
-         (Some(Kind::Select { options, .. }), Chosen::Text(value)) => {
+         .and_then(|list| list.iter().find(|definition| definition.key == key));
+      match (current, kind, &value) {
+         (Some(Definition { kind: Kind::Switch(_), .. }), WritableKind::Switch, Chosen::Switch(_)) => {},
+         (Some(Definition { kind: Kind::Select { options, .. }, .. }), WritableKind::Select, Chosen::Text(value)) => {
             if !options.iter().any(|choice| choice.value == *value) {
                return Err(Exception::throw_type(
                   ctx,
@@ -368,11 +418,23 @@ fn choose(
                ));
             }
          },
-         (Some(Kind::Text(_)), Chosen::Text(value)) => {
+         (Some(Definition { kind: Kind::Text(_), writable_text: true, .. }), WritableKind::Text, Chosen::Text(value)) => {
             if value.len() > MAX_WRITABLE_TEXT_BYTES {
                return Err(Exception::throw_type(
                   ctx,
                   &format!("setting {key}: text exceeds {MAX_WRITABLE_TEXT_BYTES} UTF-8 bytes"),
+               ));
+            }
+         },
+         (
+            Some(Definition { kind: Kind::Number { bounds: Some(current), .. }, .. }),
+            WritableKind::Number(expected),
+            Chosen::Number(value),
+         ) if Arc::ptr_eq(current, expected) => {
+            if !current.contains(*value) {
+               return Err(Exception::throw_type(
+                  ctx,
+                  &format!("setting {key}: expected a finite number within its declared bounds"),
                ));
             }
          },
@@ -461,13 +523,18 @@ fn define<'js>(
       if let Some(kind) = definition.writable_kind() {
          let (plugin, key) = (plugin.to_owned(), definition.key.clone());
          let write = move |ctx: Ctx<'js>, value: Value<'js>| {
-            let value = match kind {
+            let value = match &kind {
                WritableKind::Switch => Chosen::Switch(bool::from_js(&ctx, value)?),
+               WritableKind::Number(_) => Chosen::Number(
+                  value.as_number().ok_or_else(|| Exception::throw_type(
+                     &ctx, &format!("setting {key}: expected a number"),
+                  ))?,
+               ),
                WritableKind::Select | WritableKind::Text => {
                   Chosen::Text(String::from_js(&ctx, value)?)
                },
             };
-            choose(&ctx, &plugin, &key, kind, value)
+            choose(&ctx, &plugin, &key, &kind, value)
          };
          values.prop(
             definition.key.as_str(),
@@ -612,6 +679,136 @@ mod tests {
             ))
             .catch(&ctx)
             .unwrap();
+      });
+   }
+
+   #[test]
+   fn bounded_number_assignment_is_strict_and_scoped_to_its_definition() {
+      let engine = Engine::new(&phoenix_sigs::registry::GatewayRegistry::default())
+         .expect("engine initializes");
+      engine.with(|ctx| {
+         let verify = ctx.eval::<Function<'_>, _>(
+            r#"(settings, other) => {
+               "use strict";
+               let changes = 0;
+               const spec = {
+                  type: "number", title: "Volume", writable: true, min: 0, max: 100, default: 21.5,
+                  onChange() { changes++; },
+               };
+               function rejects(action) {
+                  try { action(); } catch (error) {
+                     if (error instanceof TypeError) return;
+                     throw error;
+                  }
+                  throw new Error("expected a TypeError");
+               }
+               const values = settings.define({
+                  volume: spec,
+                  ordinary: {type: "number", title: "Ordinary", default: 16},
+                  wrongFlag: {...spec, writable: "true"},
+                  inheritedFlag: Object.assign(Object.create({writable: true}), {type: "number", title: "Inherited"}),
+                  fixed: {...spec, min: 30, default: 30, max: 30},
+               });
+               const otherValues = other.define({volume: spec});
+               for (const key of ["ordinary", "wrongFlag", "inheritedFlag"]) {
+                  if (Object.getOwnPropertyDescriptor(values, key).set !== undefined)
+                     throw new Error("expected a read-only property");
+               }
+
+               values.fixed = 30;
+               rejects(() => { values.fixed = 30.5; });
+               values.volume = 0;
+               if (values.volume !== 0) throw new Error("expected inclusive lower bound");
+               values.volume = 100;
+               if (values.volume !== 100) throw new Error("expected inclusive upper bound");
+               values.volume = 40.25;
+               for (const bad of [NaN, Infinity, -Infinity, -0.5, 100.5, "41", true, null, 41n, new Number(41),
+                  {valueOf() { throw new Error("should not coerce") }}]) {
+                  rejects(() => { values.volume = bad; });
+               }
+               if (values.volume !== 40.25 || otherValues.volume !== 21.5 || changes !== 0)
+                  throw new Error("assignment must update only this setting and skip onChange");
+               for (const bad of [
+                  {...spec, min: undefined}, {...spec, max: undefined}, {...spec, default: undefined},
+                  {...spec, min: -Infinity}, {...spec, max: NaN}, {...spec, default: Infinity},
+                  {...spec, max: "100"}, {...spec, default: new Number(40)},
+                  {...spec, min: 101}, {...spec, min: 22}, {...spec, max: 20},
+               ]) {
+                  rejects(() => { settings.define({volume: bad}); });
+               }
+               for (const key of ["min", "max", "default"]) {
+                  const inherited = Object.assign(Object.create({[key]: spec[key]}), spec);
+                  delete inherited[key];
+                  rejects(() => { settings.define({volume: inherited}); });
+               }
+               if (values.volume !== 40.25) throw new Error("invalid schema changed the live setting");
+               values.volume = 44.25;
+               const redefined = settings.define({volume: spec});
+               rejects(() => { values.volume = 22; });
+               if (redefined.volume !== 44.25) throw new Error("stale setters must be revoked");
+
+               const narrowed = settings.define({volume: {...spec, min: 0, max: 30}});
+               if (narrowed.volume !== 21.5) throw new Error("out-of-range saved value must read as the new default");
+               rejects(() => { redefined.volume = 22; });
+               if (settings.define({volume: spec}).volume !== 44.25)
+                  throw new Error("matching saved choices should remain available");
+            }"#,
+         ).unwrap();
+         verify.call::<_, ()>((
+            settings_object(&ctx, "number-fixture").unwrap(),
+            settings_object(&ctx, "other-number-fixture").unwrap(),
+         )).catch(&ctx).unwrap();
+      });
+   }
+
+   #[test]
+   fn native_bounded_numbers_keep_the_existing_callback_and_persistence_rules() {
+      use crate::js::{Choices, Loaded, Origin};
+      use std::{borrow::Cow, sync::Mutex};
+
+      const PLUGIN: &str = "native-number-fixture";
+      let events = phoenix_sigs::registry::GatewayRegistry::default();
+      let mut engine = Engine::new(&events).expect("engine initializes");
+      engine.plugins.insert(PLUGIN.to_owned(), Loaded::new(String::new(), Origin::Installed));
+
+      let native_choices = Arc::new(Mutex::new(Vec::new()));
+      let schema = r#"(onChange => ({
+         ratio: {
+            type: "number", title: "Ratio", writable: true, min: -1, max: 1, default: 0,
+            onChange,
+         },
+         ordinary: {type: "number", title: "Ordinary", default: 2},
+      }))"#;
+      engine.with(|ctx| {
+         let callbacks = Arc::clone(&native_choices);
+         let callback = Function::new(ctx.clone(), move |value: f64| callbacks.lock().unwrap().push(value)).unwrap();
+         let make = ctx.eval::<Function<'_>, _>(schema).unwrap();
+         let spec = make.call::<_, Object<'_>>((callback,)).unwrap();
+         let values = define(&ctx, PLUGIN, &spec).unwrap();
+         values.set("ratio", -0.25).unwrap();
+      });
+      assert!(native_choices.lock().unwrap().is_empty());
+      assert_eq!(engine.plugins()[0].settings[0].control, Control::Number(-0.25));
+      assert!(engine.apply_user_choice(PLUGIN, "ratio", Chosen::Number(0.75)));
+      assert!(engine.apply_user_choice(PLUGIN, "ordinary", Chosen::Number(10.0)));
+      for bad in [Chosen::Number(1.1), Chosen::Number(f64::NAN), Chosen::Text("0".to_owned())] {
+         assert!(!engine.apply_user_choice(PLUGIN, "ratio", bad));
+      }
+      assert_eq!(*native_choices.lock().unwrap(), vec![0.75]);
+      let serialized = engine.with(|ctx| {
+         let registry = ctx.userdata::<Registry<'_>>().unwrap();
+         let chosen = registry.chosen.borrow();
+         serde_json::to_string(&Choices { settings: Cow::Borrowed(&chosen), ..Choices::default() }).unwrap()
+      });
+      let restored = Engine::new(&events).expect("engine initializes after restart");
+      let choices = serde_json::from_str::<Choices<'_>>(&serialized).unwrap().settings.into_owned();
+      restored.with(|ctx| {
+         *ctx.userdata::<Registry<'_>>().unwrap().chosen.borrow_mut() = choices;
+         let make = ctx.eval::<Function<'_>, _>(schema).unwrap();
+         let spec = make.call::<_, Object<'_>>((Value::new_undefined(ctx.clone()),)).unwrap();
+         let values = define(&ctx, PLUGIN, &spec).unwrap();
+         assert_eq!(values.get::<_, f64>("ratio").unwrap(), 0.75);
+         assert_eq!(values.get::<_, f64>("ordinary").unwrap(), 10.0);
       });
    }
 

@@ -995,7 +995,17 @@ declare namespace Phoenix {
         default?: readonly string[];
         onChange?(value: string[]): void;
       })
-    | (SpecBase & { type: "number"; default?: number; onChange?(value: number): void })
+    | (SpecBase & { type: "number"; default?: number; writable?: false; onChange?(value: number): void })
+    | (SpecBase & {
+        type: "number";
+        /// Lets this plugin assign a number without running onChange. All three numbers must be
+        /// finite, with min <= default <= max. Values outside the inclusive bounds are rejected.
+        writable: true;
+        default: number;
+        min: number;
+        max: number;
+        onChange?(value: number): void;
+      })
     | (SpecBase & { type: "button"; onPress(): void })
     /// Read-only text in the plugin's settings. A danger notice is visually emphasized on desktop
     /// and mobile.
@@ -1014,7 +1024,7 @@ declare namespace Phoenix {
         ? number
         : never;
 
-  type WritableSettingSpec = { type: "select" | "switch" } | { type: "text"; writable: true };
+  type WritableSettingSpec = { type: "select" | "switch" } | { type: "text" | "number"; writable: true };
 
   type SettingValues<S> = {
     readonly [K in keyof S as S[K] extends WritableSettingSpec | { type: "button" | "notice" } ? never : K]: SettingValue<S[K]>;

@@ -1048,13 +1048,14 @@ declare namespace Phoenix {
     /// stays local to the foreground account and is revoked when either plugin reloads.
     requestSidecarRead?(id: string): {
         approved: Promise<boolean>;
-        read(): Record<string, boolean | number> | null;
+        read(): Record<string, boolean | number | string> | null;
         close(): void;
     } | null;
     /// Confirms one declared local change in native UI. Requires an approved read lease for
     /// that same component. expected is rechecked just before the change is saved.
     /// Close cancels a pending confirmation. A change already saved is never rolled back.
-    requestSidecarWrite?(id: string, key: string, expected: boolean | number, next: boolean | number): {
+    /// String values are allowed only for a provider's explicitly listed choices.
+    requestSidecarWrite?(id: string, key: string, expected: boolean | number | string, next: boolean | number | string): {
         result: Promise<"applied" | "applied-stale" | "callback-failed" | "save-failed" | "busy" | "conflict" | "unchanged" | "unavailable" | "denied">;
         close(): void;
     } | null;

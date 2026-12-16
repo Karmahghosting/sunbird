@@ -1,4 +1,4 @@
-//! Mutual, opt-in declarations for read-only native setting providers.
+//! Mutual, opt-in declarations for sharing native plugin settings.
 
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc, time::Duration};
 
@@ -7,6 +7,8 @@ use serde::Deserialize;
 const MAX_PEERS: usize = 32;
 const MAX_FIELDS: usize = 32;
 const MAX_SHARE_BYTES: usize = 8192;
+const MAX_CHOICES: usize = 32;
+const MAX_CHOICE_BYTES: usize = 64;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Peer {
@@ -136,6 +138,10 @@ pub(crate) fn suite_id(value: &str) -> bool {
    value.len() <= 96 && value.contains('.') && value.split('.').all(identifier)
 }
 
+pub(crate) fn choice_token(value: &str) -> bool {
+   value.len() <= MAX_CHOICE_BYTES && identifier(value)
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Offer {
@@ -163,12 +169,14 @@ pub(crate) enum Kind {
    Switch,
    Number { min: f64, max: f64 },
    LocalTime,
+   Choice { values: Vec<String> },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SettingValue {
    Switch(bool),
    Number(f64),
+   Choice(String),
 }
 
 impl Offer {
@@ -179,8 +187,13 @@ impl Offer {
       (suite_id(&offer.suite) && identifier(&offer.coordinator)
          && (1..=MAX_FIELDS).contains(&offer.keys.len())
          && offer.keys.iter().all(|field| {
-            identifier(&field.key) && seen.insert(&field.key) && match field.kind {
+            identifier(&field.key) && seen.insert(&field.key) && match &field.kind {
                Kind::Number { min, max } => min.is_finite() && max.is_finite() && min <= max,
+               Kind::Choice { values } => {
+                  let mut seen = BTreeSet::new();
+                  !field.integer_only && !field.sync && (1..=MAX_CHOICES).contains(&values.len())
+                     && values.iter().all(|value| choice_token(value) && seen.insert(value))
+               },
                _ => !field.integer_only,
             }
          })).then_some(offer)
@@ -188,12 +201,13 @@ impl Offer {
 }
 
 impl Field {
-   pub(crate) fn accepts(&self, value: SettingValue) -> bool {
+   pub(crate) fn accepts(&self, value: &SettingValue) -> bool {
       match (&self.kind, value) {
          (Kind::Switch, SettingValue::Switch(_)) => true,
          (Kind::Number { min, max }, SettingValue::Number(value)) =>
-            value.is_finite() && value >= *min && value <= *max && (!self.integer_only || value.fract() == 0.0),
-         (Kind::LocalTime, SettingValue::Number(value)) => valid_minutes(value),
+            value.is_finite() && value >= min && value <= max && (!self.integer_only || value.fract() == 0.0),
+         (Kind::LocalTime, SettingValue::Number(value)) => valid_minutes(*value),
+         (Kind::Choice { values }, SettingValue::Choice(value)) => values.contains(value),
          _ => false,
       }
    }
@@ -277,6 +291,38 @@ mod tests {
       assert!(Offer::parse(&offer.replace("\"max\":100", "\"max\":1e999")).is_none());
       assert!(Offer::parse(&offer.replace("\"local-time\"", "\"secret\"")).is_none());
       assert!(Offer::parse(&offer.replace("\"max\":100", "\"max\":100,\"max\":110")).is_none());
+   }
+
+   #[test]
+   fn choice_offers_are_unique_bounded_and_manual_only() {
+      fn parse(values: serde_json::Value, flags: &[(&str, bool)]) -> Option<Offer> {
+         let mut key = serde_json::json!({"key":"gesture","kind":{"type":"choice","values":values},"write":true});
+         for (flag, value) in flags { key[*flag] = serde_json::Value::Bool(*value); }
+         Offer::parse(&serde_json::json!({"suite":"x.y","coordinator":"Coordinator","keys":[key]}).to_string())
+      }
+
+      let values = serde_json::json!(["EDIT", "COPY_LINK"]);
+      let offer = parse(values.clone(), &[]).unwrap();
+      assert!(offer.keys[0].accepts(&SettingValue::Choice("COPY_LINK".to_owned())));
+      assert!(!offer.keys[0].accepts(&SettingValue::Choice("REPLY".to_owned())));
+      assert!(!offer.keys[0].accepts(&SettingValue::Number(0.0)));
+      assert!(parse(values.clone(), &[("integer-only", true)]).is_none());
+      assert!(parse(values, &[("sync", true)]).is_none());
+      for invalid in [
+         serde_json::json!([]),
+         serde_json::json!(["EDIT", "EDIT"]),
+         serde_json::json!(["EDIT", 4]),
+         serde_json::json!(["EDIT", ""]),
+         serde_json::json!(["EDIT", "123"]),
+         serde_json::json!(["EDIT", "COPY LINK"]),
+         serde_json::json!(["EDIT", "COPY\nLINK"]),
+         serde_json::json!(["EDIT", "ÉDIT"]),
+         serde_json::json!(["A".repeat(MAX_CHOICE_BYTES + 1)]),
+         serde_json::json!((0..=MAX_CHOICES).map(|index| format!("Value{index}")).collect::<Vec<_>>()),
+      ] {
+         assert!(parse(invalid, &[]).is_none());
+      }
+      assert!(parse(serde_json::json!(["A".repeat(MAX_CHOICE_BYTES)]), &[]).is_some());
    }
 
    #[test]

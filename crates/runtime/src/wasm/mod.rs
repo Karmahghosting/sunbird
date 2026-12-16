@@ -1679,9 +1679,21 @@ fn sidecar_value(
       (Kind::Number { .. }, SpecKind::Number(_), Some(Chosen::Number(value))) => SettingValue::Number(*value),
       (Kind::LocalTime, SpecKind::Text(default), None) => local_time(default)?,
       (Kind::LocalTime, SpecKind::Text(_), Some(Chosen::Text(value))) => local_time(value)?,
+      (Kind::Choice { values }, SpecKind::Select(select), chosen) => {
+         if select.options.len() != values.len() || !values.contains(&select.default) { return None; }
+         let options: BTreeSet<&str> = select.options.iter().map(|option| option.value.as_str()).collect();
+         if options.len() != values.len() || values.iter().any(|value| !options.contains(value.as_str())) { return None; }
+         let value = match chosen {
+            None => &select.default,
+            Some(Chosen::Text(value)) => value,
+            _ => return None,
+         };
+         if !options.contains(value.as_str()) { return None; }
+         SettingValue::Choice(value.clone())
+      },
       _ => return None,
    };
-   field.accepts(value).then_some(value)
+   field.accepts(&value).then_some(value)
 }
 
 /// The version a component's manifest names.
@@ -1865,6 +1877,40 @@ mod platform_tests {
       specs[2].kind = Kind::Text("07:10".to_owned());
       specs.push(spec("alarm", Kind::Text("07:10".to_owned())));
       assert!(sidecar_values(&fields, &specs, &chosen).is_none());
+   }
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   #[test]
+   fn sidecar_choice_snapshot_requires_the_exact_native_select_domain() {
+      use bindings::sunbird::plugin::settings::{Choice, Kind, Select, Spec};
+      use crate::sidecar_read::{Offer, SettingValue};
+
+      let offer = Offer::parse(r#"{"suite":"x.y","coordinator":"Desk","keys":[
+         {"key":"gesture","kind":{"type":"choice","values":["EDIT","REPLY","COPY_LINK"]}}
+      ]}"#).unwrap();
+      let field = &offer.keys[0];
+      let select = |values: &[&str], default: &str| Kind::Select(Select {
+         options: values.iter().map(|value| Choice { value: (*value).to_owned(), label: format!("Label of {value}") }).collect(),
+         default: default.to_owned(),
+      });
+      let spec = |kind| Spec { key: "gesture".to_owned(), title: "Gesture".to_owned(), description: None, kind };
+      let specs = [spec(select(&["COPY_LINK", "EDIT", "REPLY"], "EDIT"))];
+      assert_eq!(sidecar_value(field, &specs, None), Some(SettingValue::Choice("EDIT".to_owned())));
+      assert_eq!(sidecar_value(field, &specs, Some(&Chosen::Text("COPY_LINK".to_owned()))),
+         Some(SettingValue::Choice("COPY_LINK".to_owned())));
+      assert!(sidecar_value(field, &specs, Some(&Chosen::Text("DELETE".to_owned()))).is_none());
+      assert!(sidecar_value(field, &specs, Some(&Chosen::Number(0.0))).is_none());
+      for kind in [
+         select(&["EDIT", "REPLY"], "EDIT"),
+         select(&["EDIT", "REPLY", "COPY_LINK", "DELETE"], "EDIT"),
+         select(&["EDIT", "REPLY", "REPLY"], "EDIT"),
+         select(&["EDIT", "REPLY", "DELETE"], "EDIT"),
+         select(&["EDIT", "REPLY", "COPY_LINK"], "DELETE"),
+         Kind::Text("EDIT".to_owned()),
+         Kind::Secret("EDIT".to_owned()),
+      ] {
+         assert!(sidecar_value(field, &[spec(kind)], None).is_none());
+      }
    }
 
    #[test]

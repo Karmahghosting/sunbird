@@ -63,22 +63,24 @@ impl ReadSidecar {
    ) -> Result<WriteSidecar, WriteStatus> {
       let field = self.keys.iter().find(|field| self.writable && field.write && field.key == key)
          .ok_or(WriteStatus::Unavailable)?;
-      let value = chosen_value(field, next).ok_or(WriteStatus::Unavailable)?;
-      if !field.accepts(expected) { return Err(WriteStatus::Unavailable); }
+      let value = chosen_value(field, &next).ok_or(WriteStatus::Unavailable)?;
+      if !field.accepts(&expected) { return Err(WriteStatus::Unavailable); }
       let plan = WriteSidecar { provider: self.clone(), field: field.clone(), expected, next, value };
       let actual = plan.current_value().ok_or(WriteStatus::Unavailable)?;
-      if actual != expected { return Err(WriteStatus::Conflict); }
-      if expected == next { return Err(WriteStatus::Unchanged); }
+      if actual != plan.expected { return Err(WriteStatus::Conflict); }
+      if plan.expected == plan.next { return Err(WriteStatus::Unchanged); }
       Ok(plan)
    }
 }
 
-fn chosen_value(field: &Field, value: SettingValue) -> Option<Chosen> {
+fn chosen_value(field: &Field, value: &SettingValue) -> Option<Chosen> {
    if !field.accepts(value) { return None; }
    match (&field.kind, value) {
-      (Kind::LocalTime, SettingValue::Number(minutes)) => clock_text(minutes).map(Chosen::Text),
-      (_, SettingValue::Number(value)) => Some(Chosen::Number(value)),
-      (_, SettingValue::Switch(value)) => Some(Chosen::Switch(value)),
+      (Kind::LocalTime, SettingValue::Number(minutes)) => clock_text(*minutes).map(Chosen::Text),
+      (_, SettingValue::Number(value)) => Some(Chosen::Number(*value)),
+      (_, SettingValue::Switch(value)) => Some(Chosen::Switch(*value)),
+      (Kind::Choice { .. }, SettingValue::Choice(value)) => Some(Chosen::Text(value.clone())),
+      _ => None,
    }
 }
 
@@ -91,7 +93,7 @@ impl WriteSidecar {
          Some(Chosen::Text(value)) => value,
          _ => String::new(),
       };
-      (display(self.expected), display(self.next))
+      (display(&self.expected), display(&self.next))
    }
 
    fn current_value(&self) -> Option<SettingValue> {
@@ -129,7 +131,7 @@ impl WriteSidecar {
          Ok(callback) => callback,
          Err(status) => return status,
       };
-      let current = || still_current() && self.current_value() == Some(self.next);
+      let current = || still_current() && self.current_value().as_ref() == Some(&self.next);
       crate::needs_restart(&self.provider.name);
       crate::refresh_settings();
       if !current() { return WriteStatus::AppliedStale; }
@@ -145,7 +147,7 @@ impl WriteSidecar {
          let chosen = lock(&plugin.shared.chosen);
          let specs = lock(&plugin.shared.specs);
          let raw = chosen.get(&self.field.key);
-         if sidecar_value(&self.field, &specs, raw) != Some(self.expected) { return Err(WriteStatus::Conflict); }
+         if sidecar_value(&self.field, &specs, raw).as_ref() != Some(&self.expected) { return Err(WriteStatus::Conflict); }
          raw.cloned()
       };
       let stage = StagedChoice::prepare(path, &provider.name, &self.field.key, baseline.as_ref(), &self.value)?;
@@ -161,7 +163,7 @@ impl WriteSidecar {
       let mut chosen = lock(&plugin.shared.chosen);
       let specs = lock(&plugin.shared.specs);
       let raw = chosen.get(&self.field.key);
-      if raw != baseline.as_ref() || sidecar_value(&self.field, &specs, raw) != Some(self.expected) {
+      if raw != baseline.as_ref() || sidecar_value(&self.field, &specs, raw).as_ref() != Some(&self.expected) {
          return Err(WriteStatus::Conflict);
       }
       stage.check_current(path)?;
@@ -232,7 +234,7 @@ mod tests {
       Header,
       permissions::Permissions,
       sidecar_read::{Offer, Peer},
-      wasm::{Host, Plugin, Shared, Source, bindings::sunbird::plugin::settings::{Kind, Spec}, imports, session::Session, start, token},
+      wasm::{Host, Plugin, Shared, Source, bindings::sunbird::plugin::settings::{Choice, Kind, Select, Spec}, imports, session::Session, start, token},
    };
    use std::{fs, path::PathBuf, sync::Mutex};
 
@@ -260,11 +262,18 @@ mod tests {
             ("count", Kind::Number(5.0)),
             ("clock", Kind::Text("07:40".to_owned())),
             ("secret", Kind::Secret("10:00".to_owned())),
+            ("gesture", Kind::Select(Select {
+               default: "EDIT".to_owned(),
+               options: ["EDIT", "REPLY"].into_iter().map(|value| Choice {
+                  value: value.to_owned(), label: value.to_owned(),
+               }).collect(),
+            })),
          ].into_iter().map(|(key, kind)| Spec { key: key.to_owned(), description: None, title: key.to_owned(), kind }).collect();
          let offer = Offer::parse(r#"{"suite":"x.y","coordinator":"Coordinator","keys":[
             {"key":"count","kind":{"type":"number","min":1,"max":20},"integer-only":true,"write":true,"sync":true},
             {"key":"clock","kind":{"type":"local-time"},"write":true},
-            {"key":"secret","kind":{"type":"local-time"},"sync":true}
+            {"key":"secret","kind":{"type":"local-time"},"sync":true},
+            {"key":"gesture","kind":{"type":"choice","values":["EDIT","REPLY"]},"write":true}
          ]}"#).unwrap();
          let sha256 = "a".repeat(64);
          let plugin = Arc::new_cyclic(|weak| {
@@ -381,6 +390,46 @@ mod tests {
    }
 
    #[test]
+   fn a_manual_choice_reports_the_exact_values_and_requires_a_current_approved_native_select() {
+      let fixture = Fixture::new();
+      let choice = |text: &str| SettingValue::Choice(text.to_owned());
+      let prepare = |next| fixture.provider.prepare_write("gesture", choice("EDIT"), next);
+      assert_eq!(prepare(choice("DELETE")).err(), Some(WriteStatus::Unavailable));
+      assert_eq!(prepare(NUMBER).err(), Some(WriteStatus::Unavailable));
+      assert_eq!(prepare(choice("EDIT")).err(), Some(WriteStatus::Unchanged));
+      let plan = prepare(choice("REPLY")).unwrap();
+      assert_eq!(plan.preview(), ("EDIT".to_owned(), "REPLY".to_owned()));
+      assert_eq!(plan.commit_value(&fixture.path, || None::<()>).unwrap_err(), WriteStatus::Denied);
+      assert_eq!(fs::read(&fixture.path).unwrap(), ORIGINAL);
+      assert!(lock(&fixture.plugin.shared.chosen).is_empty());
+
+      let stale = prepare(choice("REPLY")).unwrap();
+      {
+         let mut specs = lock(&fixture.plugin.shared.specs);
+         let spec = specs.iter_mut().find(|spec| spec.key == "gesture").unwrap();
+         let Kind::Select(select) = &mut spec.kind else { panic!("native select missing") };
+         select.options[1].value = "DELETE".to_owned();
+      }
+      let no_approval = || -> Option<()> { panic!("changed domain reached commit") };
+      assert_eq!(stale.commit_value(&fixture.path, no_approval).unwrap_err(), WriteStatus::Conflict);
+      assert_eq!(prepare(choice("REPLY")).err(), Some(WriteStatus::Unavailable));
+      assert_eq!(fs::read(&fixture.path).unwrap(), ORIGINAL);
+      {
+         let mut specs = lock(&fixture.plugin.shared.specs);
+         let spec = specs.iter_mut().find(|spec| spec.key == "gesture").unwrap();
+         let Kind::Select(select) = &mut spec.kind else { panic!("native select missing") };
+         select.options[1].value = "REPLY".to_owned();
+      }
+      let _receipt = prepare(choice("REPLY")).unwrap().commit_value(&fixture.path, || Some(())).unwrap();
+      let mut expected: Value = serde_json::from_slice(ORIGINAL).unwrap();
+      expected["settings"][&fixture.name] = serde_json::json!({"gesture":"REPLY"});
+      assert_eq!(fixture.file(), expected);
+      assert_eq!(lock(&fixture.plugin.shared.chosen).get("gesture"), Some(&Chosen::Text("REPLY".to_owned())));
+      assert_eq!(prepare(choice("REPLY")).err(), Some(WriteStatus::Conflict));
+      fixture.staged_files_cleaned();
+   }
+
+   #[test]
    fn fails_closed_for_malformed_choices_or_a_file_replaced_after_staging() {
       let fixture = Fixture::new();
       let plan = fixture.plan();
@@ -432,7 +481,7 @@ mod tests {
       let reader = ReadSidecar::bind_sync(&fixture.name, "Coordinator", &peer).unwrap();
       assert_eq!(reader.keys(), ["count"]);
       assert_eq!(reader.snapshot(), Some(vec![("count".to_owned(), NUMBER)]));
-      for key in ["clock", "secret"] {
+      for key in ["clock", "secret", "gesture"] {
          assert_eq!(reader.prepare_write(key, NUMBER, NEXT).err(), Some(WriteStatus::Unavailable));
       }
       let plan = reader.prepare_write("count", NUMBER, NEXT).unwrap();

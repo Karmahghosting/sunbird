@@ -20,6 +20,10 @@
 //!
 //! The test loads only these two input artifacts. It creates all account and
 //! plugin state under the fresh root and uses neither a network nor a window.
+//! To exercise manually approved enum writes, use an assembly built with choice
+//! settings enabled, set the provider path to `Midnightcord-MessageClickActions.wasm`,
+//! and run the exact test `js::sidecar_read::artifact_fixture::built_coordinator_and_wasm_complete_manual_choice`
+//! in a fresh fixture process. Synthetic message dispatch only observes the gesture returned by the WASM.
 //! The profile test uses the same isolated directories, requires no bundle,
 //! and runs separately as `js::sidecar_read::artifact_fixture::scoped_profile_patch_revokes_old_account`.
 //! The guild test is `js::sidecar_read::artifact_fixture::scoped_guild_profile_checks_selected_channel`.
@@ -41,7 +45,8 @@ use rquickjs::{Ctx, Exception, FromJs, Function, JsLifetime, Object};
 use serde_json::{Value, json};
 
 use crate::{
-   Code, DiscordBuild, Holding, Notice, Plugin, Platform, PluginState, Tweak, UiRefusal,
+   Code, DiscordBuild, Gesture, Here, Holding, Notice, Plugin, Platform, PluginState, TapModifiers, Tweak, UiRefusal,
+   account::FrontAccount,
    discord::{self, Authorization, DiscordError, ForegroundSession, SessionId},
    fetch::{FetchError, Request, Response},
    guild_emoji::{GuildEmoji, Refusal as EmojiRefusal, Result as EmojiResult},
@@ -56,6 +61,8 @@ use super::lock;
 
 const COORDINATOR: &str = "Midnightcord-DesktopSuite";
 const PROVIDER: &str = "Midnightcord-NotificationVolume";
+const CHOICE_PROVIDER: &str = "Midnightcord-MessageClickActions";
+const CHOICE_CHANNEL: &str = "100000000000000070";
 const ACCOUNT: &str = "100000000000000010";
 const OTHER_ACCOUNT: &str = "100000000000000011";
 const PROFILE_IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNS0AAAAASUVORK5CYII=";
@@ -88,6 +95,15 @@ struct Recorder {
    prompts: Mutex<Vec<(ConsentPrompt, Arc<Choice>)>>,
    volumes: Mutex<Vec<u8>>,
    profile: Option<ProfileFixture>,
+   manual: Option<Mutex<Vec<ManualPrompt>>>,
+}
+
+struct ManualPrompt {
+   identity: ConsentPrompt,
+   key: String,
+   previous: String,
+   next: String,
+   choice: Arc<Choice>,
 }
 
 struct ProfileFixture {
@@ -125,6 +141,24 @@ unsafe impl<'js> JsLifetime<'js> for FixtureJs<'js> {
 }
 
 impl Platform for Recorder {
+   fn open_sidecar_read_consent(&self, prompt: ConsentPrompt) -> Option<Arc<dyn ConsentChoice>> {
+      self.manual.as_ref()?;
+      let choice = Arc::new(Choice::default());
+      lock(&self.prompts).push((prompt, Arc::clone(&choice)));
+      Some(choice)
+   }
+
+   fn open_sidecar_write_consent(
+      &self, identity: ConsentPrompt, key: &str, previous: &str, next: &str,
+   ) -> Option<Arc<dyn ConsentChoice>> {
+      let prompts = self.manual.as_ref()?;
+      let choice = Arc::new(Choice::default());
+      lock(prompts).push(ManualPrompt {
+         identity, key: key.to_owned(), previous: previous.to_owned(), next: next.to_owned(), choice: Arc::clone(&choice),
+      });
+      Some(choice)
+   }
+
    fn open_sidecar_sync_consent(&self, prompt: ConsentPrompt) -> Option<Arc<dyn ConsentChoice>> {
       let choice = Arc::new(Choice::default());
       lock(&self.prompts).push((prompt, Arc::clone(&choice)));
@@ -257,6 +291,21 @@ impl Platform for Recorder {
       Some(DiscordBuild { build: "2.0.101321".to_owned(), distro: "windows-x86_64" })
    }
 
+   fn front_account(&self) -> FrontAccount {
+      if self.manual.is_none() { return FrontAccount::Untracked; }
+      crate::state().and_then(|state| crate::store::session_account(&state.files_dir()))
+         .map_or(FrontAccount::NotReady, FrontAccount::User)
+   }
+
+   fn here(&self) -> Here {
+      let channel = self.manual.is_some().then(|| CHOICE_CHANNEL.to_owned());
+      Here { channel, ..Here::default() }
+   }
+
+   fn double_taps(&self, _on: bool) -> Result<(), UiRefusal> {
+      self.manual.as_ref().map(|_| ()).ok_or(UiRefusal::NotOnThisPlatform)
+   }
+
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
       if plugin == PROVIDER && let Tweak::SoundVolume(value) = tweak {
          let mut volumes = lock(&self.volumes);
@@ -333,7 +382,7 @@ fn built_coordinator_and_wasm_complete_scoped_sync() {
    fs::write(&session_file, json!({ "user_id": ACCOUNT }).to_string()).unwrap();
    let choices_path = home.join("plugins.json");
    fs::write(&choices_path, json!({ "enabled": [COORDINATOR] }).to_string()).unwrap();
-   let recorder = Box::leak(Box::new(Recorder { prompts: Mutex::default(), volumes: Mutex::default(), profile: None }));
+   let recorder = Box::leak(Box::new(Recorder { prompts: Mutex::default(), volumes: Mutex::default(), profile: None, manual: None }));
 
    // The test executable supplies its own image. It has no installed Discord
    // code and no gateway to hook. The fixture uses no native DLLs or network.
@@ -405,6 +454,140 @@ fn built_coordinator_and_wasm_complete_scoped_sync() {
 }
 
 #[test]
+#[ignore = "requires an isolated test process and the choice-enabled Midnightcord bundle and WASM"]
+fn built_coordinator_and_wasm_complete_manual_choice() {
+   let root = isolated_root();
+   let source = fs::read_to_string(present("MIDNIGHTCORD_SDK_E2E_COORDINATOR")).unwrap();
+   let bytes = fs::read(present("MIDNIGHTCORD_SDK_E2E_PROVIDER")).unwrap();
+   let js_sha = crate::repos::sha256(source.as_bytes());
+   let wasm_sha = crate::repos::sha256(&bytes);
+   let home = root.join("fixture-state");
+   fs::create_dir(&home).unwrap();
+   let session_file = root.join("session.json");
+   fs::write(&session_file, json!({ "user_id": ACCOUNT }).to_string()).unwrap();
+   let choices_path = home.join("plugins.json");
+   fs::write(&choices_path, json!({ "enabled": [COORDINATOR, CHOICE_PROVIDER] }).to_string()).unwrap();
+   let recorder = Box::leak(Box::new(Recorder { prompts: Mutex::default(), volumes: Mutex::default(), profile: None,
+      manual: Some(Mutex::default()) }));
+   let writes = recorder.manual.as_ref().unwrap();
+
+   // The empty registry and recorded platform calls use only the test process.
+   let image = crate::target().unwrap();
+   let registry = Box::leak(Box::new(GatewayRegistry::default()));
+   let started = crate::start_hooked(recorder, image, registry, home, vec![
+      Plugin { name: COORDINATOR.to_owned(), code: Code::Js(source) },
+      Plugin { name: CHOICE_PROVIDER.to_owned(), code: Code::Wasm(bytes) },
+   ]).unwrap();
+   assert_eq!(crate::code_sha256(COORDINATOR).as_deref(), Some(js_sha.as_str()));
+   assert_eq!(crate::code_sha256(CHOICE_PROVIDER).as_deref(), Some(wasm_sha.as_str()));
+   for name in [COORDINATOR, CHOICE_PROVIDER] {
+      let plugin = crate::plugins().into_iter().find(|plugin| plugin.name == name).unwrap();
+      assert!(started.plugins.iter().any(|loaded| loaded == name) && matches!(plugin.state, PluginState::On),
+         "{name} did not start: {:?}", plugin.state);
+   }
+   assert!(crate::wasm::session::settle(Duration::from_secs(5)));
+   js::<()>(r#"(() => { fixture.provider = "Midnightcord-MessageClickActions"; })()"#);
+   assert!(js::<bool>(r#"(() => {
+      const visible = fixture.phoenix.ui.companionPluginStates();
+      return Object.keys(visible).join() === fixture.provider && visible[fixture.provider] === "enabled";
+   })()"#), "the exact active gesture provider must appear in the catalogue");
+   assert!(js::<bool>("fixture.phoenix.settings.requestSidecarSync?.(fixture.provider) == null"));
+   assert!(js::<bool>(r#"fixture.phoenix.settings.requestSidecarWrite(fixture.provider, "doubleClickModifier", "NONE", "CTRL") == null"#));
+
+   js::<()>(r#"(() => {
+      fixture.lease = fixture.phoenix.settings.requestSidecarRead(fixture.provider);
+      fixture.accepted = null;
+      fixture.lease.approved.then(result => { fixture.accepted = result; });
+   })()"#);
+   assert!(js::<bool>("fixture.lease.read() === null && fixture.accepted === null"));
+   wait(|| !lock(&recorder.prompts).is_empty());
+   {
+      let prompts = lock(&recorder.prompts);
+      let (prompt, choice) = &prompts[0];
+      assert_eq!(prompt.coordinator, COORDINATOR);
+      assert_eq!(prompt.provider, CHOICE_PROVIDER);
+      assert_eq!(prompt.coordinator_sha256, js_sha);
+      assert_eq!(prompt.provider_sha256, wasm_sha);
+      assert_eq!(prompt.keys, ["doubleClickAction", "doubleClickOthersAction", "doubleClickModifier"]);
+      choice.answer(true);
+   }
+   wait(|| js::<bool>("fixture.accepted === true"));
+   assert!(js::<bool>(r#"(() => {
+      const state = fixture.lease.read();
+      return Object.getPrototypeOf(state) === null && Object.keys(state).length === 3 &&
+         state.doubleClickAction === "EDIT" && state.doubleClickOthersAction === "REPLY" && state.doubleClickModifier === "NONE";
+   })()"#));
+   assert!(js::<bool>(r#"(() => {
+      const settings = fixture.phoenix.settings;
+      fixture.rejected = [];
+      for (const [key, expected, next] of [
+         ["doubleClickAction", "EDIT", "DELETE"],
+         ["doubleClickOthersAction", "REPLY", "EDIT"],
+         ["doubleClickModifier", "NONE", "ALT"],
+      ]) settings.requestSidecarWrite(fixture.provider, key, expected, next).result.then(result => fixture.rejected.push(result));
+      return settings.requestSidecarWrite(fixture.provider, "doubleClickModifier", "NONE", new String("CTRL")) == null;
+   })()"#));
+   wait(|| js::<bool>("fixture.rejected.length === 3 && fixture.rejected.every(value => value === 'unavailable')"));
+   assert!(lock(writes).is_empty());
+
+   let gesture = json!({"id":"100000000000000071","channel_id":CHOICE_CHANNEL,"author":{"id":ACCOUNT},"content":"Fixture"}).to_string();
+   let tap = |ctrl| crate::wasm_double_tap(&gesture, Some(TapModifiers { ctrl, shift: false }));
+   assert_eq!(tap(false), Some(Gesture::Edit));
+   let begin = |expected: &str, next: &str| js::<()>(&format!(r#"(() => {{
+      fixture.result = "";
+      fixture.write = fixture.phoenix.settings.requestSidecarWrite(fixture.provider, "doubleClickModifier", "{expected}", "{next}");
+      fixture.write.result.then(result => {{ fixture.result = result; }});
+   }})()"#));
+   let answer = |index: usize, previous: &str, next: &str, accepted: bool| {
+      let prompts = lock(writes);
+      let prompt = &prompts[index];
+      assert_eq!(prompt.identity.coordinator_sha256, js_sha);
+      assert_eq!(prompt.identity.provider_sha256, wasm_sha);
+      assert_eq!(prompt.identity.keys, ["doubleClickModifier"]);
+      assert_eq!(prompt.key, "doubleClickModifier");
+      assert_eq!(prompt.previous, previous);
+      assert_eq!(prompt.next, next);
+      prompt.choice.answer(accepted);
+   };
+
+   let original = fs::read(&choices_path).unwrap();
+   begin("NONE", "CTRL");
+   wait(|| lock(writes).len() == 1);
+   answer(0, "NONE", "CTRL", false);
+   wait(|| js::<String>("fixture.result") == "denied");
+   assert_eq!(fs::read(&choices_path).unwrap(), original);
+
+   begin("NONE", "CTRL");
+   wait(|| lock(writes).len() == 2);
+   js::<()>("fixture.write.close()");
+   answer(1, "NONE", "CTRL", true);
+   wait(|| js::<String>("fixture.result") == "denied");
+   assert_eq!(fs::read(&choices_path).unwrap(), original);
+   assert_eq!(tap(false), Some(Gesture::Edit));
+
+   begin("NONE", "CTRL");
+   wait(|| lock(writes).len() == 3);
+   answer(2, "NONE", "CTRL", true);
+   wait(|| !js::<String>("fixture.result").is_empty());
+   assert_eq!(js::<String>("fixture.result"), "applied");
+   assert!(js::<bool>("fixture.lease.read().doubleClickModifier === 'CTRL'"));
+   let saved: Value = serde_json::from_slice(&fs::read(&choices_path).unwrap()).unwrap();
+   assert_eq!(saved["settings"][CHOICE_PROVIDER], json!({"doubleClickModifier":"CTRL"}));
+   // Only the real WASM callback can replace the active gesture's modifier.
+   assert_eq!(tap(false), None);
+   assert_eq!(tap(true), Some(Gesture::Edit));
+
+   begin("CTRL", "SHIFT");
+   wait(|| lock(writes).len() == 4);
+   fs::write(&session_file, json!({ "user_id": OTHER_ACCOUNT }).to_string()).unwrap();
+   assert!(js::<bool>("fixture.lease.read() === null"));
+   answer(3, "CTRL", "SHIFT", true);
+   wait(|| js::<String>("fixture.result") == "denied");
+   assert_eq!(serde_json::from_slice::<Value>(&fs::read(choices_path).unwrap()).unwrap(), saved);
+   eprintln!("Verified loaded coordinator {js_sha} provider {wasm_sha}, enum approval, real modifier callback and account-switch revocation");
+}
+
+#[test]
 #[ignore = "requires an isolated test process and empty test directories"]
 fn scoped_profile_patch_revokes_old_account() {
    let root = isolated_root();
@@ -457,7 +640,7 @@ fn start_profile_fixture(root: &Path, place: Option<GuildPlace>) -> &'static Rec
    let transport = discord::held_session_id(&|marker| marker == OFFLINE_MARKER).unwrap();
    let recorder = Box::leak(Box::new(Recorder {
       prompts: Mutex::default(), volumes: Mutex::default(),
-      profile: Some(ProfileFixture { transport, writes: Mutex::default(), place: Mutex::new(place) }),
+      profile: Some(ProfileFixture { transport, writes: Mutex::default(), place: Mutex::new(place) }), manual: None,
    }));
    let image = crate::target().unwrap();
    let registry = Box::leak(Box::new(GatewayRegistry::default()));

@@ -19,7 +19,7 @@ use super::background::{LocalFileScope, Settlement, in_background};
 use crate::{
    DiscordBuild,
    permissions::Permissions,
-   sidecar_read::{ConsentChoice, ConsentPrompt, Requester, SettingValue},
+   sidecar_read::{ConsentChoice, ConsentPrompt, Requester, SettingValue, choice_token},
    wasm::{ReadSidecar, WriteSidecar, WriteStatus},
 };
 
@@ -243,6 +243,7 @@ fn projected<'js>(
       match value {
          SettingValue::Switch(value) => values.set(key, value)?,
          SettingValue::Number(value) => values.set(key, value)?,
+         SettingValue::Choice(value) => values.set(key, value)?,
       }
    }
    if !consent.approved() || !current() {
@@ -287,6 +288,12 @@ fn setting(value: &Value<'_>) -> Option<SettingValue> {
    if let Some(value) = value.as_bool() { return Some(SettingValue::Switch(value)); }
    let number = value.as_number().filter(|number| number.is_finite())?;
    Some(SettingValue::Number(number))
+}
+
+fn manual_setting(value: &Value<'_>) -> Option<SettingValue> {
+   let Some(text) = value.as_string() else { return setting(value); };
+   let text = text.to_string().ok()?;
+   choice_token(&text).then_some(SettingValue::Choice(text))
 }
 
 pub(super) fn revoke(owner: Option<&str>) {
@@ -422,7 +429,7 @@ fn bind_write<'js>(
    let request = Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String, key: String, expected: Value<'js>, next: Value<'js>|
       -> rquickjs::Result<Option<Object<'js>>> {
       let Some(peer) = requester.peers.get(&id).filter(|peer| peer.write) else { return Ok(None); };
-      let (Some(expected), Some(next)) = (setting(&expected), setting(&next)) else { return Ok(None); };
+      let (Some(expected), Some(next)) = (manual_setting(&expected), manual_setting(&next)) else { return Ok(None); };
       let lease = lock(&LEASES).iter().filter_map(Weak::upgrade)
          .find(|lease| lease.automatic.is_none() && lease.coordinator == owner && lease.name == id && lease.consent.approved());
       let Some(lease) = lease.filter(|lease| lease.current(&ctx)) else { return Ok(None); };
@@ -485,7 +492,11 @@ mod tests {
                projected(&ctx, &consent, || continuing.get(), || {
                   reads.set(reads.get() + 1);
                   if switch_on_read.get() { continuing.set(false); }
-                  Some(vec![("enabled".to_owned(), SettingValue::Switch(true)), ("volume".to_owned(), SettingValue::Number(42.0))])
+                  Some(vec![
+                     ("enabled".to_owned(), SettingValue::Switch(true)),
+                     ("volume".to_owned(), SettingValue::Number(42.0)),
+                     ("gesture".to_owned(), SettingValue::Choice("COPY_LINK".to_owned())),
+                  ])
                })
             }).unwrap()
          };
@@ -497,7 +508,7 @@ mod tests {
             let leaked = false;
             Object.defineProperty(Object.prototype, "volume", {set() { leaked = true; }});
             const data = readSidecar();
-            data.enabled === true && data.volume === 42 && data.secret === undefined &&
+            data.enabled === true && data.volume === 42 && data.gesture === "COPY_LINK" && data.secret === undefined &&
                Object.getPrototypeOf(data) === null && !leaked
          "#).unwrap());
          switch_on_read.set(true);
@@ -546,6 +557,24 @@ mod tests {
             ("'12'", None), ("new Number(12)", None), ("({valueOf: () => 12})", None),
          ] {
             assert_eq!(setting(&ctx.eval::<Value<'_>, _>(source).unwrap()), expected, "{source}");
+         }
+      });
+   }
+
+   #[test]
+   fn only_manual_write_accepts_bounded_string_primitives_for_choices() {
+      let runtime = rquickjs::Runtime::new().unwrap();
+      rquickjs::Context::full(&runtime).unwrap().with(|ctx| {
+         for (source, expected) in [
+            ("'COPY_LINK'", Some(SettingValue::Choice("COPY_LINK".to_owned()))),
+            ("'COPY-USER_ID'", Some(SettingValue::Choice("COPY-USER_ID".to_owned()))),
+            ("'EDIT '", None), ("'EDIT\\u0000'", None), ("'\\ud800'", None), ("'ÉDIT'", None),
+            ("'E'.repeat(65)", None), ("'2'", None), ("new String('EDIT')", None),
+            ("({toString: () => 'EDIT'})", None), ("['EDIT']", None),
+         ] {
+            let value = ctx.eval::<Value<'_>, _>(source).unwrap();
+            assert_eq!(manual_setting(&value), expected, "{source}");
+            assert!(setting(&value).is_none(), "{source}");
          }
       });
    }

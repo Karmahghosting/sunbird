@@ -22,6 +22,7 @@
 //! plugin state under the fresh root and uses neither a network nor a window.
 //! The profile test uses the same isolated directories, requires no bundle,
 //! and runs separately as `js::sidecar_read::artifact_fixture::scoped_profile_patch_revokes_old_account`.
+//! The guild test is `js::sidecar_read::artifact_fixture::scoped_guild_profile_checks_selected_channel`.
 
 use std::{
    env, fs,
@@ -41,7 +42,7 @@ use crate::{
    discord::{self, Authorization, DiscordError, ForegroundSession, SessionId},
    fetch::{FetchError, Request, Response},
    permissions::Permissions,
-   profile_images::ProfileImages,
+   profile_images::{GuildPlace, GuildProfile, ProfileImages},
    sidecar_read::{ConsentChoice, ConsentPrompt},
    store::{Rows, StoreError},
 };
@@ -87,6 +88,24 @@ struct Recorder {
 struct ProfileFixture {
    transport: SessionId,
    writes: Mutex<Vec<(u64, Value, Arc<Choice>)>>,
+   place: Mutex<Option<GuildPlace>>,
+}
+
+impl ProfileFixture {
+   fn reply(&self, account: u64, body: &[u8], result: Value) -> Result<Response, DiscordError> {
+      let reply = Arc::new(Choice::default());
+      let body = serde_json::from_slice(body).unwrap();
+      lock(&self.writes).push((account, body, Arc::clone(&reply)));
+      if !reply.wait(Duration::from_secs(8)) {
+         return Err(DiscordError::NoSession);
+      }
+      // Return the previous context's success regardless of its scope. The JS adapter must discard it.
+      Ok(Response {
+         status: 200,
+         headers: vec![("set-cookie".to_owned(), "offline fixture".to_owned())],
+         body: serde_json::to_vec(&result).unwrap(),
+      })
+   }
 }
 
 struct FixtureJs<'js>(Object<'js>);
@@ -129,18 +148,28 @@ impl Platform for Recorder {
       if !live.load(Ordering::Acquire) || self.discord_foreground_session(account).as_ref() != Some(scope) {
          return Err(DiscordError::NoSession);
       }
-      let reply = Arc::new(Choice::default());
-      let body = serde_json::from_slice(request.body()).unwrap();
-      lock(&fixture.writes).push((account, body, Arc::clone(&reply)));
-      if !reply.wait(Duration::from_secs(8)) {
+      fixture.reply(account, request.body(), json!({
+         "id":account.to_string(), "avatar":PROFILE_HASH, "email":"fixture@example.invalid",
+      }))
+   }
+
+   fn discord_guild_profile_is_current(&self, scope: &ForegroundSession, place: GuildPlace) -> bool {
+      self.profile.as_ref().is_some_and(|fixture| *lock(&fixture.place) == Some(place))
+         && self.discord_foreground_session(scope.selection.account).as_ref() == Some(scope)
+   }
+
+   fn discord_patch_guild_profile(
+      &self, scope: &ForegroundSession, request: &GuildProfile, live: Arc<AtomicBool>,
+   ) -> Result<Response, DiscordError> {
+      let fixture = self.profile.as_ref().ok_or(DiscordError::NoSession)?;
+      let place = request.place();
+      if !live.load(Ordering::Acquire) || !self.discord_guild_profile_is_current(scope, place) {
          return Err(DiscordError::NoSession);
       }
-      // Return the previous account's success even if it is now stale. The JS adapter must discard it.
-      Ok(Response {
-         status: 200,
-         headers: vec![("set-cookie".to_owned(), "offline fixture".to_owned())],
-         body: serde_json::to_vec(&json!({"id":account.to_string(), "avatar":PROFILE_HASH, "email":"fixture@example.invalid"})).unwrap(),
-      })
+      let account = scope.selection.account;
+      fixture.reply(account, request.body(), json!({
+         "user":{"id":account.to_string()}, "guild_id":place.guild.to_string(), "nick":"Test", "roles":["1"],
+      }))
    }
 
    fn authorize(&self, _request: &Authorization) -> Result<String, DiscordError> { Err(DiscordError::NoSession) }
@@ -337,30 +366,7 @@ fn built_coordinator_and_wasm_complete_scoped_sync() {
 #[ignore = "requires an isolated test process and empty test directories"]
 fn scoped_profile_patch_revokes_old_account() {
    let root = isolated_root();
-   let home = root.join("fixture-state");
-   fs::create_dir(&home).unwrap();
-   let session_file = root.join("session.json");
-   let select = |account| fs::write(&session_file, json!({"user_id":account}).to_string()).unwrap();
-   select(ACCOUNT);
-   fs::write(home.join("plugins.json"), json!({"enabled":[COORDINATOR]}).to_string()).unwrap();
-
-   // Seed an opaque in-memory transport ID without dispatching a request.
-   const OFFLINE_MARKER: &str = "synthetic-offline-profile-fixture";
-   let _ = discord::observe_request("GET", "https://discord.com/api/v10/users/@me", &[
-      ("authorization".to_owned(), OFFLINE_MARKER.to_owned()),
-   ], &[]);
-   let transport = discord::held_session_id(&|marker| marker == OFFLINE_MARKER).unwrap();
-   let recorder = Box::leak(Box::new(Recorder {
-      prompts: Mutex::default(), volumes: Mutex::default(),
-      profile: Some(ProfileFixture { transport, writes: Mutex::default() }),
-   }));
-   let image = crate::target().unwrap();
-   let registry = Box::leak(Box::new(GatewayRegistry::default()));
-   let started = crate::start_hooked(recorder, image, registry, home, vec![Plugin {
-      name: COORDINATOR.to_owned(),
-      code: Code::Js("// @permissions discord-read discord-write\nvoid phoenix;".to_owned()),
-   }]).unwrap();
-   assert!(started.plugins.iter().any(|name| name == COORDINATOR));
+   let recorder = start_profile_fixture(&root, None);
    assert!(js::<bool>(r#"fixture.phoenix.discord.canPatchForForeground("/users/@me")"#));
 
    let writes = &recorder.profile.as_ref().unwrap().writes;
@@ -388,9 +394,76 @@ fn scoped_profile_patch_revokes_old_account() {
 
    js::<()>(&script);
    wait(|| lock(writes).len() == 2);
-   select(OTHER_ACCOUNT);
+   fs::write(root.join("session.json"), json!({"user_id":OTHER_ACCOUNT}).to_string()).unwrap();
    lock(writes)[1].2.answer(true);
    wait(|| !js::<String>("fixture.error").is_empty());
    assert!(js::<String>("fixture.error").contains("active account"));
    assert!(js::<bool>("fixture.status === 0 && fixture.result === ''"));
+}
+
+fn start_profile_fixture(root: &Path, place: Option<GuildPlace>) -> &'static Recorder {
+   let home = root.join("fixture-state");
+   fs::create_dir(&home).unwrap();
+   fs::write(root.join("session.json"), json!({"user_id":ACCOUNT}).to_string()).unwrap();
+   fs::write(home.join("plugins.json"), json!({"enabled":[COORDINATOR]}).to_string()).unwrap();
+
+   // Seed an opaque in-memory transport ID without dispatching a request.
+   const OFFLINE_MARKER: &str = "synthetic-offline-profile-fixture";
+   let _ = discord::observe_request("GET", "https://discord.com/api/v10/users/@me", &[
+      ("authorization".to_owned(), OFFLINE_MARKER.to_owned()),
+   ], &[]);
+   let transport = discord::held_session_id(&|marker| marker == OFFLINE_MARKER).unwrap();
+   let recorder = Box::leak(Box::new(Recorder {
+      prompts: Mutex::default(), volumes: Mutex::default(),
+      profile: Some(ProfileFixture { transport, writes: Mutex::default(), place: Mutex::new(place) }),
+   }));
+   let image = crate::target().unwrap();
+   let registry = Box::leak(Box::new(GatewayRegistry::default()));
+   let started = crate::start_hooked(recorder, image, registry, home, vec![Plugin {
+      name: COORDINATOR.to_owned(),
+      code: Code::Js("// @permissions discord-read discord-write\nvoid phoenix;".to_owned()),
+   }]).unwrap();
+   assert!(started.plugins.iter().any(|name| name == COORDINATOR));
+   recorder
+}
+
+#[test]
+#[ignore = "requires an isolated test process and empty test directories"]
+fn scoped_guild_profile_checks_selected_channel() {
+   let root = isolated_root();
+   let place = GuildPlace { guild: 72_u64.try_into().unwrap(), channel: 73_u64.try_into().unwrap() };
+   let recorder = start_profile_fixture(&root, Some(place));
+   let fixture = recorder.profile.as_ref().unwrap();
+   let writes = &fixture.writes;
+   let run = |guild, channel| js::<()>(&format!(r#"(() => {{
+      fixture.result = '';
+      fixture.error = '';
+      fixture.phoenix.discord.patchGuildProfileForForeground('{ACCOUNT}', '{guild}', '{channel}', {{ nick: 'Test' }})
+         .then(async response => {{ fixture.result = await response.text(); }}, error => {{ fixture.error = error.message; }});
+   }})()"#));
+
+   for (guild, channel) in [(71, 73), (72, 74)] {
+      run(guild, channel);
+      wait(|| !js::<String>("fixture.error").is_empty());
+      assert!(lock(writes).is_empty());
+   }
+   run(72, 73);
+   wait(|| lock(writes).len() == 1);
+   {
+      let recorded = lock(writes);
+      assert_eq!(recorded[0].0.to_string(), ACCOUNT);
+      assert_eq!(recorded[0].1, json!({"nick":"Test"}));
+      recorded[0].2.answer(true);
+   }
+   wait(|| !js::<String>("fixture.result").is_empty());
+   let value: Value = serde_json::from_str(&js::<String>("fixture.result")).unwrap();
+   assert_eq!(value, json!({"user":{"id":ACCOUNT}, "guild_id":"72", "nick":"Test"}));
+
+   run(72, 73);
+   wait(|| lock(writes).len() == 2);
+   *lock(&fixture.place) = Some(GuildPlace { channel: 74_u64.try_into().unwrap(), ..place });
+   lock(writes)[1].2.answer(true);
+   wait(|| !js::<String>("fixture.error").is_empty());
+   assert!(js::<String>("fixture.error").contains("channel"));
+   assert!(js::<bool>("fixture.result === ''"));
 }

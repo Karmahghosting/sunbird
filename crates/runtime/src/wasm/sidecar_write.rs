@@ -5,7 +5,7 @@ use std::{
    io::{ErrorKind, Read as _},
    path::Path,
    sync::{mpsc, Arc},
-   time::Duration,
+   time::{Duration, Instant},
 };
 
 use serde_json::{Map, Value};
@@ -17,6 +17,7 @@ use crate::{
 };
 
 const CALLBACK_WAIT: Duration = Duration::from_secs(8);
+const ENGINE_WAIT: Duration = Duration::from_millis(200);
 const MAX_CHOICES_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,12 +109,21 @@ impl WriteSidecar {
    pub(crate) fn commit<G>(self, authorize: impl FnOnce() -> Option<G>, still_current: impl Fn() -> bool) -> WriteStatus {
       if crate::safe_mode() { return WriteStatus::Unavailable; }
       let Some(state) = crate::state() else { return WriteStatus::Unavailable; };
-      let result = {
+      let started = Instant::now();
+      let result = loop {
          // The installation paths also lock files before obtaining the JS engine.
          // No ordinary settings flush can replace the JSON while its engine is held.
-         let _files = crate::initial_plugins::file_lock();
-         let Some(_engine) = crate::try_engine() else { return WriteStatus::Busy; };
-         self.commit_value(&state.choices_path(), authorize)
+         {
+            let _files = crate::initial_plugins::file_lock();
+            if let Some(_engine) = crate::try_engine() {
+               break self.commit_value(&state.choices_path(), authorize);
+            }
+         }
+         if started.elapsed() >= ENGINE_WAIT { return WriteStatus::Busy; }
+         // An automatic worker can start before its initiating JS callback
+         // returns. Let that callback release the engine without holding the
+         // installation lock while waiting.
+         std::thread::sleep(Duration::from_millis(5));
       };
       let callback = match result {
          Ok(callback) => callback,
@@ -252,9 +262,9 @@ mod tests {
             ("secret", Kind::Secret("10:00".to_owned())),
          ].into_iter().map(|(key, kind)| Spec { key: key.to_owned(), description: None, title: key.to_owned(), kind }).collect();
          let offer = Offer::parse(r#"{"suite":"x.y","coordinator":"Coordinator","keys":[
-            {"key":"count","kind":{"type":"number","min":1,"max":20},"integer-only":true,"write":true},
+            {"key":"count","kind":{"type":"number","min":1,"max":20},"integer-only":true,"write":true,"sync":true},
             {"key":"clock","kind":{"type":"local-time"},"write":true},
-            {"key":"secret","kind":{"type":"local-time"},"write":true}
+            {"key":"secret","kind":{"type":"local-time"},"sync":true}
          ]}"#).unwrap();
          let sha256 = "a".repeat(64);
          let plugin = Arc::new_cyclic(|weak| {
@@ -278,7 +288,7 @@ mod tests {
             }
          });
          lock(&host.plugins).insert(name.clone(), plugin.clone());
-         let provider = ReadSidecar::bind(&name, "Coordinator", &Peer { suite: "x.y".to_owned(), sha256, write: true }).unwrap();
+         let provider = ReadSidecar::bind(&name, "Coordinator", &Peer { suite: "x.y".to_owned(), sha256, write: true, sync: false }).unwrap();
          fs::write(&path, ORIGINAL).unwrap();
          Self { host, path, name, provider, plugin }
       }
@@ -409,5 +419,28 @@ mod tests {
       assert_eq!(fs::read(&fixture.path).unwrap(), ORIGINAL);
       assert!(lock(&fixture.plugin.shared.chosen).is_empty());
       fixture.staged_files_cleaned();
+   }
+
+   #[test]
+   fn automatic_lease_projects_and_changes_only_fields_with_both_provider_grants() {
+      let fixture = Fixture::new();
+      let mut peer = Peer { suite: "x.y".to_owned(), sha256: fixture.plugin.sha256.clone(), write: true, sync: false };
+      assert!(ReadSidecar::bind_sync(&fixture.name, "Coordinator", &peer).is_none());
+      peer.sync = true;
+      assert!(ReadSidecar::bind_sync(&fixture.name, "Other", &peer).is_none());
+      let reader = ReadSidecar::bind_sync(&fixture.name, "Coordinator", &peer).unwrap();
+      assert_eq!(reader.keys(), ["count"]);
+      assert_eq!(reader.snapshot(), Some(vec![("count".to_owned(), NUMBER)]));
+      for key in ["clock", "secret"] {
+         assert_eq!(reader.prepare_write(key, NUMBER, NEXT).err(), Some(WriteStatus::Unavailable));
+      }
+      let plan = reader.prepare_write("count", NUMBER, NEXT).unwrap();
+      let earlier = plan.commit_value(&fixture.path, || None::<()>);
+      assert_eq!(earlier.unwrap_err(), WriteStatus::Denied);
+      assert_eq!(reader.snapshot(), Some(vec![("count".to_owned(), NUMBER)]));
+      let committed = reader.prepare_write("count", NUMBER, NEXT).unwrap().commit_value(&fixture.path, || Some(()));
+      assert!(committed.is_ok());
+      assert_eq!(reader.snapshot(), Some(vec![("count".to_owned(), NEXT)]));
+      assert_eq!(fixture.file()["settings"][&fixture.name]["count"], 10.0);
    }
 }

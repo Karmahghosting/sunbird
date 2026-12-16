@@ -1535,6 +1535,13 @@ impl ReadSidecar {
       })
    }
 
+   pub(crate) fn bind_sync(name: &str, coordinator: &str, peer: &crate::sidecar_read::Peer) -> Option<Self> {
+      if !peer.write || !peer.sync { return None; }
+      let mut provider = Self::bind(name, coordinator, peer)?;
+      provider.keys.retain(|field| field.write && field.sync);
+      (!provider.keys.is_empty()).then_some(provider)
+   }
+
    fn live(&self) -> Option<Arc<Plugin>> {
       let plugin = self.plugin.upgrade()?;
       let current = self.host.plugin(&self.name)?;

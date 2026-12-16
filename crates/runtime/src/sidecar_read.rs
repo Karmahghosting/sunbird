@@ -13,6 +13,7 @@ pub(crate) struct Peer {
    pub suite:  String,
    pub sha256: String,
    pub write:  bool,
+   pub sync:   bool,
 }
 
 #[derive(Clone)]
@@ -83,35 +84,44 @@ fn declaration(value: &str) -> Option<(String, Peer)> {
    {
       return None;
    }
-   Some((id.to_owned(), Peer { suite: suite.to_owned(), sha256: hash.to_owned(), write: false }))
+   Some((id.to_owned(), Peer { suite: suite.to_owned(), sha256: hash.to_owned(), write: false, sync: false }))
+}
+
+fn record_optional(declarations: &mut Option<BTreeMap<String, Peer>>, value: &str) {
+   let Some(current) = declarations.as_mut() else { return; };
+   if let Some((id, peer)) = declaration(value)
+      && current.len() < MAX_PEERS && !current.contains_key(&id)
+   {
+      current.insert(id, peer);
+   } else {
+      *declarations = None;
+   }
 }
 
 fn declarations(source: &str) -> Option<BTreeMap<String, Peer>> {
    let mut reads = BTreeMap::new();
-   let mut writes = BTreeMap::new();
-   let mut valid_writes = true;
+   let mut writes = Some(BTreeMap::new());
+   let mut syncs = Some(BTreeMap::new());
    for (tag, value) in crate::banner(source) {
       match tag {
          "sidecar-read" => {
             let (id, peer) = declaration(value)?;
             if reads.len() == MAX_PEERS || reads.insert(id, peer).is_some() { return None; }
          },
-         "sidecar-write" if valid_writes => {
-            if let Some((id, peer)) = declaration(value)
-               && writes.len() < MAX_PEERS && !writes.contains_key(&id)
-            {
-               writes.insert(id, peer);
-            } else {
-               valid_writes = false;
-            }
-         },
+         "sidecar-write" => record_optional(&mut writes, value),
+         "sidecar-sync" => record_optional(&mut syncs, value),
          _ => {},
       }
    }
-   if valid_writes {
-      for (id, peer) in &mut reads {
-         peer.write = writes.get(id).is_some_and(|writer| writer.suite == peer.suite && writer.sha256 == peer.sha256);
-      }
+   for (id, peer) in &mut reads {
+      let matches = |grants: &Option<BTreeMap<String, Peer>>| {
+         grants.as_ref().and_then(|grants| grants.get(id))
+            .is_some_and(|grant| grant.suite == peer.suite && grant.sha256 == peer.sha256)
+      };
+      let write = matches(&writes);
+      let sync = write && matches(&syncs);
+      peer.write = write;
+      peer.sync = sync;
    }
    (!reads.is_empty()).then_some(reads)
 }
@@ -144,7 +154,7 @@ pub(crate) struct Field {
    #[serde(default, rename = "integer-only")]
    pub integer_only: bool,
    #[serde(default, rename = "sync")]
-   _sync:    bool,
+   pub sync: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -232,6 +242,26 @@ mod tests {
       let wrong = write.replace(&hash, &"2".repeat(64));
       assert!(!declarations(&format!("{read}\n{wrong}")).unwrap()["NativeSettings"].write);
       assert!(!declarations(&format!("{read}\n{write}\n{write}")).unwrap()["NativeSettings"].write);
+   }
+
+   #[test]
+   fn sync_requires_three_matching_declarations_and_preserves_manual_rights_on_bad_sync() {
+      let hash = "1".repeat(64);
+      let read = format!("// @sidecar-read org.midnightcord.display NativeSettings {hash}");
+      let write = read.replace("@sidecar-read", "@sidecar-write");
+      let sync = read.replace("@sidecar-read", "@sidecar-sync");
+      let matching = declarations(&format!("{read}\n{write}\n{sync}")).unwrap();
+      assert!(matching["NativeSettings"].sync);
+      assert!(!declarations(&format!("{read}\n{sync}")).unwrap()["NativeSettings"].sync);
+      assert!(declarations(&format!("{write}\n{sync}")).is_none());
+      let wrong = sync.replace(&hash, &"2".repeat(64));
+      for invalid in [wrong, sync.replace("midnightcord.display", "another.suite"), sync.replace("NativeSettings", "Other"), format!("{sync}\n{sync}"), format!("{sync} unexpected")] {
+         let peers = declarations(&format!("{read}\n{write}\n{invalid}")).unwrap();
+         assert!(peers["NativeSettings"].write);
+         assert!(!peers["NativeSettings"].sync);
+      }
+      let duplicate_write = declarations(&format!("{read}\n{write}\n{write}\n{sync}")).unwrap();
+      assert!(!duplicate_write["NativeSettings"].sync);
    }
 
    #[test]

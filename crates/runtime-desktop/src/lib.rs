@@ -939,6 +939,27 @@ impl Platform for Desktop {
       Some(Arc::new(SidecarChoice(choice)))
    }
 
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn open_sidecar_sync_consent(
+      &self,
+      identity: phoenix_runtime::sidecar_read::ConsentPrompt,
+   ) -> Option<Arc<dyn phoenix_runtime::sidecar_read::ConsentChoice>> {
+      let text = format!(
+         "{} asks to read and automatically change the listed local settings in {}. The requester can apply repeated changes without asking again and may include the values in backups. Access ends when you stop sync, change accounts, or either plugin reloads, and expires after 30 minutes at most. Stopping does not undo changes already saved.\n\n{}\nRequester SHA-256: {}\nProvider SHA-256: {}\nSettings: {}",
+         identity.coordinator, identity.provider, identity.source, identity.coordinator_sha256,
+         identity.provider_sha256, identity.keys.join(", "),
+      );
+      let choice = modal::open_choice(
+         "Allow automatic changes to another plugin’s settings?".to_owned(),
+         Some(modal::ModalSection::Text { title: None, text }),
+         vec![
+            modal::ChoiceOption { label: "Allow automatic sync for this session".to_owned(), danger: false },
+            modal::ChoiceOption { label: "Cancel".to_owned(), danger: false },
+         ],
+      );
+      Some(Arc::new(SidecarChoice(choice)))
+   }
+
    fn send(&self, request: &Request) -> Result<Response, FetchError> {
       fetch::send(request)
    }

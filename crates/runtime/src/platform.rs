@@ -958,6 +958,15 @@ pub trait Platform: Sync {
       None
    }
 
+   /// Asks in native UI for repeated local changes to the exact declared peer fields.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn open_sidecar_sync_consent(
+      &self,
+      _identity: crate::sidecar_read::ConsentPrompt,
+   ) -> Option<Arc<dyn crate::sidecar_read::ConsentChoice>> {
+      None
+   }
+
    /// Sends `request` through the platform's own HTTP stack.
    fn send(&self, request: &Request) -> Result<Response, FetchError>;
 

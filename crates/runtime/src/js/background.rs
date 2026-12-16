@@ -93,6 +93,10 @@ impl Engine {
                rquickjs::String::from_str(ctx.clone(), result.project(&ctx)).map(|status| Ok(status.into_value()))
             },
             #[cfg(all(windows, target_arch = "x86_64"))]
+            Settlement::SidecarSync(result) => {
+               rquickjs::String::from_str(ctx.clone(), result.project(&ctx)).map(|status| Ok(status.into_value()))
+            },
+            #[cfg(all(windows, target_arch = "x86_64"))]
             Settlement::LocalFile { scope, result } => {
                let live = || scope.is_current(&ctx);
                match result {
@@ -167,6 +171,8 @@ pub enum Settlement {
    },
    #[cfg(all(windows, target_arch = "x86_64"))]
    SidecarWrite(super::sidecar_read::WriteResult),
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   SidecarSync(super::sidecar_read::SyncResult),
    Fetch(Result<fetch::Response, fetch::FetchError>),
    #[cfg(all(windows, target_arch = "x86_64"))]
    BinaryFetch(super::http::BinaryFetch),

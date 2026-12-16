@@ -1048,6 +1048,17 @@ declare namespace Phoenix {
         result: Promise<"applied" | "applied-stale" | "callback-failed" | "save-failed" | "busy" | "conflict" | "unchanged" | "unavailable" | "denied">;
         close(): void;
     } | null;
+    /// Gets a separate native approval to repeatedly compare and set the matching peer's
+    /// declared sync fields. The lease belongs to the foreground account and loaded
+    /// pair for at most 30 minutes, and close cancels any future writes.
+    requestSidecarSync?(id: string): {
+        approved: Promise<boolean>;
+        read(): Readonly<Record<string, boolean | number>> | null;
+        compareAndSet(key: string, expected: boolean | number, next: boolean | number): Promise<
+          "applied" | "applied-stale" | "callback-failed" | "save-failed" | "busy" | "conflict" | "unchanged" | "unavailable" | "denied"
+        >;
+        close(): void;
+    } | null;
   }
 
   interface Api {

@@ -1386,6 +1386,14 @@ declare namespace Phoenix {
     getForForeground?(expectedAccount: string, path: string): Promise<FetchResponse>;
     /// Checks the route rules for `getForForeground` locally.
     canReadForForeground?(path: string): boolean;
+    /// True only for the current user's global profile path, `/users/@me`.
+    canPatchForForeground?(path: string): boolean;
+    /// Windows x64 only. Updates one or both global images as the verified foreground user.
+    /// Requires `discord-read` and `discord-write`. PNG, JPEG and GIF are accepted up to 190 KiB
+    /// and 4096 × 4096 per image, with at most 256 KiB including JSON and base64. Success returns
+    /// only the account ID and image hashes. A session change can prevent confirmation of an
+    /// already-dispatched write.
+    patchForForeground?(expectedAccount: string, path: "/users/@me", images: { avatar?: string; banner?: string }): Promise<FetchResponse>;
     /// Reads up to five accounts for one message reaction with the exact selected Windows
     /// x64 session. Needs discord-read. Rejects if the account, session or grant changes.
     reactingUsers?(query: {

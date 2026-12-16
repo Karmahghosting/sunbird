@@ -67,6 +67,8 @@ mod platform;
 mod plugin_platform;
 mod plugin_registry;
 pub mod presence;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod profile_images;
 pub mod remote;
 pub mod repos;
 #[cfg(all(windows, target_arch = "x86_64"))]

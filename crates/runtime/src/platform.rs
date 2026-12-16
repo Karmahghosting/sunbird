@@ -1076,6 +1076,17 @@ pub trait Platform: Sync {
       Err(DiscordError::NoSession)
    }
 
+   /// Updates only the current user's images through the exact foreground transport session.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_patch_profile_images(
+      &self,
+      _session: &ForegroundSession,
+      _request: &crate::profile_images::ProfileImages,
+      _live: Arc<std::sync::atomic::AtomicBool>,
+   ) -> Result<Response, DiscordError> {
+      Err(DiscordError::NoSession)
+   }
+
    /// Applies the personal notification settings for a verified new guild membership.
    #[cfg(all(windows, target_arch = "x86_64"))]
    fn discord_apply_new_guild_notifications(

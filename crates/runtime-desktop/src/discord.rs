@@ -1793,6 +1793,34 @@ pub fn read_for_session(scope: &ForegroundSession, path: &str) -> Result<Respons
    Ok(response)
 }
 
+/// Writes only the current account's validated image fields through its exact session.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn patch_profile_images(
+   scope: &ForegroundSession,
+   request: &phoenix_runtime::profile_images::ProfileImages,
+   live: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Response, DiscordError> {
+   let account = scope.selection.account;
+   if !live.load(Ordering::Acquire) || selected_account(account).as_ref() != Some(&scope.selection) {
+      return Err(DiscordError::NoSession);
+   }
+   let (url, mut headers) = with_account_credentials(account, |holds| {
+      held_session_request(scope.transport, holds, phoenix_runtime::profile_images::PATH)
+   }).ok_or(DiscordError::NoSession)??;
+   headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+   headers.push(("content-type".to_owned(), "application/json".to_owned()));
+   let expected = scope.clone();
+   let dispatch_live = Arc::clone(&live);
+   let (response, claimed) = outgoing::send_if_current("PATCH", &url, headers, request.body().to_vec(), move || {
+      dispatch_live.load(Ordering::Acquire) && foreground_session(account).as_ref() == Some(&expected)
+         && dispatch_live.load(Ordering::Acquire)
+   });
+   if !claimed || !live.load(Ordering::Acquire) || foreground_session(account).as_ref() != Some(scope) {
+      return Err(DiscordError::NoSession);
+   }
+   response
+}
+
 /// Applies new-guild preferences only through the session that verified the membership.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn apply_new_guild_notifications(

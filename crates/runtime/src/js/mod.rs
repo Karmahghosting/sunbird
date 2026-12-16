@@ -13,6 +13,8 @@ pub mod http;
 mod intercept;
 mod lockdown;
 pub mod messages;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod profile_images;
 mod settings;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod sidecar_read;

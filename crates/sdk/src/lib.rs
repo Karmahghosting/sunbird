@@ -219,6 +219,31 @@ pub fn stream_codecs(video: &str, fallback: &str, audio: &str, force: bool) -> S
 }
 
 names! {
+   /// Video encoders accepted by `stream_video_exclusions`.
+   StreamVideoCodec {
+      Av1 = "AV1",
+      H265 = "H265",
+      H264 = "H264",
+      Vp9 = "VP9",
+      Vp8 = "VP8",
+   }
+}
+
+/// The `tweaks.take` name for excluding outgoing video encoders on the next codec
+/// negotiation. The host keeps decoders available and skips the exclusions if none
+/// of the remaining video codecs can encode. Returns no tweak for an empty list.
+#[must_use]
+pub fn stream_video_exclusions(codecs: &[StreamVideoCodec]) -> Option<String> {
+   use StreamVideoCodec::{Av1, H264, H265, Vp8, Vp9};
+   let names = [Av1, H265, H264, Vp9, Vp8]
+      .into_iter()
+      .filter(|codec| codecs.contains(codec))
+      .map(StreamVideoCodec::name)
+      .collect::<Vec<_>>();
+   (!names.is_empty()).then(|| format!("stream-codecs:exclude:{}", names.join(",")))
+}
+
+names! {
    /// API endpoints the host matches by name, for `discord.endpoint.named`.
    Api {
       /// `/channels/{channel}/messages`

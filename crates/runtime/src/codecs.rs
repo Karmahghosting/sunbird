@@ -21,23 +21,68 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Preferences {
+pub struct Preferences(Policy);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Policy {
+   Prefer(PreferredCodecs),
+   Exclude(VideoExclusions),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreferredCodecs {
    video:    Option<&'static str>,
    fallback: Option<&'static str>,
    audio:    Option<&'static str>,
    force:    bool,
 }
 
+const VIDEO_CODECS: [&str; 5] = ["AV1", "H265", "H264", "VP9", "VP8"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VideoExclusions(u8);
+
+impl VideoExclusions {
+   fn contains(self, codec: &str) -> bool {
+      VIDEO_CODECS
+         .iter()
+         .enumerate()
+         .any(|(index, name)| self.0 & (1 << index) != 0 && name.eq_ignore_ascii_case(codec))
+   }
+}
+
+impl FromStr for VideoExclusions {
+   type Err = ();
+
+   fn from_str(value: &str) -> Result<Self, ()> {
+      let mut mask = 0;
+      for name in value.split(',') {
+         let index = VIDEO_CODECS
+            .iter()
+            .position(|&codec| codec == name)
+            .ok_or(())?;
+         let bit = 1 << index;
+         if mask & bit != 0 {
+            return Err(());
+         }
+         mask |= bit;
+      }
+      Ok(Self(mask))
+   }
+}
+
 impl FromStr for Preferences {
    type Err = ();
 
    fn from_str(value: &str) -> Result<Self, ()> {
+      if let Some(excluded) = value.strip_prefix("exclude:") {
+         return excluded
+            .parse()
+            .map(|options| Self(Policy::Exclude(options)));
+      }
       let mut parts = value.split(':');
       let video = |s: &str| {
-         ["AV1", "H265", "H264", "VP9", "VP8"]
-            .into_iter()
-            .find(|&name| name == s)
-            .ok_or(())
+         VIDEO_CODECS.into_iter().find(|&name| name == s).ok_or(())
       };
       let primary = match parts.next().ok_or(())? {
          "auto" => None,
@@ -57,16 +102,28 @@ impl FromStr for Preferences {
       if parts.next().is_some() {
          return Err(());
       }
-      Ok(Self {
+      Ok(Self(Policy::Prefer(PreferredCodecs {
          video: primary,
          fallback,
          audio,
          force,
-      })
+      })))
    }
 }
 
-/// Held preferences by hold id. The newest one applies.
+impl Preferences {
+   #[must_use]
+   pub fn select(self, advertised: &[Codec<'_>]) -> Option<Vec<Pick>> {
+      match self.0 {
+         Policy::Prefer(options) => {
+            select_codecs(advertised, Some(options), VideoExclusions::default())
+         },
+         Policy::Exclude(options) => select_codecs(advertised, None, options),
+      }
+   }
+}
+
+/// Held policies by hold id. The newest preference and exclusion set apply together.
 static HELD: Mutex<BTreeMap<u64, Preferences>> = Mutex::new(BTreeMap::new());
 /// Set once the platform hooked the codec list.
 static READY: AtomicBool = AtomicBool::new(false);
@@ -100,16 +157,25 @@ pub fn release(id: u64) {
       .remove(&id);
 }
 
-/// The codecs to advertise in place of `advertised` under the newest held
-/// preferences, or `None` to leave the list as it is.
+/// The codecs to advertise under the newest held policy of each kind.
+/// Returns `None` to leave the list as it is.
 #[must_use]
 pub fn select(advertised: &[Codec<'_>]) -> Option<Vec<Pick>> {
-   let preferences = HELD
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .last_key_value()
-      .map(|(_, preferences)| *preferences)?;
-   preferences.select(advertised)
+   let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+   let preferred = held.values().rev().find_map(|preferences| match preferences.0 {
+      Policy::Prefer(options) => Some(options),
+      Policy::Exclude(_) => None,
+   });
+   let excluded = held
+      .values()
+      .rev()
+      .find_map(|preferences| match preferences.0 {
+         Policy::Prefer(_) => None,
+         Policy::Exclude(options) => Some(options),
+      })
+      .unwrap_or_default();
+   drop(held);
+   select_codecs(advertised, preferred, excluded)
 }
 
 /// One codec of the client's own list.
@@ -158,7 +224,7 @@ fn prefer(
    primary: &str,
    fallback: Option<&str>,
    force: bool,
-) -> bool {
+) {
    let rank = |entry: &Codec<'_>| {
       if entry.name.eq_ignore_ascii_case(primary) {
          0
@@ -172,7 +238,7 @@ fn prefer(
       .iter()
       .any(|(_, entry)| entry.sends(kind) && rank(entry) < 2)
    {
-      return false;
+      return;
    }
    // Disabling an encoder must not remove the matching decoder or its RTX mapping.
    if force {
@@ -198,40 +264,57 @@ fn prefer(
       entry.1.priority = priority.saturating_mul(1000);
       *slot = entry;
    }
-   true
 }
 
-impl Preferences {
-   #[must_use]
-   pub fn select(self, advertised: &[Codec<'_>]) -> Option<Vec<Pick>> {
-      if advertised.len() > 256 || (self.video.is_none() && self.audio.is_none()) {
-         return None;
-      }
-      let mut entries = advertised.iter().copied().enumerate().collect::<Vec<_>>();
-      let video = self
-         .video
-         .is_some_and(|name| prefer(&mut entries, "video", name, self.fallback, self.force));
-      let audio = self
-         .audio
-         .is_some_and(|name| prefer(&mut entries, "audio", name, None, self.force));
-      let unchanged = entries.len() == advertised.len()
-         && entries
-            .iter()
-            .enumerate()
-            .all(|(at, &(index, entry))| index == at && entry == advertised[at]);
-      ((video || audio) && !unchanged).then(|| {
-         entries
-            .into_iter()
-            .map(|(index, entry)| {
-               Pick {
-                  index,
-                  priority: entry.priority,
-                  encode: entry.encode,
-               }
-            })
-            .collect()
-      })
+fn select_codecs(
+   advertised: &[Codec<'_>],
+   preferred: Option<PreferredCodecs>,
+   excluded: VideoExclusions,
+) -> Option<Vec<Pick>> {
+   let preferred = preferred.filter(|options| options.video.is_some() || options.audio.is_some());
+   if advertised.len() > 256 || (preferred.is_none() && excluded.0 == 0) {
+      return None;
    }
+   let mut entries = advertised.iter().copied().enumerate().collect::<Vec<_>>();
+   // Preserve negotiation if the exclusions would leave no usable video encoder.
+   if excluded.0 != 0
+      && advertised
+         .iter()
+         .any(|codec| codec.sends("video") && !excluded.contains(codec.name))
+   {
+      entries.retain_mut(|(_, codec)| {
+         if !codec.sends("video") || !excluded.contains(codec.name) {
+            return true;
+         }
+         codec.encode = Some(false);
+         codec.decode != Some(false)
+      });
+   }
+   if let Some(options) = preferred {
+      if let Some(video) = options.video {
+         prefer(&mut entries, "video", video, options.fallback, options.force);
+      }
+      if let Some(audio) = options.audio {
+         prefer(&mut entries, "audio", audio, None, options.force);
+      }
+   }
+   let unchanged = entries.len() == advertised.len()
+      && entries
+         .iter()
+         .enumerate()
+         .all(|(at, &(index, entry))| index == at && entry == advertised[at]);
+   (!unchanged).then(|| {
+      entries
+         .into_iter()
+         .map(|(index, entry)| {
+            Pick {
+               index,
+               priority: entry.priority,
+               encode: entry.encode,
+            }
+         })
+         .collect()
+   })
 }
 
 #[cfg(test)]
@@ -289,14 +372,69 @@ mod tests {
          id
       };
       assert!(select(&OFFER).is_none());
-      let first = acquire("AV1:none:auto:false");
+      let first = acquire("AV1:H264:auto:false");
       assert_eq!(select(&OFFER).unwrap()[1].index, 3);
       let second = acquire("auto:none:auto:true");
       assert!(select(&OFFER).is_none());
       release(second);
       assert_eq!(select(&OFFER).unwrap()[1].index, 3);
+      let exclude_primary = acquire("exclude:AV1");
+      let picks = select(&OFFER).unwrap();
+      assert_eq!(picks[1], Pick {
+         index:    1,
+         priority: 1000,
+         encode:   None,
+      });
+      assert_eq!(picks[3], Pick {
+         index:    3,
+         priority: 4,
+         encode:   Some(false),
+      });
+      let exclude_alternative = acquire("exclude:VP9");
+      let picks = select(&OFFER).unwrap();
+      assert_eq!(picks[1], Pick {
+         index:    3,
+         priority: 1000,
+         encode:   None,
+      });
+      assert!(!picks.iter().any(|pick| pick.index == 5));
+      release(exclude_alternative);
+      assert_eq!(select(&OFFER).unwrap()[1].index, 1);
+      release(exclude_primary);
+      assert_eq!(select(&OFFER).unwrap()[1].index, 3);
       release(first);
       assert!(select(&OFFER).is_none());
+   }
+
+   #[test]
+   fn exclusions_only_remove_encoder_capabilities_from_the_named_video_codecs() {
+      let selected = apply("exclude:AV1,VP9", &OFFER).unwrap();
+      assert_eq!(selected.len(), 5);
+      assert_eq!(selected[..3], OFFER[..3]);
+      assert_eq!(selected[3], Codec {
+         encode: Some(false),
+         ..OFFER[3]
+      });
+      assert_eq!(selected[4], OFFER[4]);
+      assert!(apply("exclude:AV1,VP9", &selected).is_none());
+      assert!(apply("exclude:VP8,H265", &OFFER).is_none());
+   }
+
+   #[test]
+   fn exclusions_keep_the_original_offer_without_a_remaining_encoder() {
+      assert!(apply("exclude:AV1,H264,VP9", &OFFER).is_none());
+      assert!(apply("exclude:AV1", &[]).is_none());
+      let offer = [
+         codec("AV1", "video", 1, None, Some(true)),
+         codec("OtherVideo", "video", 2, None, Some(true)),
+         codec("AV1", "audio", 3, None, Some(true)),
+      ];
+      let selected = apply("exclude:AV1", &offer).unwrap();
+      assert_eq!(selected[0], Codec {
+         encode: Some(false),
+         ..offer[0]
+      });
+      assert_eq!(selected[1..], offer[1..]);
    }
 
    #[test]
@@ -377,5 +515,14 @@ mod tests {
    fn malformed_options_pass_through() {
       assert!("AV1:none:auto:true:extra".parse::<Preferences>().is_err());
       assert!("invalid:none:auto:false".parse::<Preferences>().is_err());
+      for invalid in [
+         "exclude:",
+         "exclude:opus",
+         "exclude:AV1,",
+         "exclude:AV1,AV1",
+         "exclude:AV1:VP8",
+      ] {
+         assert!(invalid.parse::<Preferences>().is_err(), "{invalid}");
+      }
    }
 }

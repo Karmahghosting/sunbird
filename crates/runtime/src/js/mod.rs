@@ -573,7 +573,13 @@ impl Engine {
                let run = || -> rquickjs::Result<()> {
                   let installed = !matches!(loaded.origin, Origin::Bundled);
                   let phoenix = api(&ctx, name, &permissions, source, installed)?;
-                  compile(&ctx, source)?.call((phoenix,))
+                  let entry = compile(&ctx, source)?;
+                  // Windows verifies the full source and compiles the function before
+                  // the plugin can run. Start its callback budget at the same boundary
+                  // as the other JS callbacks. Keep the setup budget in force above.
+                  #[cfg(all(windows, target_arch = "x86_64"))]
+                  restart_budget(&ctx);
+                  entry.call((phoenix,))
                };
                run()
                   .catch(&ctx)

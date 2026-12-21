@@ -3,6 +3,8 @@ pub mod commands;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod companion;
 #[cfg(all(windows, target_arch = "x86_64"))]
+mod favorite_gif_writes;
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod favorite_gifs;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod foreground_read;
@@ -1081,6 +1083,8 @@ fn api<'js>(
    }
    #[cfg(all(windows, target_arch = "x86_64"))]
    companion::bind(ctx, &api, plugin, permissions, source)?;
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   favorite_gif_writes::add(ctx, plugin, &api, permissions)?;
    if permissions.allows(Permission::Messages) {
       api.set("messages", messages)?;
    }

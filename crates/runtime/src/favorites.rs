@@ -1,4 +1,7 @@
-//! The signed-in account's favorite GIFs, read from Discord's settings API.
+//! The signed-in account's favorite GIFs.
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod write;
 
 use base64::{
    Engine,
@@ -22,6 +25,7 @@ pub struct FavoriteGif {
    pub src:    String,
    pub width:  u32,
    pub height: u32,
+   format:     u64,
    order:      u32,
 }
 
@@ -33,6 +37,7 @@ impl FavoriteGif {
          src: format!("https://example.invalid/{name}.gif"),
          width,
          height: 24,
+         format: 1,
          order: 0,
       }
    }
@@ -104,6 +109,9 @@ fn varint(bytes: &mut &[u8]) -> Option<u64> {
    let mut value = 0;
    for shift in (0..64).step_by(7) {
       let (&byte, rest) = bytes.split_first()?;
+      if shift == 63 && byte > 1 {
+         return None;
+      }
       *bytes = rest;
       value |= u64::from(byte & 0x7F) << shift;
       if byte & 0x80 == 0 {
@@ -119,6 +127,9 @@ fn fields(mut bytes: &[u8]) -> Option<Vec<(u64, Field<'_>)>> {
    let mut out = Vec::new();
    while !bytes.is_empty() {
       let key = varint(&mut bytes)?;
+      if key < 8 || key > u64::from(u32::MAX) {
+         return None;
+      }
       let field = match key & 7 {
          0 => Field::Varint(varint(&mut bytes)?),
          1 => {
@@ -169,10 +180,12 @@ fn decode_favorite_gifs(frecency: &[u8]) -> Option<Vec<FavoriteGif>> {
             src:    String::new(),
             width:  0,
             height: 0,
+            format: 0,
             order:  0,
          };
          for (number, field) in fields(gif.unwrap_or_default())? {
             match (number, field) {
+               (1, Field::Varint(format)) => favorite.format = format,
                (2, Field::Bytes(src)) => favorite.src = String::from_utf8(src.to_vec()).ok()?,
                (3, Field::Varint(width)) => favorite.width = u32::try_from(width).ok()?,
                (4, Field::Varint(height)) => favorite.height = u32::try_from(height).ok()?,

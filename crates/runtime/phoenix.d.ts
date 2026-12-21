@@ -1126,6 +1126,8 @@ declare namespace Phoenix {
     /// relative to the API base, like `/users/@me`. Rejects until the app has made a request of its
     /// own. Requests, `me`, `authorize` and interceptors need `discord`.
     readonly discord: Discord;
+    /// Windows x64 only, with both discord-read and discord-write. Additive only.
+    readonly gifFavorites?: GifFavorites;
     /// Raw access to Phoenix's Android host modules (`GuestHost.invoke`). Present with `hooks`.
     readonly bridge: Bridge;
     /// The plugin's own native library. Present with `native` once the user accepted it.
@@ -1339,6 +1341,22 @@ declare namespace Phoenix {
   }
 
   type ResponseHookResult = { status?: number; body?: string | object } | void;
+
+  interface FavoriteGifInput extends FavoriteGif {
+    /// 1 for an image, 2 for a video.
+    format: 1 | 2;
+  }
+
+  type FavoriteGifResult = "added" | "already-present" | "unsupported";
+
+  interface GifFavorites {
+    /// Rejects on session change, conflicting settings or an unconfirmed update.
+    addForForeground(accountId: string, gif: FavoriteGifInput): Promise<FavoriteGifResult>;
+    /// One to twelve entries, with results in input order. Confirmed by a fresh read.
+    addManyForForeground(accountId: string, gifs: readonly FavoriteGifInput[]): Promise<FavoriteGifResult[]>;
+    /// Stops this plugin's pending submissions. Cannot recall an update already sent.
+    cancelPendingForForeground(accountId: string): void;
+  }
 
   interface FavoriteGif {
     /// What a message sends to show the GIF.

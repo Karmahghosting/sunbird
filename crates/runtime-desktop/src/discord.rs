@@ -1803,7 +1803,7 @@ pub fn patch_profile_images(
    request: &ProfileImages,
    live: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Response, DiscordError> {
-   patch_profile(scope, phoenix_runtime::profile_images::PATH, request.body(), live, None, true)
+   patch_scoped_json(scope, phoenix_runtime::profile_images::PATH, request.body(), live, None, true)
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1819,11 +1819,20 @@ pub fn patch_guild_profile(
    request: &GuildProfile,
    live: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Response, DiscordError> {
-   patch_profile(scope, &request.path(), request.body(), live, Some(request.place()), request.contains_images())
+   patch_scoped_json(scope, &request.path(), request.body(), live, Some(request.place()), request.contains_images())
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn patch_profile(
+pub fn patch_favorite_gifs(
+   scope: &ForegroundSession,
+   request: &phoenix_runtime::favorites::write::Patch,
+   live: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Response, DiscordError> {
+   patch_scoped_json(scope, phoenix_runtime::favorites::write::PATH, request.body(), live, None, false)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn patch_scoped_json(
    scope: &ForegroundSession, path: &str, body: &[u8], live: Arc<std::sync::atomic::AtomicBool>,
    place: Option<GuildPlace>, media: bool,
 ) -> Result<Response, DiscordError> {

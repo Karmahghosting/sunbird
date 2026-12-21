@@ -1032,6 +1032,16 @@ impl Platform for Desktop {
    }
 
    #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_patch_favorite_gifs(
+      &self,
+      session: &phoenix_runtime::discord::ForegroundSession,
+      request: &phoenix_runtime::favorites::write::Patch,
+      live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+   ) -> Result<Response, DiscordError> {
+      discord::patch_favorite_gifs(session, request, live)
+   }
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
    fn discord_patch_profile_images(
       &self,
       session: &phoenix_runtime::discord::ForegroundSession,

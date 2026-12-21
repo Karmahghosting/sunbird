@@ -25,6 +25,7 @@
 //! The guild test is `js::sidecar_read::artifact_fixture::scoped_guild_profile_checks_selected_channel`.
 //! The emoji test is `js::sidecar_read::artifact_fixture::guild_emoji_does_not_confirm_after_channel_change`.
 //! The sticker test is `js::sidecar_read::artifact_fixture::guild_sticker_does_not_confirm_after_lease_expiry`.
+//! The GIF test is `js::sidecar_read::artifact_fixture::gif_favorites_are_versioned_and_bound_to_the_active_account`.
 
 use std::{
    env, fs,
@@ -147,6 +148,37 @@ impl Platform for Recorder {
       let profile = self.profile.as_ref()?;
       let selection = crate::store::session_selection(&crate::state()?.files_dir())?;
       (selection.account == account).then_some(ForegroundSession { selection, transport: profile.transport })
+   }
+
+   fn discord_read_for_session(&self, scope: &ForegroundSession, path: &str) -> Result<Response, DiscordError> {
+      let fixture = self.profile.as_ref().ok_or(DiscordError::NoSession)?;
+      if path != crate::favorites::write::PATH
+         || self.discord_foreground_session(scope.selection.account).as_ref() != Some(scope)
+      {
+         return Err(DiscordError::NoSession);
+      }
+      let writes = lock(&fixture.writes);
+      // Versions.data_version followed by the last favorite_gifs section.
+      let mut snapshot = vec![10, 2, 24, 5 + u8::try_from(writes.len()).unwrap()];
+      if let Some((_, body, _)) = writes.last() {
+         snapshot.extend(STANDARD.decode(body["settings"].as_str().unwrap()).unwrap());
+      }
+      Ok(Response {
+         status: 200,
+         headers: Vec::new(),
+         body: serde_json::to_vec(&json!({"settings":STANDARD.encode(snapshot)})).unwrap(),
+      })
+   }
+
+   fn discord_patch_favorite_gifs(
+      &self, scope: &ForegroundSession, request: &crate::favorites::write::Patch, live: Arc<AtomicBool>,
+   ) -> Result<Response, DiscordError> {
+      let fixture = self.profile.as_ref().ok_or(DiscordError::NoSession)?;
+      let account = scope.selection.account;
+      if !live.load(Ordering::Acquire) || self.discord_foreground_session(account).as_ref() != Some(scope) {
+         return Err(DiscordError::NoSession);
+      }
+      fixture.reply(account, request.body(), json!({"out_of_date":false}))
    }
 
    fn discord_patch_profile_images(
@@ -441,6 +473,59 @@ fn scoped_profile_patch_revokes_old_account() {
    wait(|| !js::<String>("fixture.error").is_empty());
    assert!(js::<String>("fixture.error").contains("active account"));
    assert!(js::<bool>("fixture.status === 0 && fixture.result === ''"));
+}
+
+#[test]
+#[ignore = "requires an isolated test process and empty test directories"]
+fn gif_favorites_are_versioned_and_bound_to_the_active_account() {
+   let root = isolated_root();
+   let recorder = start_profile_fixture(&root, None);
+   let writes = &recorder.profile.as_ref().unwrap().writes;
+   let run = |account: &str, name: &str, batch: bool| js::<()>(&format!(r#"(() => {{
+      fixture.result = '';
+      fixture.error = '';
+      const api = fixture.phoenix.gifFavorites;
+      const item = {{url:'https://tenor.com/view/{name}', src:'https://media.tenor.com/{name}.gif',
+         width:320, height:180, format:1}};
+      const request = {batch}
+         ? api.addManyForForeground('{account}', [item, item, {{...item, width:0}}])
+         : api.addForForeground('{account}', item);
+      request.then(result => {{ fixture.result = JSON.stringify(result); }},
+         error => {{ fixture.error = String(error); }});
+   }})()"#));
+
+   run(OTHER_ACCOUNT, "first", false);
+   wait(|| !js::<String>("fixture.error").is_empty());
+   assert!(lock(writes).is_empty());
+   run(ACCOUNT, "first", true);
+   wait(|| lock(writes).len() == 1);
+   {
+      let recorded = lock(writes);
+      assert_eq!(recorded[0].0.to_string(), ACCOUNT);
+      assert_eq!(recorded[0].1["required_data_version"], 5);
+      recorded[0].2.answer(true);
+   }
+   wait(|| !js::<String>("fixture.result").is_empty());
+   assert_eq!(js::<String>("fixture.result"), r#"["added","already-present","unsupported"]"#);
+   run(ACCOUNT, "first", false);
+   wait(|| !js::<String>("fixture.result").is_empty());
+   assert_eq!(js::<String>("fixture.result"), r#""already-present""#);
+   assert_eq!(lock(writes).len(), 1);
+
+   run(ACCOUNT, "second", false);
+   wait(|| lock(writes).len() == 2);
+   js::<()>(&format!("fixture.phoenix.gifFavorites.cancelPendingForForeground('{ACCOUNT}')"));
+   lock(writes)[1].2.answer(true);
+   wait(|| !js::<String>("fixture.error").is_empty());
+   assert!(js::<String>("fixture.result").is_empty());
+
+   run(ACCOUNT, "third", false);
+   wait(|| lock(writes).len() == 3);
+   assert_eq!(lock(writes)[2].1["required_data_version"], 7);
+   fs::write(root.join("session.json"), json!({"user_id":OTHER_ACCOUNT}).to_string()).unwrap();
+   lock(writes)[2].2.answer(true);
+   wait(|| !js::<String>("fixture.error").is_empty());
+   assert!(js::<String>("fixture.result").is_empty());
 }
 
 fn start_profile_fixture(root: &Path, place: Option<GuildPlace>) -> &'static Recorder {

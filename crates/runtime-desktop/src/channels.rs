@@ -248,12 +248,12 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
    } else {
       pieces.start.splice(0..0, pieces.leading.drain(..));
    }
-   if !pieces.start.is_empty() || !pieces.end.is_empty() {
+   if !pieces.start.is_empty() || !pieces.end.is_empty() || pieces.label.is_some() {
       // SAFETY: the setter just stored the label's `AnyElement` at the
       // decoded slot of the item it returned; window and app belong to this
       // render.
       unsafe {
-         wrap(item, &LABEL_SLOT, &pieces.start, &pieces.end, window, app);
+         wrap(item, &LABEL_SLOT, &pieces.start, &pieces.end, pieces.label.as_deref(), window, app);
       }
    }
 }
@@ -270,6 +270,7 @@ unsafe fn wrap(
    slot: &AtomicUsize,
    start: &[gpui::Piece],
    end: &[gpui::Piece],
+   label: Option<&str>,
    window: *mut c_void,
    app: *mut c_void,
 ) {
@@ -283,7 +284,7 @@ unsafe fn wrap(
    };
    // The row's `App` lets builds whose `img` takes one draw icon images.
    let _ = std::panic::catch_unwind(|| {
-      gpui::with_app(app, || gpui::decorate_label(slot, start, end, GAP))
+      gpui::with_app(app, || gpui::decorate_label(slot, start, end, label, GAP))
    });
    if gpui::take_animation_drawn() {
       // SAFETY: window and app belong to this render, or are null.
@@ -312,7 +313,7 @@ unsafe extern "C" fn start_detour(
       // SAFETY: the setter just stored the start slot's `AnyElement` in the
       // item it returned, in the render the label call of this row saw.
       unsafe {
-         wrap(item, &START_SLOT, &leading.pieces, &[], leading.window, leading.app);
+         wrap(item, &START_SLOT, &leading.pieces, &[], None, leading.window, leading.app);
       }
    }
    item
@@ -337,6 +338,7 @@ unsafe fn render_args(frame: *const u8) -> (*mut c_void, *mut c_void) {
 /// What the channel decorations drew for a channel, by where in its row.
 #[derive(Default)]
 struct Pieces {
+   label:   Option<String>,
    leading: Vec<gpui::Piece>,
    start:   Vec<gpui::Piece>,
    end:     Vec<gpui::Piece>,
@@ -352,14 +354,37 @@ fn pieces_for(channel_id: u64) -> Option<Pieces> {
       .filter(|item| !item.text.is_empty() || !item.icons.is_empty())
    {
       match item.side {
+         Side::Label => {
+            if pieces.label.is_none() && valid_label(&item.text) {
+               pieces.label = Some(item.text.trim().to_owned());
+            }
+            continue;
+         },
          Side::Leading => &mut pieces.leading,
          Side::Start => &mut pieces.start,
          Side::End => &mut pieces.end,
       }
       .push(item.piece());
    }
-   let drawn = !pieces.leading.is_empty() || !pieces.start.is_empty() || !pieces.end.is_empty();
+   let drawn = pieces.label.is_some() || !pieces.leading.is_empty() || !pieces.start.is_empty() || !pieces.end.is_empty();
    drawn.then_some(pieces)
+}
+
+fn valid_label(text: &str) -> bool {
+   text.len() <= 400 && !text.trim().is_empty() && !text.chars().any(|c| {
+      c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+   })
+}
+
+#[cfg(test)]
+mod label_tests {
+   #[test]
+   fn channel_labels_are_bounded_single_lines() {
+      assert!(super::valid_label("Général • 公告"));
+      for invalid in ["", "  ", "\nrole", "a\u{202e}b", "a\u{2066}", &"a".repeat(401)] {
+         assert!(!super::valid_label(invalid));
+      }
+   }
 }
 
 #[cfg(arm64_desktop)]

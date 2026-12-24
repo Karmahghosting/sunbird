@@ -722,11 +722,12 @@ fn add_decoration<'js>(
       None | Some("start") => Side::Start,
       Some("leading") if place == Place::Channels => Side::Leading,
       Some("end") if place == Place::Channels => Side::End,
+      Some("label") if place == Place::Channels => Side::Label,
       Some(other) => {
          return Err(Exception::throw_type(
             ctx,
             &format!(
-               "{}: side {other:?} is not \"start\", \"leading\" or \"end\"",
+               "{}: unsupported side {other:?}",
                api_name(place)
             ),
          ));
@@ -3791,6 +3792,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
+   ui.set("supportsChannelLabel", true)?;
    for place in [Place::Members, Place::Headers, Place::Channels] {
       let owner = plugin.to_owned();
       ui.set(

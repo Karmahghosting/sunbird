@@ -2806,7 +2806,7 @@ pub fn wrap_with_rows(
 /// Replaces the `AnyElement` at `slot` with a row of `start` pieces, it, and
 /// `end` pieces pushed to the far end of the space it sits in, `gap` pixels
 /// apart.
-pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], gap: f32) -> bool {
+pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], label: Option<&str>, gap: f32) -> bool {
    let Some(sym) = SYMBOLS.get() else {
       return false;
    };
@@ -2822,7 +2822,19 @@ pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], 
    // SAFETY: takes the element out of `slot`, which is written back before
    // returning whatever happens.
    let mut original = unsafe { ptr::read(slot) };
-   if !b.push_any(&mut row, &mut original) {
+   // The original still belongs to this render tree. Keep it in a hidden
+   // child so GPUI releases it through its normal ownership path.
+   if let Some(line) = label.and_then(|text| b.text_line(text, accessory_muted(), 14.0)) {
+      let mut hidden = b.raw_div();
+      b.style_div(&mut hidden, |s| s.set(s.at.display, DISPLAY_NONE));
+      if !b.push_any(&mut hidden, &mut original) {
+         // SAFETY: the original element was not consumed.
+         unsafe { ptr::write(slot, original) };
+         return false;
+      }
+      row = b.push_div(row, hidden);
+      row = b.push_div(row, line);
+   } else if !b.push_any(&mut row, &mut original) {
       // SAFETY: puts the untouched element back.
       unsafe { ptr::write(slot, original) };
       return false;

@@ -132,6 +132,8 @@ pub enum Side {
    Leading,
    /// At the row's right end, from `side: "end"`.
    End,
+   /// Substitute plain text for the visible channel name only.
+   Label,
 }
 
 impl RenderedAccessory {

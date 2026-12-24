@@ -2030,6 +2030,8 @@ declare namespace Phoenix {
       priority?: number;
       render(ctx: { userId: string }): Rendered;
     }): Remover;
+    /// True when a channel decoration may supply a temporary plain-text label.
+    readonly supportsChannelLabel?: boolean;
     /// Text or icons before a channel's name in the channel list, drawn on Desktop Phoenix on
     /// Windows and doing nothing elsewhere. It runs once per channel, and the result is kept
     /// until `update(channelId)`.
@@ -2038,7 +2040,9 @@ declare namespace Phoenix {
       /// `"start"` (the default) draws before the name, `"leading"` at the row's left edge before
       /// the channel's type icon, and `"end"` at the row's right end. Builds where the type icon's
       /// slot is not found draw `"leading"` like `"start"`.
-      side?: "start" | "leading" | "end";
+      /// With supportsChannelLabel, "label" draws the first nonempty plain-text
+      /// result in priority order in place of the channel name, in the list only.
+      side?: "start" | "leading" | "end" | "label";
       render(ctx: { channelId: string }): Rendered;
     }): Remover;
     /// Icons right after the author's name in message headers. Absent on runtimes from before it.

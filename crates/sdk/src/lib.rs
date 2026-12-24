@@ -311,6 +311,12 @@ names! {
       ChannelEnd = "channel-end",
       /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
       ServerTooltip = "server-tooltip",
+      /// The character count under the message box, on Desktop x86-64. The id is
+      /// `limit << 32 | length`, in characters. While a plugin decorates it, the count shows
+      /// for any text within the limit, and the first piece's text (up to 19 bytes) stands in
+      /// for the characters left. Over the limit Discord's own count stays. Hosts from before it
+      /// refuse it as `not-found-in-this-build`.
+      ComposerCount = "composer-count",
    }
 }
 

@@ -37,7 +37,7 @@ struct Registration {
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
 /// the lock.
-static COUNTS: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
+static COUNTS: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -51,6 +51,7 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::ProfileSection => 7,
       Decoration::MessageContentMarkup => 8,
       Decoration::MessageText => 9,
+      Decoration::ComposerCount => 10,
    }
 }
 
@@ -68,8 +69,37 @@ pub fn named(name: &str) -> Option<Decoration> {
       "channel-start" => Decoration::ChannelStart,
       "channel-end" => Decoration::ChannelEnd,
       "server-tooltip" => Decoration::ServerTooltip,
+      "composer-count" => Decoration::ComposerCount,
       _ => return None,
    })
+}
+
+fn supported(decoration: Decoration, composer_ready: impl FnOnce() -> bool) -> bool {
+   decoration != Decoration::ComposerCount || composer_ready()
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn composer_count_is_opt_in_and_does_not_replace_an_existing_slot() {
+      let counter = named("composer-count").unwrap();
+      assert_eq!(counter, Decoration::ComposerCount);
+      assert!(!supported(counter, || false));
+      assert!(supported(counter, || true));
+      assert!(slot(counter) < COUNTS.len());
+      assert!(named("composer").is_none());
+      for existing in [
+         "message-content", "message-content-markup", "message-header", "message-text",
+         "member-name", "author-name", "channel-start", "channel-end", "server-tooltip",
+      ] {
+         let decoration = named(existing).unwrap();
+         assert_ne!(slot(counter), slot(decoration));
+         assert!(supported(decoration, || panic!("ordinary decorations do not require a counter")));
+      }
+      assert_ne!(slot(counter), slot(Decoration::ProfileSection));
+   }
 }
 
 /// A plugin's registration, which it takes down when dropped.
@@ -93,6 +123,9 @@ impl Guest {
       priority: i32,
       title: String,
    ) -> Result<Resource<Decorator>, ui::UiError> {
+      if !supported(decoration, || crate::platform().is_some_and(|host| host.composer_count_ready())) {
+         return Err(ui::UiError::NotFoundInThisBuild);
+      }
       static NEXT: AtomicU64 = AtomicU64::new(1);
       let id = NEXT.fetch_add(1, Ordering::Relaxed);
       let decorator = WasmDecorator {

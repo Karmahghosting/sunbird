@@ -294,6 +294,8 @@ pub enum Decoration {
    /// Under a message's content like [`Self::MessageContent`], its text
    /// taken as Discord markup in the message's server and channel.
    MessageContentMarkup,
+   /// The character count under the message box, by `limit << 32 | length`.
+   ComposerCount,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
@@ -1548,6 +1550,9 @@ pub trait Platform: Sync {
    }
 
    fn completions_removed(&self, _id: u64) {}
+
+   /// Whether this build can draw the character count in the native message composer.
+   fn composer_count_ready(&self) -> bool { false }
 
    fn decorator_added(&self, _decorator: &WasmDecorator) {}
 

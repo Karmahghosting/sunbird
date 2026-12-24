@@ -120,6 +120,7 @@ impl Place {
          | Decoration::MessageHeader
          | Decoration::MessageText
          | Decoration::ServerTooltip
+         | Decoration::ComposerCount
          | Decoration::ProfileSection => None,
       }
    }

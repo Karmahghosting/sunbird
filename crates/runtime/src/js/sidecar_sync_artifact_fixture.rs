@@ -10,7 +10,8 @@
 //! $roaming = Join-Path $root 'discord-roaming'
 //! New-Item -ItemType Directory -Path $root, $scratch, $roaming | Out-Null
 //! $env:MIDNIGHTCORD_SDK_E2E_ROOT = $root
-//! $env:MIDNIGHTCORD_SDK_E2E_COORDINATOR = Join-Path $assembly 'Midnightcord-DesktopSuite.js'
+//! $env:MIDNIGHTCORD_SDK_E2E_COORDINATOR = Join-Path $assembly 'Midnightcord-CloudBidirectional.js'
+//! $env:MIDNIGHTCORD_SDK_E2E_BUILD = '2.0.102170'
 //! $env:MIDNIGHTCORD_SDK_E2E_PROVIDER = Join-Path $assembly 'Midnightcord-NotificationVolume.wasm'
 //! $env:PHOENIX_HOME = $root
 //! $env:TEMP = $env:TMP = $env:LOCALAPPDATA = $scratch
@@ -86,6 +87,7 @@ impl ConsentChoice for Choice {
 }
 
 struct Recorder {
+   coordinator: String,
    prompts: Mutex<Vec<(ConsentPrompt, Arc<Choice>)>>,
    volumes: Mutex<Vec<u8>>,
    profile: Option<ProfileFixture>,
@@ -268,7 +270,7 @@ impl Platform for Recorder {
          Ok::<_, rquickjs::Error>(place)
       })?)?;
       api.set("ui", ui)?;
-      if plugin == COORDINATOR {
+      if plugin == self.coordinator {
          // Keep the exact API object injected into the real coordinator so
          // the test can invoke it without modifying the coordinator's bytes.
          let fixture = Object::new(ctx.clone())?;
@@ -286,7 +288,8 @@ impl Platform for Recorder {
    fn toast(&self, _message: &str) {}
    fn notify(&self, _notice: Notice<'_>) {}
    fn discord_build(&self) -> Option<DiscordBuild> {
-      Some(DiscordBuild { build: "2.0.101321".to_owned(), distro: "windows-x86_64" })
+      let build = env::var("MIDNIGHTCORD_SDK_E2E_BUILD").unwrap_or_else(|_| "2.0.101321".to_owned());
+      Some(DiscordBuild { build, distro: "windows-x86_64" })
    }
 
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
@@ -354,7 +357,9 @@ fn isolated_root() -> PathBuf {
 #[ignore = "requires an isolated test process and the built Midnightcord bundle and WASM"]
 fn built_coordinator_and_wasm_complete_scoped_sync() {
    let root = isolated_root();
-   let source = fs::read_to_string(present("MIDNIGHTCORD_SDK_E2E_COORDINATOR")).unwrap();
+   let path = present("MIDNIGHTCORD_SDK_E2E_COORDINATOR");
+   let coordinator = path.file_stem().and_then(|stem| stem.to_str()).unwrap();
+   let source = fs::read_to_string(&path).unwrap();
    let bytes = fs::read(present("MIDNIGHTCORD_SDK_E2E_PROVIDER")).unwrap();
    let js_sha = crate::repos::sha256(source.as_bytes());
    let wasm_sha = crate::repos::sha256(&bytes);
@@ -364,20 +369,22 @@ fn built_coordinator_and_wasm_complete_scoped_sync() {
    assert!(!session_file.exists());
    fs::write(&session_file, json!({ "user_id": ACCOUNT }).to_string()).unwrap();
    let choices_path = home.join("plugins.json");
-   fs::write(&choices_path, json!({ "enabled": [COORDINATOR] }).to_string()).unwrap();
-   let recorder = Box::leak(Box::new(Recorder { prompts: Mutex::default(), volumes: Mutex::default(), profile: None }));
+   fs::write(&choices_path, json!({ "enabled": [coordinator] }).to_string()).unwrap();
+   let recorder = Box::leak(Box::new(Recorder {
+      coordinator: coordinator.to_owned(), prompts: Mutex::default(), volumes: Mutex::default(), profile: None,
+   }));
 
    // The test executable supplies its own image. It has no installed Discord
    // code and no gateway to hook. The fixture uses no native DLLs or network.
    let image = crate::target().unwrap();
    let registry = Box::leak(Box::new(GatewayRegistry::default()));
    let started = crate::start_hooked(recorder, image, registry, home, vec![
-      Plugin { name: COORDINATOR.to_owned(), code: Code::Js(source) },
+      Plugin { name: coordinator.to_owned(), code: Code::Js(source) },
       Plugin { name: PROVIDER.to_owned(), code: Code::Wasm(bytes) },
    ]).unwrap();
-   assert_eq!(crate::code_sha256(COORDINATOR).as_deref(), Some(js_sha.as_str()));
+   assert_eq!(crate::code_sha256(coordinator).as_deref(), Some(js_sha.as_str()));
    assert_eq!(crate::code_sha256(PROVIDER).as_deref(), Some(wasm_sha.as_str()));
-   for name in [COORDINATOR, PROVIDER] {
+   for name in [coordinator, PROVIDER] {
       let plugin = crate::plugins().into_iter().find(|plugin| plugin.name == name).unwrap();
       assert!(started.plugins.iter().any(|loaded| loaded == name) && matches!(plugin.state, PluginState::On),
          "{name} did not start: {:?}", plugin.state);
@@ -403,7 +410,7 @@ fn built_coordinator_and_wasm_complete_scoped_sync() {
    {
       let prompts = lock(&recorder.prompts);
       let (prompt, choice) = &prompts[0];
-      assert_eq!(prompt.coordinator, COORDINATOR);
+      assert_eq!(prompt.coordinator, coordinator);
       assert_eq!(prompt.provider, PROVIDER);
       assert_eq!(prompt.coordinator_sha256, js_sha);
       assert_eq!(prompt.provider_sha256, wasm_sha);
@@ -541,6 +548,7 @@ fn start_profile_fixture(root: &Path, place: Option<GuildPlace>) -> &'static Rec
    ], &[]);
    let transport = discord::held_session_id(&|marker| marker == OFFLINE_MARKER).unwrap();
    let recorder = Box::leak(Box::new(Recorder {
+      coordinator: COORDINATOR.to_owned(),
       prompts: Mutex::default(), volumes: Mutex::default(),
       profile: Some(ProfileFixture { transport, writes: Mutex::default(), place: Mutex::new(place) }),
    }));

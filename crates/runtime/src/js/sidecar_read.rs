@@ -305,7 +305,7 @@ pub(super) fn revoke(owner: Option<&str>) {
 }
 
 fn supported(build: Option<DiscordBuild>) -> bool {
-   build.is_some_and(|build| build.distro == "windows-x86_64" && build.build == "2.0.101321")
+   super::companion::supported(build)
 }
 
 pub(super) fn bind<'js>(
@@ -526,7 +526,9 @@ mod tests {
    }
 
    #[test]
-   fn platform_gate_requires_the_known_stable_windows_x64_pair() {
+   fn platform_gate_requires_a_known_stable_windows_x64_pair() {
+      assert!(supported(Some(DiscordBuild { build: "2.0.102170".to_owned(), distro: "windows-x86_64" })));
+      assert!(!supported(Some(DiscordBuild { build: "2.0.102170".to_owned(), distro: "windows-aarch64" })));
       assert!(supported(Some(DiscordBuild { build: "2.0.101321".to_owned(), distro: "windows-x86_64" })));
       assert!(!supported(Some(DiscordBuild { build: "2.0.101321".to_owned(), distro: "windows-aarch64" })));
       assert!(!supported(Some(DiscordBuild { build: "2.0.101322".to_owned(), distro: "windows-x86_64" })));

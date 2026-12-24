@@ -65,7 +65,9 @@ fn catalogue(source: &str) -> Option<Catalogue> {
 }
 
 pub(crate) fn supported(build: Option<DiscordBuild>) -> bool {
-   build.is_some_and(|build| build.distro == "windows-x86_64" && build.build == "2.0.101321")
+   build.is_some_and(|build| {
+      build.distro == "windows-x86_64" && matches!(build.build.as_str(), "2.0.101321" | "2.0.102170")
+   })
 }
 
 pub(super) fn bind<'js>(
@@ -301,9 +303,12 @@ mod tests {
    }
 
    #[test]
-   fn windows_scope_keeps_existing_build_limit() {
+   fn windows_scope_is_restricted_to_explicit_builds() {
       let build = |distro: &'static str, build: &str| Some(DiscordBuild { distro, build: build.to_owned() });
       assert!(supported(build("windows-x86_64", "2.0.101321")));
+      assert!(supported(build("windows-x86_64", "2.0.102170")));
+      assert!(!supported(build("windows-aarch64", "2.0.102170")));
+      assert!(!supported(build("windows-x86_64", "2.0.102171")));
       assert!(!supported(build("windows-x86_64", "2.0.101652")));
       assert!(!supported(build("windows-aarch64", "2.0.101321")));
       assert!(!supported(None));

@@ -270,6 +270,10 @@ pub fn light(lit: Option<Vec<String>>) -> Recorded {
    recorded()
 }
 
+pub(crate) fn is_supported() -> bool {
+   FOUND.get().is_some() && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+}
+
 /// What the recording has seen so far.
 pub fn recorded() -> Recorded {
    let mut elements = SEEN
@@ -286,7 +290,7 @@ pub fn recorded() -> Recorded {
       .collect::<Vec<_>>();
    elements.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.path.cmp(&b.path)));
    Recorded {
-      supported: FOUND.get().is_some() && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none(),
+      supported: is_supported(),
       recording: RECORDING.load(Ordering::Acquire),
       lit: LIT.lock().unwrap_or_else(PoisonError::into_inner).clone(),
       elements,

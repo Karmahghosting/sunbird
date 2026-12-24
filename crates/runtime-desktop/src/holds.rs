@@ -183,7 +183,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::StreamQuality => stream::ready(),
       Hold::SuperReactions => super_reactions::ready(),
       Hold::HiddenCalls => call_buttons::ready(),
-      Hold::HiddenConversations => crate::mana_theme::is_supported(),
+      Hold::HiddenConversations => crate::mana_theme::is_supported() && crate::elements::is_supported(),
       Hold::HiddenRow(_) => composer::buttons::ids_hooked(),
       Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 => true,
    };

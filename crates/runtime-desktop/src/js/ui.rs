@@ -3793,7 +3793,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
-   ui.set("supportsChannelLabel", true)?;
+   ui.set("supportsChannelLabel", crate::channels::label_ready())?;
    for place in [Place::Members, Place::Headers, Place::Channels] {
       let owner = plugin.to_owned();
       ui.set(
@@ -3872,7 +3872,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
    )?;
 
    let hide_owner = plugin.to_owned();
-   ui.set("supportsHiddenConversations", crate::mana_theme::is_supported())?;
+   ui.set("supportsHiddenConversations", crate::mana_theme::is_supported() && crate::elements::is_supported())?;
    ui.set(
       "hide",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| {

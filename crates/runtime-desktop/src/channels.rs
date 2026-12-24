@@ -40,6 +40,11 @@ use crate::{
 type LabelFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
 
 static ORIG_LABEL: OnceLock<LabelFn> = OnceLock::new();
+static LABEL_READY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn label_ready() -> bool {
+   LABEL_READY.load(Ordering::Acquire)
+}
 /// The start slot setter, which takes the label setter's arguments.
 static ORIG_START: OnceLock<LabelFn> = OnceLock::new();
 static CHANNEL_SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -154,7 +159,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // sets the fourth argument register, which the three-argument setter does
    // not read.
    match unsafe { image.hook_call(row.site, &frame, label_detour as *const () as usize) } {
-      Ok(_) => log::info!("desktop channels: hooked the channel name @ {:#x}", row.site),
+      Ok(_) => {
+         LABEL_READY.store(true, Ordering::Release);
+         log::info!("desktop channels: hooked the channel name @ {:#x}", row.site);
+      },
       Err(err) => log::warn!("desktop channels: channel name hook failed: {err}"),
    }
    match row.start {
@@ -425,6 +433,7 @@ mod arm64 {
             // SAFETY: `orig` runs the setter through an sret thunk with
             // `LabelFn`'s ABI.
             let _ = ORIG_SETTER.set(unsafe { std::mem::transmute::<usize, LabelFn>(orig) });
+            super::LABEL_READY.store(true, Ordering::Release);
             log::info!(
                "desktop channels: hooked the label setter {:#x} for the call @ {:#x}",
                row.setter,

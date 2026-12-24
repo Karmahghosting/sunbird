@@ -1090,6 +1090,14 @@ pub trait Platform: Sync {
       Err(DiscordError::NoSession)
    }
 
+   /// Reads Spotify visibility or changes it from an expected value to a desired value.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_spotify_activity(
+      &self, _session: &ForegroundSession, _change: Option<(bool, bool)>, _live: Arc<std::sync::atomic::AtomicBool>,
+   ) -> Option<bool> {
+      None
+   }
+
    /// Friend invite writes use the exact session that the foreground account selected.
    #[cfg(all(windows, target_arch = "x86_64"))]
    fn discord_change_friend_invites(

@@ -91,6 +91,8 @@ impl Engine {
             #[cfg(all(windows, target_arch = "x86_64"))]
             Settlement::FriendInvite(write) => write.project(&ctx),
             #[cfg(all(windows, target_arch = "x86_64"))]
+            Settlement::SpotifyActivity(read) => read.project(&ctx),
+            #[cfg(all(windows, target_arch = "x86_64"))]
             Settlement::GuildEmoji(create) => create.project(&ctx).map(Ok),
             #[cfg(all(windows, target_arch = "x86_64"))]
             Settlement::GuildSticker(create) => create.project(&ctx).map(Ok),
@@ -178,6 +180,8 @@ pub enum Settlement {
    ProfileImages(super::profile_images::PatchSettlement),
    #[cfg(all(windows, target_arch = "x86_64"))]
    FriendInvite(super::friend_invites::ResultForAccount),
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   SpotifyActivity(super::spotify_activity::Visibility),
    #[cfg(all(windows, target_arch = "x86_64"))]
    GuildEmoji(super::guild_emoji::CreateSettlement),
    #[cfg(all(windows, target_arch = "x86_64"))]

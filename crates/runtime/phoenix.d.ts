@@ -1423,6 +1423,10 @@ declare namespace Phoenix {
     createFriendInviteForForeground?(expectedAccount: string): Promise<boolean>;
     /** Invalidates ALL friend links for this account. Confirm with the user first. */
     revokeFriendInvitesForForeground?(expectedAccount: string): Promise<boolean>;
+    /** Only the visibility flag of a single linked Spotify account is available. */
+    getSpotifyActivityForForeground?(expectedAccount: string): Promise<boolean>;
+    /** Requires a matching prior state. Resolves to the verified new visibility, including false. */
+    setSpotifyActivityForForeground?(expectedAccount: string, expected: boolean, visible: boolean): Promise<boolean>;
     /// True only for the current user's global profile path, `/users/@me`.
     canPatchForForeground?(path: string): boolean;
     /// Windows x64 only. Updates one or both global images as the verified foreground user.

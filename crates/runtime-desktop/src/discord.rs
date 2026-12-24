@@ -76,6 +76,8 @@ use phoenix_runtime::{
 };
 
 mod outgoing;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod spotify_activity;
 
 use crate::{
    clients,

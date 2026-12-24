@@ -38,6 +38,21 @@ pub struct Hook<'js> {
    pub plugin: String,
    pub before: Option<Function<'js>>,
    pub after:  Option<Function<'js>>,
+   pub suppress_notification: Option<Function<'js>>,
+}
+
+// Only change the flags field. In particular do not round-trip the message
+// through JS, which loses integer precision for unrelated fields.
+fn suppress_notification(json: &str) -> Option<String> {
+   const SILENT: u64 = 1 << 12;
+   let mut message: serde_json::Value = serde_json::from_str(json).ok()?;
+   let fields = message.as_object_mut()?;
+   let flags = fields.get("flags").map_or(Some(0), serde_json::Value::as_u64)?;
+   if flags & SILENT != 0 {
+      return None;
+   }
+   fields.insert("flags".into(), (flags | SILENT).into());
+   serde_json::to_string(&message).ok()
 }
 
 impl Engine {
@@ -46,9 +61,25 @@ impl Engine {
    pub fn before(&self, event: EventId, name: &str, json: &str) -> Result<Before, Error> {
       self.with(|ctx| {
          let hooks = registered(&ctx, event, |hook| hook.before.as_ref());
-         if hooks.is_empty() {
+         let filters = if name == "MESSAGE_CREATE" {
+            registered(&ctx, event, |hook| hook.suppress_notification.as_ref())
+         } else {
+            Vec::new()
+         };
+         if hooks.is_empty() && filters.is_empty() {
             return Ok(Before::Keep);
          }
+         let silent = filters.iter().any(|(_, filter)| {
+            restart_budget(&ctx);
+            let Ok(snapshot) = ctx.json_parse(json).catch(&ctx) else { return false };
+            filter.call::<_, Value<'_>>((snapshot,)).catch(&ctx)
+               .is_ok_and(|value| value.as_bool() == Some(true))
+         });
+         let modified = if silent { suppress_notification(json) } else { None };
+         if hooks.is_empty() {
+            return Ok(modified.map_or(Before::Keep, Before::Replace));
+         }
+         let json = modified.as_deref().unwrap_or(json);
          let mut known = Links::scan(json);
          saw(&ctx, &known);
          let mut payload = ctx.json_parse(json).catch(&ctx).map_err(js_error)?;
@@ -234,6 +265,7 @@ fn register<'js>(
    sig: &Value<'js>,
    before: Option<Function<'js>>,
    after: Option<Function<'js>>,
+   suppress_notification: Option<Function<'js>>,
 ) -> rquickjs::Result<()> {
    let event = event_of(ctx, sig, permissions)?;
    gateway::install(event, gateway::Owner::Js);
@@ -247,6 +279,7 @@ fn register<'js>(
          plugin: plugin.to_owned(),
          before,
          after,
+         suppress_notification,
       });
    Ok(())
 }
@@ -264,7 +297,7 @@ pub fn add_gateway_api<'js>(
       Function::new(
          ctx.clone(),
          move |ctx: Ctx<'js>, sig: Value<'js>, listener: Function<'js>| {
-            register(&ctx, &name, &granted, &sig, None, Some(listener))
+            register(&ctx, &name, &granted, &sig, None, Some(listener), None)
          },
       )?,
    )?;
@@ -282,6 +315,7 @@ pub fn add_gateway_api<'js>(
                &sig,
                hooks.get("before")?,
                hooks.get("after")?,
+               hooks.get("suppressNotification")?,
             )
          },
       )?,
@@ -438,6 +472,46 @@ mod tests {
 
    // SEND_HOOKS is process-global, so serialize these tests
    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+   #[test]
+   fn suppress_notification_uses_a_disposable_snapshot_and_requires_true() {
+      let registry = GatewayRegistry::from_entries(vec![phoenix_sigs::registry::GatewayEntry {
+         name: "MESSAGE_CREATE".to_owned(), slots: Vec::new(), handler: 0,
+      }]);
+      let event = registry.id("MESSAGE_CREATE").unwrap();
+      let engine = Engine::new(&registry).unwrap();
+      engine.with(|ctx| {
+         let filter = ctx.eval::<Function<'_>, _>(
+            "(m) => { m.content = 'discard'; if (m.fail) throw Error(); return m.mute; }"
+         ).unwrap();
+         ctx.userdata::<Registry<'_>>().unwrap().hooks.borrow_mut().insert(event, vec![Hook {
+            plugin: "test".into(), before: None, after: None, suppress_notification: Some(filter),
+         }]);
+      });
+      for input in [r#"{"mute":false}"#, r#"{"mute":1}"#, r#"{"fail":true}"#] {
+         assert!(matches!(engine.before(event, "MESSAGE_CREATE", input).unwrap(), Before::Keep));
+      }
+      let input = r#"{"mute":true,"content":"retained"}"#;
+      assert!(matches!(engine.before(event, "MESSAGE_UPDATE", input).unwrap(), Before::Keep));
+      let Before::Replace(json) = engine.before(event, "MESSAGE_CREATE", input).unwrap() else { panic!() };
+      let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+      assert_eq!(value["flags"], 4096);
+      assert_eq!(value["content"], "retained");
+   }
+
+   #[test]
+   fn suppress_notification_only_sets_the_silent_bit() {
+      let raw = r#"{"id":"123","flags":4,"nonce":18446744073709551615,"content":"Bonjour"}"#;
+      let result = super::suppress_notification(raw).unwrap();
+      let value: serde_json::Value = serde_json::from_str(&result).unwrap();
+      assert_eq!(value["flags"], 4100);
+      assert_eq!(value["nonce"].as_u64(), Some(u64::MAX));
+      assert_eq!(value["content"], "Bonjour");
+      assert!(super::suppress_notification(&result).is_none());
+      assert!(super::suppress_notification(r#"{"flags":"bad"}"#).is_none());
+      assert!(super::suppress_notification("null").is_none());
+      assert_eq!(super::suppress_notification("{}").unwrap(), r#"{"flags":4096}"#);
+   }
 
    fn run_plugin(engine: &Engine, plugin: &str, code: &str) -> Result<bool, String> {
       engine.with(|ctx| {

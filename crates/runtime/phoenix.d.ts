@@ -937,6 +937,9 @@ declare namespace Phoenix {
   };
 
   interface Hooks<P> {
+    /// For messageCreate only. Returning true sets the local silent flag.
+    /// Changes to this snapshot are ignored. No message is sent or edited.
+    suppressNotification?(payload: P): boolean;
     /// Runs before the client's handler. Return a payload to replace it, `false` to drop the
     /// event, or nothing to pass the (possibly mutated) payload on. The replacement is
     /// re-serialized with JSON.stringify, so integers above 2^53 lose precision.
@@ -2450,6 +2453,11 @@ declare namespace Phoenix {
   }
 
   interface Stores {
+    /// Synchronous, indexed read for a private message about to be handled.
+    /// Missing or busy caches give null. Missing read state gives null for hasUnread.
+    privateMessageState?(channel: string, message: string): {
+      accountId: string; kind: 1 | 3; hasUnread: boolean | null;
+    } | null;
     sql<Row = Record<string, unknown>>(query: string, ...args: unknown[]): Promise<Row[]>;
   }
 

@@ -108,6 +108,8 @@ fn persist<'js>(ctx: &Ctx<'js>, store: &Object<'js>, path: &Path) -> rquickjs::R
 /// `phoenix.stores`, read-only SQL over Phoenix's cache.
 pub fn stores_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
    let stores = Object::new(ctx.clone())?;
+   #[cfg(all(feature = "sqlite", windows))]
+   stores.set("privateMessageState", Function::new(ctx.clone(), super::private_message::lookup)?)?;
    let owner = plugin.to_owned();
    stores.set(
       "sql",

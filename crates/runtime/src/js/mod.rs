@@ -25,6 +25,8 @@ mod settings;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod sidecar_read;
 mod source_error;
+#[cfg(all(feature = "sqlite", windows))]
+mod private_message;
 mod storage;
 
 use std::{

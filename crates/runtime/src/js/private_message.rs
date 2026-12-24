@@ -21,6 +21,10 @@ SELECT json_extract(doc, '$.type') AS kind,
    ) FROM latest) AS unread
 FROM channel WHERE json_extract(doc, '$.id') = ?5
    AND json_extract(doc, '$.guild_id') IS NULL
+   AND json_extract(doc, '$.parent_id') IS NULL
+   AND json_extract(doc, '$.deleted_at') IS NULL
+   AND coalesce(json_extract(doc, '$.redacted'), 0) = 0
+   AND json_type(doc, '$.type') = 'integer'
    AND json_extract(doc, '$.type') IN (1, 3)
    AND coalesce(json_extract(doc, '$.deleted'), 0) = 0
    AND coalesce(json_extract(doc, '$.unavailable'), 0) = 0
@@ -91,6 +95,11 @@ mod tests {
       assert_eq!(check("42", 13), Some((3, Some(true))));
       assert_eq!(check("42", 11), Some((3, Some(true))));
       assert_eq!(check("41", 13), None);
+      for invalid in [r#""redacted":true"#, r#""parent_id":"12""#, r#""deleted_at":"2026-03-22""#] {
+         let channel = format!(r#"{{"id":"1","type":3,{invalid}}}"#);
+         db.execute("UPDATE channels SET v = ?1", params![channel]).unwrap();
+         assert_eq!(check("42", 13), None);
+      }
       db.execute_batch(r#"UPDATE channels SET v = '{"id":"1","type":0,"guild_id":"8"}'"#).unwrap();
       assert_eq!(check("42", 13), None);
       assert_eq!(super::id("00012"), None);

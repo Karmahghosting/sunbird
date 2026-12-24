@@ -75,11 +75,10 @@ impl Engine {
             filter.call::<_, Value<'_>>((snapshot,)).catch(&ctx)
                .is_ok_and(|value| value.as_bool() == Some(true))
          });
-         let modified = if silent { suppress_notification(json) } else { None };
          if hooks.is_empty() {
+            let modified = if silent { suppress_notification(json) } else { None };
             return Ok(modified.map_or(Before::Keep, Before::Replace));
          }
-         let json = modified.as_deref().unwrap_or(json);
          let mut known = Links::scan(json);
          saw(&ctx, &known);
          let mut payload = ctx.json_parse(json).catch(&ctx).map_err(js_error)?;
@@ -113,6 +112,11 @@ impl Engine {
                current = now;
                known = links;
             }
+         }
+         // Normal transforms must see the original flags. A subsequent rewrite
+         // must not undo a notification decision by replacing the message.
+         if silent && let Some(muted) = suppress_notification(&current) {
+            current = muted;
          }
          Ok(Before::Replace(current))
       })
@@ -496,6 +500,21 @@ mod tests {
       let Before::Replace(json) = engine.before(event, "MESSAGE_CREATE", input).unwrap() else { panic!() };
       let value: serde_json::Value = serde_json::from_str(&json).unwrap();
       assert_eq!(value["flags"], 4096);
+      assert_eq!(value["content"], "retained");
+      engine.with(|ctx| {
+         let edit = ctx.eval::<Function<'_>, _>(
+            "(m) => ({ content: m.content, sawSilent: !!(m.flags & 4096), flags: 4 })"
+         ).unwrap();
+         let registry = ctx.userdata::<Registry<'_>>().unwrap();
+         registry.granted.borrow_mut().insert("editor".into(), Arc::new(Permissions::Declared(Default::default())));
+         registry.hooks.borrow_mut().get_mut(&event).unwrap().push(Hook {
+            plugin: "editor".into(), before: Some(edit), after: None, suppress_notification: None,
+         });
+      });
+      let Before::Replace(json) = engine.before(event, "MESSAGE_CREATE", input).unwrap() else { panic!() };
+      let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+      assert_eq!(value["flags"], 4100);
+      assert_eq!(value["sawSilent"], false);
       assert_eq!(value["content"], "retained");
    }
 

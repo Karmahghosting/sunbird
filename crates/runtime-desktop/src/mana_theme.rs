@@ -1112,6 +1112,43 @@ fn sync_radius_scale(scale: Option<f32>) -> u32 {
    bits
 }
 
+static HIDE_DM_ROWS: AtomicBool = AtomicBool::new(false);
+
+/// Re-publish the current theme with or without the temporary DM list rule.
+/// The saved theme, quick CSS, and on-disk files never include this layer.
+pub fn hide_dm_rows(hidden: bool) {
+   if HIDE_DM_ROWS.swap(hidden, Ordering::Relaxed) == hidden {
+      return;
+   }
+   let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+   publish_for_state(&state, state.active_spec.as_ref());
+   drop(state);
+   request_apply();
+}
+
+fn conversation_layer(base: Option<&Elements>) -> Elements {
+   let overlay = ThemeSpec::parse_css("#dm-list #dm { display: none; }").elements();
+   let Some(base) = base else { return overlay };
+   Elements {
+      dark: base.dark.with_overlay(&overlay.dark),
+      light: base.light.with_overlay(&overlay.light),
+      faces: base.faces.clone(),
+      problems: base.problems.clone(),
+   }
+}
+
+#[cfg(test)]
+#[test]
+fn temporary_dm_rows_preserve_both_theme_modes_and_the_original_rules() {
+   let base = ThemeSpec::parse_css("#user-panels { opacity: 0.6; }").elements();
+   let saved = base.clone();
+   let combined = conversation_layer(Some(&base));
+   assert_eq!(combined.dark.rules.len(), base.dark.rules.len() + 1);
+   assert_eq!(combined.light.rules.len(), base.light.rules.len() + 1);
+   assert_eq!(conversation_layer(None).dark.rules.len(), 1);
+   assert_eq!(base, saved);
+}
+
 /// Publishes what hooks read without the state lock: the radius scale and the
 /// element rules.
 fn publish_for_state(state: &ThemeState, cached: Option<&CachedSpec>) {
@@ -1126,7 +1163,10 @@ fn publish_for_state(state: &ThemeState, cached: Option<&CachedSpec>) {
       Some(file) => file,
       None => "quick CSS",
    };
-   crate::elements::apply(cached.map(|c| &c.elements), source, state.home.as_deref());
+   let elements = cached.map(|c| &c.elements);
+   let temporary = HIDE_DM_ROWS.load(Ordering::Relaxed)
+      .then(|| Arc::new(conversation_layer(elements.map(Arc::as_ref))));
+   crate::elements::apply(temporary.as_ref().or(elements), source, state.home.as_deref());
 }
 
 /// Lock-free active `--radius-scale` multiplier, or `None` when unset.

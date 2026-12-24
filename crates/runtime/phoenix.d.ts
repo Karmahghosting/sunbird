@@ -2208,9 +2208,10 @@ declare namespace Phoenix {
     }): FloatingPanelHandle;
     /// Hides every Phoenix view matching `accessibilityId` (e.g. `"composer.gift"` or
     /// `"Record Voice Message"`) by omitting it from its parent's child list. Call the returned
-    /// function to restore it. Desktop only knows `"composer.gift"`, `"dm.call"` (which there
+    /// function to restore it. Desktop knows `"composer.gift"`, `"dm.call"` (which there
     /// takes the DM header's video call button with it), and the DM list's `"dm.nitro"`,
-    /// `"dm.shop"` and `"dm.quests"` rows.
+    /// `"dm.shop"` and `"dm.quests"` rows. With supportsHiddenConversations,
+    /// "dm.conversations" applies a temporary #dm-list #dm rule, including groups.
     hide(accessibilityId: string): Remover;
     /// Hides the count of pending friend requests (the DM list's Friends row, the inbox's Friends
     /// tab, the Friends page's Pending tab and their share of the Home button's count) or message
@@ -2233,6 +2234,7 @@ declare namespace Phoenix {
     /// way Discord's member list toggle hides members. The width the user dragged it to comes
     /// back on restore. Available on Desktop Phoenix builds with a recognized sidebar.
     collapseChannels?(): Remover;
+    readonly supportsHiddenConversations?: boolean;
     /// Keeps the current channel open after forwarding a message to one channel or user, the
     /// way forwarding to several does, until the returned function runs. Discord shows its
     /// "Message forwarded!" toast instead. Available on Desktop Phoenix builds with a

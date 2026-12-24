@@ -57,6 +57,7 @@ pub enum Hold {
    SoundVolume(u8),
    HiddenGift,
    HiddenCalls,
+   HiddenConversations,
    HiddenRow(composer::Row),
    NoF1,
    Spotify(Tweak),
@@ -94,6 +95,7 @@ impl Hold {
          Self::SoundVolume(_) => "sound volume",
          Self::HiddenGift => "gift button",
          Self::HiddenCalls => "DM call buttons",
+         Self::HiddenConversations => "DM conversation list",
          Self::HiddenRow(_) => "DM list rows",
          Self::NoF1 => "F1 key",
          Self::Spotify(_) => "Spotify",
@@ -181,6 +183,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::StreamQuality => stream::ready(),
       Hold::SuperReactions => super_reactions::ready(),
       Hold::HiddenCalls => call_buttons::ready(),
+      Hold::HiddenConversations => crate::mana_theme::is_supported(),
       Hold::HiddenRow(_) => composer::buttons::ids_hooked(),
       Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 => true,
    };
@@ -251,6 +254,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::StreamQuality
          | Hold::SuperReactions
          | Hold::HiddenCalls
+         | Hold::HiddenConversations
          | Hold::HiddenRow(_)
          | Hold::NoF1
          | Hold::SoundVolume(_)
@@ -302,6 +306,7 @@ fn apply(held: &[Held]) {
    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
    super_reactions::enable(held.iter().any(|entry| entry.hold == Hold::SuperReactions));
    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
+   crate::mana_theme::hide_dm_rows(held.iter().any(|entry| entry.hold == Hold::HiddenConversations));
    composer::hide_rows(held.iter().filter_map(|entry| {
       if let Hold::HiddenRow(row) = entry.hold { Some(row) } else { None }
    }));

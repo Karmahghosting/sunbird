@@ -63,6 +63,13 @@ pub struct Sheet {
 }
 
 impl Sheet {
+   /// Append resolved element rules without changing the source theme.
+   pub fn with_overlay(&self, overlay: &Self) -> Self {
+      let mut rules = self.rules.clone();
+      rules.extend_from_slice(&overlay.rules);
+      Self { index: Index::new(&rules), rules }
+   }
+
    /// How many rules a sheet may have, one for each selector and each a
    /// color derives: some fifty times what Midnight and system24 have.
    const MOST: usize = 4096;

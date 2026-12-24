@@ -509,18 +509,14 @@ pub fn discord_object<'js>(
 
 #[cfg(test)]
 mod tests {
-   use rquickjs::{
-      Context,
-      Runtime,
-   };
+   use phoenix_sigs::registry::GatewayRegistry;
 
    use super::*;
+   use crate::js::Engine;
 
    #[test]
    fn foreground_user_needs_discord_read_and_is_null_without_a_session() {
-      let runtime = Runtime::new().unwrap();
-      let context = Context::full(&runtime).unwrap();
-      context.with(|ctx| {
+      Engine::new(&GatewayRegistry::default()).unwrap().with(|ctx| {
          let read = Arc::new("// @permissions discord-read".parse::<Permissions>().unwrap());
          let readable = discord_object(&ctx, "test-reader", &read).unwrap();
          let foreground: Function<'_> = readable.get("foregroundUser").unwrap();

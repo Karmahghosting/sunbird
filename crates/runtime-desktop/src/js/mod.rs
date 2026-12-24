@@ -242,7 +242,10 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       let before = decorations.len();
       decorations.retain(|entry| entry.plugin != name);
       if decorations.len() != before {
-         place.decorations().set_active_count(decorations.len());
+         place.decorations().set_active_count(
+            decorations.len(),
+            decorations.iter().any(|entry| entry.observe_visible),
+         );
          place.decorations().clear_cache();
          place.redraw();
       }

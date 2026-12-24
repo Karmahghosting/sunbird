@@ -53,6 +53,7 @@ use phoenix_runtime::{
    store::{
       self,
       Cell,
+      SessionSelection,
    },
 };
 use phoenix_runtime::ShortcutSpec as Shortcut;
@@ -149,6 +150,7 @@ pub struct DesktopMember<'js> {
    pub render:   Function<'js>,
    /// Where a channel decoration draws in its row.
    pub side:     Side,
+   pub observe_visible: bool,
 }
 
 #[derive(Clone)]
@@ -251,6 +253,73 @@ fn page_image(
       return Ok(None);
    }
    Ok(Some(ModalSection::Image { title, url, width, height }))
+}
+
+#[cfg(test)]
+mod channel_decoration_tests {
+   use std::{fs, time::SystemTime};
+
+   use rquickjs::{Context, Function, Runtime};
+
+   use super::{
+      Desktop, DesktopMember, Place, Side, evaluate_decorations_in_ctx, store,
+      visible_channel_account,
+   };
+
+   #[test]
+   fn only_opted_in_native_channel_rows_receive_visibility() {
+      let runtime = Runtime::new().unwrap();
+      Context::full(&runtime).unwrap().with(|ctx| {
+         assert!(ctx.store_userdata(Desktop::default()).is_ok());
+         let render = ctx.eval::<Function<'_>, _>(
+            r#"({ channelId, userId, visible, currentUserId }) =>
+               [channelId ?? userId, visible === true ? currentUserId : "refresh"].join(":")"#,
+         ).unwrap();
+         let registry = ctx.userdata::<Desktop<'_>>().unwrap();
+         for (id, place, observe_visible) in [
+            (1, Place::Channels, true),
+            (2, Place::Channels, false),
+            (3, Place::Members, true),
+         ] {
+            registry.decorations(place).borrow_mut().push(DesktopMember {
+               id,
+               plugin: "fixture".to_owned(),
+               priority: 1,
+               render: render.clone(),
+               side: Side::End,
+               observe_visible,
+            });
+         }
+         drop(registry);
+         let refreshed = evaluate_decorations_in_ctx(&ctx, Place::Channels, 42, None);
+         let drawn = evaluate_decorations_in_ctx(&ctx, Place::Channels, 42, Some(99));
+         let members = evaluate_decorations_in_ctx(&ctx, Place::Members, 42, Some(99));
+         assert_eq!(refreshed[0].text, "42:refresh");
+         assert_eq!(drawn[0].text, "42:99");
+         assert_eq!(drawn[1].text, "42:refresh");
+         assert_eq!(members[0].text, "42:refresh");
+      });
+   }
+
+   #[test]
+   fn queued_rows_require_the_same_foreground_session_revision() {
+      assert_eq!(visible_channel_account(None, || panic!("manual refresh")), None);
+      let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+      let root = std::env::temp_dir().join(format!("sunbird-row-{}-{nonce}", std::process::id()));
+      fs::create_dir(&root).unwrap();
+      let file = root.join("session.json");
+      let read = || store::session_selection(&root);
+      fs::write(&file, r#"{"user_id":"99"}"#).unwrap();
+      let source = read().unwrap();
+      assert_eq!(visible_channel_account(Some(&source), read), Some(99));
+      fs::write(&file, r#"{"user_id":"111"}"#).unwrap();
+      assert_eq!(visible_channel_account(Some(&source), read), None);
+      fs::write(&file, r#"{"user_id":"99","revision":2}"#).unwrap();
+      assert_eq!(visible_channel_account(Some(&source), read), None);
+      fs::remove_file(file).unwrap();
+      assert_eq!(visible_channel_account(Some(&source), read), None);
+      fs::remove_dir(root).unwrap();
+   }
 }
 
 #[cfg(test)]
@@ -554,6 +623,7 @@ fn evaluate_decorations_in_ctx<'js>(
    ctx: &Ctx<'js>,
    place: Place,
    user_id: u64,
+   visible_account: Option<u64>,
 ) -> Vec<RenderedAccessory> {
    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
       return Vec::new();
@@ -569,6 +639,12 @@ fn evaluate_decorations_in_ctx<'js>(
          return out;
       };
       let _ = arg.set(key, user_id.to_string());
+      if place == Place::Channels && decoration.observe_visible
+         && let Some(account) = visible_account
+         && (arg.set("currentUserId", account.to_string()).is_err() || arg.set("visible", true).is_err())
+      {
+         return out;
+      }
       match decoration
          .render
          .call::<_, Value<'_>>((arg,))
@@ -591,9 +667,38 @@ fn evaluate_decorations_in_ctx<'js>(
    out
 }
 
-/// Evaluates every decoration registered for `place` with `user_id`.
-pub fn render_decorations(engine: &Engine, place: Place, user_id: u64) -> Vec<RenderedAccessory> {
-   engine.with(|ctx| evaluate_decorations_in_ctx(&ctx, place, user_id))
+fn visible_channel_context_supported() -> bool {
+   cfg!(all(windows, target_arch = "x86_64")) && crate::channels::label_ready()
+}
+
+/// Desktop's foreground user comes from the same session selection. Its file version
+/// distinguishes a switch away and back to the same account while the render was queued.
+pub(crate) fn visible_channel_session() -> Option<SessionSelection> {
+   if !visible_channel_context_supported() {
+      return None;
+   }
+   store::session_selection(&phoenix_runtime::state()?.files_dir())
+}
+
+fn visible_channel_account(
+   source: Option<&SessionSelection>,
+   current: impl FnOnce() -> Option<SessionSelection>,
+) -> Option<u64> {
+   let source = source?;
+   (current().as_ref() == Some(source)).then_some(source.account)
+}
+
+/// Only a native row lookup may provide `source`, including on the worker path.
+pub(crate) fn render_decorations(
+   engine: &Engine,
+   place: Place,
+   user_id: u64,
+   source: Option<&SessionSelection>,
+) -> Vec<RenderedAccessory> {
+   engine.with(|ctx| {
+      let account = visible_channel_account(source, visible_channel_session);
+      evaluate_decorations_in_ctx(&ctx, place, user_id, account)
+   })
 }
 
 /// Calls every `addServerTooltip` render with `guild_id`: each returns one
@@ -671,6 +776,7 @@ fn add_server_tooltip<'js>(
          priority,
          render,
          side: Side::Start,
+         observe_visible: false,
       });
       list.len()
    };
@@ -735,7 +841,9 @@ fn add_decoration<'js>(
    };
    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
    let decorations = place.decorations();
-   let count = {
+   let observe_visible = place == Place::Channels && visible_channel_context_supported()
+      && options.get::<_, Option<bool>>("observeVisible")?.unwrap_or_default();
+   let (count, has_observers) = {
       let registry = ctx
          .userdata::<Desktop<'js>>()
          .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
@@ -746,10 +854,11 @@ fn add_decoration<'js>(
          priority,
          render,
          side,
+         observe_visible,
       });
-      list.len()
+      (list.len(), list.iter().any(|entry| entry.observe_visible))
    };
-   decorations.set_active_count(count);
+   decorations.set_active_count(count, has_observers);
    decorations.clear_cache();
    place.redraw();
 
@@ -757,7 +866,7 @@ fn add_decoration<'js>(
       if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
          let mut list = registry.decorations(place).borrow_mut();
          list.retain(|entry| entry.id != id);
-         decorations.set_active_count(list.len());
+         decorations.set_active_count(list.len(), list.iter().any(|entry| entry.observe_visible));
          decorations.clear_cache();
          place.redraw();
       }
@@ -766,8 +875,14 @@ fn add_decoration<'js>(
       "update",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, user_id: Opt<Option<String>>| {
          if let Some(uid) = user_id.0.flatten().and_then(|s| s.parse::<u64>().ok()) {
-            let items = evaluate_decorations_in_ctx(&ctx, place, uid);
-            decorations.set_rendered(uid, items);
+            if decorations.observes_visible_channels() {
+               // Do not replace a confirmed row with a synthetic render or treat
+               // an arbitrary ID as visible. Let the list request it if still drawn.
+               decorations.redecorate(Some(uid));
+            } else {
+               let items = evaluate_decorations_in_ctx(&ctx, place, uid, None);
+               decorations.set_rendered(uid, items);
+            }
          } else {
             decorations.clear_cache();
             place.redraw();
@@ -3794,6 +3909,9 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
    )?;
 
    ui.set("supportsChannelLabel", crate::channels::label_ready())?;
+   if visible_channel_context_supported() {
+      ui.set("supportsVisibleChannelDecorationContext", true)?;
+   }
    for place in [Place::Members, Place::Headers, Place::Channels] {
       let owner = plugin.to_owned();
       ui.set(

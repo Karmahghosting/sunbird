@@ -22,7 +22,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::Decoration;
+use phoenix_runtime::{Decoration, store::SessionSelection};
 use phoenix_sigs::locate::{
    Frame,
    rows::{
@@ -58,7 +58,7 @@ type NameChildFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -
 
 #[derive(PartialEq, Eq)]
 enum CacheEntry {
-   Pending,
+   Pending(Option<SessionSelection>),
    /// What JS plugins drew, shown while the worker asks wasm decorators.
    Partial(Vec<RenderedAccessory>),
    Ready(Vec<RenderedAccessory>),
@@ -138,6 +138,7 @@ impl Place {
 pub struct Decorations {
    place:  Place,
    active: AtomicUsize,
+   visible_observers: AtomicBool,
    cache:  LazyLock<RwLock<BoundedCache<CacheEntry>>>,
    worker: OnceLock<mpsc::Sender<u64>>,
    /// Whether renders took too long to run inline.
@@ -153,6 +154,7 @@ impl Decorations {
       Self {
          place,
          active: AtomicUsize::new(0),
+         visible_observers: AtomicBool::new(false),
          cache: LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES))),
          worker: OnceLock::new(),
          slow: AtomicBool::new(false),
@@ -186,7 +188,12 @@ impl Decorations {
       self.place.redraw();
    }
 
-   pub fn set_active_count(&'static self, count: usize) {
+   pub fn observes_visible_channels(&self) -> bool {
+      self.place == Place::Channels && self.visible_observers.load(Ordering::Acquire)
+   }
+
+   pub fn set_active_count(&'static self, count: usize, visible_observers: bool) {
+      self.visible_observers.store(visible_observers, Ordering::Release);
       self.active.store(count, Ordering::Release);
       if count > 0 {
          self.ensure_worker();
@@ -248,13 +255,13 @@ impl Decorations {
                      if !self.active() {
                         break;
                      }
-                     let Some((revision, partial)) = self.cache.read().ok().and_then(|map| {
-                        let partial = match map.get(uid)? {
-                           CacheEntry::Pending => false,
-                           CacheEntry::Partial(_) => true,
+                     let Some((revision, partial, source)) = self.cache.read().ok().and_then(|map| {
+                        let (partial, source) = match map.get(uid)? {
+                           CacheEntry::Pending(scope) => (false, scope.clone()),
+                           CacheEntry::Partial(_) => (true, None),
                            CacheEntry::Ready(_) => return None,
                         };
-                        Some((map.revision(uid)?, partial))
+                        Some((map.revision(uid)?, partial, source))
                      }) else {
                         continue;
                      };
@@ -262,7 +269,7 @@ impl Decorations {
                         Vec::new()
                      } else {
                         phoenix_runtime::engine().map_or_default(|engine| {
-                           crate::js::ui::render_decorations(&engine, self.place, uid)
+                           crate::js::ui::render_decorations(&engine, self.place, uid, source.as_ref())
                         })
                      };
                      for &(decoration, side) in self.place.wasm() {
@@ -313,11 +320,17 @@ impl Decorations {
             _ => None,
          };
       }
+      // Only a native channel lookup supplies a session. An explicit JS update never does.
+      let source = if self.observes_visible_channels() {
+         crate::js::ui::visible_channel_session()
+      } else {
+         None
+      };
       let queue = self.cache.write().is_ok_and(|mut map| {
          if map.contains_key(user_id) {
             return false;
          }
-         map.insert(user_id, CacheEntry::Pending);
+         map.insert(user_id, CacheEntry::Pending(source.clone()));
          true
       });
       if !queue {
@@ -325,7 +338,7 @@ impl Decorations {
       }
       let mut items = if self.active.load(Ordering::Relaxed) > 0 {
          let Some(items) = render_now(&self.slow, |engine| {
-            crate::js::ui::render_decorations(engine, self.place, user_id)
+            crate::js::ui::render_decorations(engine, self.place, user_id, source.as_ref())
          }) else {
             let _ = self.ensure_worker().send(user_id);
             return None;

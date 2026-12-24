@@ -2035,6 +2035,9 @@ declare namespace Phoenix {
     }): Remover;
     /// True when a channel decoration may supply a temporary plain-text label.
     readonly supportsChannelLabel?: boolean;
+    /// Windows x64 can verify native channel row requests for the foreground account.
+    /// A manual decoration update never provides a visibility witness.
+    readonly supportsVisibleChannelDecorationContext?: boolean;
     /// Text or icons before a channel's name in the channel list, drawn on Desktop Phoenix on
     /// Windows and doing nothing elsewhere. It runs once per channel, and the result is kept
     /// until `update(channelId)`.
@@ -2046,7 +2049,10 @@ declare namespace Phoenix {
       /// With supportsChannelLabel, "label" draws the first nonempty plain-text
       /// result in priority order in place of the channel name, in the list only.
       side?: "start" | "leading" | "end" | "label";
-      render(ctx: { channelId: string }): Rendered;
+      /// Opt in only while collecting displayed rows. Only a verified native row render
+      /// receives both visible and currentUserId. A cached result is not a new render.
+      observeVisible?: boolean;
+      render(ctx: { channelId: string; visible?: true; currentUserId?: string }): Rendered;
     }): Remover;
     /// Icons right after the author's name in message headers. Absent on runtimes from before it.
     /// Only `icons` are drawn, except on Desktop Phoenix for Windows and x86-64 Linux, which draw

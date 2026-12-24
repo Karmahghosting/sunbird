@@ -27,6 +27,10 @@
 //! The emoji test is `js::sidecar_read::artifact_fixture::guild_emoji_does_not_confirm_after_channel_change`.
 //! The sticker test is `js::sidecar_read::artifact_fixture::guild_sticker_does_not_confirm_after_lease_expiry`.
 //! The GIF test is `js::sidecar_read::artifact_fixture::gif_favorites_are_versioned_and_bound_to_the_active_account`.
+//! To exercise the same public GIF APIs on the loaded JS bundle, run
+//! `js::sidecar_read::artifact_fixture::built_coordinator_round_trips_scoped_gif_favorites`
+//! in a fresh process and empty fixture root with `MIDNIGHTCORD_SDK_E2E_COORDINATOR` set.
+//! This checks the bindings the coordinator receives, without opening the picker or contacting Teams.
 
 use std::{
    env, fs,
@@ -97,6 +101,13 @@ struct ProfileFixture {
    transport: SessionId,
    writes: Mutex<Vec<(u64, Value, Arc<Choice>)>>,
    place: Mutex<Option<GuildPlace>>,
+   pause_gif_read: Mutex<Option<Arc<PendingGifRead>>>,
+}
+
+#[derive(Default)]
+struct PendingGifRead {
+   captured: Choice,
+   release: Choice,
 }
 
 impl ProfileFixture {
@@ -146,6 +157,11 @@ impl Platform for Recorder {
       Err(DiscordError::NoSession)
    }
 
+   fn foreground_user(&self) -> Option<u64> {
+      self.profile.as_ref()?;
+      crate::store::session_account(&crate::state()?.files_dir())
+   }
+
    fn discord_foreground_session(&self, account: u64) -> Option<ForegroundSession> {
       let profile = self.profile.as_ref()?;
       let selection = crate::store::session_selection(&crate::state()?.files_dir())?;
@@ -159,11 +175,22 @@ impl Platform for Recorder {
       {
          return Err(DiscordError::NoSession);
       }
-      let writes = lock(&fixture.writes);
-      // Versions.data_version followed by the last favorite_gifs section.
-      let mut snapshot = vec![10, 2, 24, 5 + u8::try_from(writes.len()).unwrap()];
-      if let Some((_, body, _)) = writes.last() {
-         snapshot.extend(STANDARD.decode(body["settings"].as_str().unwrap()).unwrap());
+      let snapshot = {
+         let writes = lock(&fixture.writes);
+         let mut own = writes.iter().filter(|(owner, _, _)| *owner == scope.selection.account);
+         // Versions.data_version followed by this account's last favorite_gifs section.
+         let mut bytes = vec![10, 2, 24, 5 + u8::try_from(own.clone().count()).unwrap()];
+         if let Some((_, body, _)) = own.next_back() {
+            bytes.extend(STANDARD.decode(body["settings"].as_str().unwrap()).unwrap());
+         }
+         bytes
+      };
+      // Intentionally return the captured response after a switch. The public
+      // binding must reject the late result even when the transport succeeds.
+      let pending = lock(&fixture.pause_gif_read).take();
+      if let Some(pending) = pending {
+         pending.captured.answer(true);
+         assert!(pending.release.wait(Duration::from_secs(8)), "GIF read was not released");
       }
       Ok(Response {
          status: 200,
@@ -487,7 +514,52 @@ fn scoped_profile_patch_revokes_old_account() {
 fn gif_favorites_are_versioned_and_bound_to_the_active_account() {
    let root = isolated_root();
    let recorder = start_profile_fixture(&root, None);
-   let writes = &recorder.profile.as_ref().unwrap().writes;
+   verify_gif_favorites(&root, recorder);
+}
+
+#[test]
+#[ignore = "requires an isolated test process and the built Midnightcord coordinator"]
+fn built_coordinator_round_trips_scoped_gif_favorites() {
+   let root = isolated_root();
+   let path = present("MIDNIGHTCORD_SDK_E2E_COORDINATOR");
+   let coordinator = path.file_stem().and_then(|stem| stem.to_str()).unwrap();
+   let source = fs::read_to_string(&path).unwrap();
+   let sha = crate::repos::sha256(source.as_bytes());
+   let recorder = start_profile_with_coordinator(&root, None, coordinator, source);
+   assert_eq!(crate::code_sha256(coordinator).as_deref(), Some(sha.as_str()));
+   verify_gif_favorites(&root, recorder);
+   eprintln!("Verified loaded coordinator {sha}, scoped GIF writes, readback and account-switch revocation");
+}
+
+fn start_gif_read(account: &str) {
+   js::<()>(&format!(r#"(() => {{
+      fixture.gifRead = '';
+      fixture.gifRejected = false;
+      fixture.phoenix.discord.favoriteGifsForAccount('{account}').then(
+         value => {{ fixture.gifRead = JSON.stringify(value); }},
+         () => {{ fixture.gifRejected = true; }}
+      );
+   }})()"#));
+}
+
+fn finish_gif_read() -> Option<Value> {
+   wait(|| js::<bool>("fixture.gifRejected || fixture.gifRead !== ''"));
+   let result = js::<String>("fixture.gifRead");
+   if js::<bool>("fixture.gifRejected") {
+      assert!(result.is_empty());
+      return None;
+   }
+   Some(serde_json::from_str(&result).unwrap())
+}
+
+fn verify_gif_favorites(root: &Path, recorder: &Recorder) {
+   let profile = recorder.profile.as_ref().unwrap();
+   let writes = &profile.writes;
+   assert_eq!(js::<String>("fixture.phoenix.discord.foregroundUser()"), ACCOUNT);
+   start_gif_read(OTHER_ACCOUNT);
+   assert_eq!(finish_gif_read(), None);
+   start_gif_read(ACCOUNT);
+   assert_eq!(finish_gif_read(), Some(json!([])));
    let run = |account: &str, name: &str, batch: bool| js::<()>(&format!(r#"(() => {{
       fixture.result = '';
       fixture.error = '';
@@ -514,6 +586,11 @@ fn gif_favorites_are_versioned_and_bound_to_the_active_account() {
    }
    wait(|| !js::<String>("fixture.result").is_empty());
    assert_eq!(js::<String>("fixture.result"), r#"["added","already-present","unsupported"]"#);
+   let first = json!({
+      "url":"https://tenor.com/view/first", "src":"https://media.tenor.com/first.gif", "width":320, "height":180
+   });
+   start_gif_read(ACCOUNT);
+   assert_eq!(finish_gif_read(), Some(json!([first])));
    run(ACCOUNT, "first", false);
    wait(|| !js::<String>("fixture.result").is_empty());
    assert_eq!(js::<String>("fixture.result"), r#""already-present""#);
@@ -526,20 +603,49 @@ fn gif_favorites_are_versioned_and_bound_to_the_active_account() {
    wait(|| !js::<String>("fixture.error").is_empty());
    assert!(js::<String>("fixture.result").is_empty());
 
+   // The synthetic server already committed the cancelled request. Reading
+   // it back must reveal both entries in picker order, without a second add.
+   start_gif_read(ACCOUNT);
+   assert_eq!(finish_gif_read(), Some(json!([first, {
+      "url":"https://tenor.com/view/second", "src":"https://media.tenor.com/second.gif", "width":320, "height":180
+   }])));
+   assert_eq!(lock(writes).len(), 2);
+
+   let pending = Arc::new(PendingGifRead::default());
+   *lock(&profile.pause_gif_read) = Some(Arc::clone(&pending));
+   start_gif_read(ACCOUNT);
+   assert!(pending.captured.wait(Duration::from_secs(8)), "GIF read did not reach the fixture");
+   let session = root.join("session.json");
+   fs::write(&session, json!({"user_id":OTHER_ACCOUNT}).to_string()).unwrap();
+   pending.release.answer(true);
+   assert_eq!(finish_gif_read(), None);
+   assert_eq!(js::<String>("fixture.phoenix.discord.foregroundUser()"), OTHER_ACCOUNT);
+   start_gif_read(ACCOUNT);
+   assert_eq!(finish_gif_read(), None);
+   start_gif_read(OTHER_ACCOUNT);
+   assert_eq!(finish_gif_read(), Some(json!([])));
+   fs::write(&session, json!({"user_id":ACCOUNT}).to_string()).unwrap();
+
    run(ACCOUNT, "third", false);
    wait(|| lock(writes).len() == 3);
    assert_eq!(lock(writes)[2].1["required_data_version"], 7);
-   fs::write(root.join("session.json"), json!({"user_id":OTHER_ACCOUNT}).to_string()).unwrap();
+   fs::write(&session, json!({"user_id":OTHER_ACCOUNT}).to_string()).unwrap();
    lock(writes)[2].2.answer(true);
    wait(|| !js::<String>("fixture.error").is_empty());
    assert!(js::<String>("fixture.result").is_empty());
 }
 
 fn start_profile_fixture(root: &Path, place: Option<GuildPlace>) -> &'static Recorder {
+   start_profile_with_coordinator(root, place, COORDINATOR, "// @permissions discord-read discord-write\nvoid phoenix;".to_owned())
+}
+
+fn start_profile_with_coordinator(
+   root: &Path, place: Option<GuildPlace>, coordinator: &str, source: String,
+) -> &'static Recorder {
    let home = root.join("fixture-state");
    fs::create_dir(&home).unwrap();
    fs::write(root.join("session.json"), json!({"user_id":ACCOUNT}).to_string()).unwrap();
-   fs::write(home.join("plugins.json"), json!({"enabled":[COORDINATOR]}).to_string()).unwrap();
+   fs::write(home.join("plugins.json"), json!({"enabled":[coordinator]}).to_string()).unwrap();
 
    // Seed an opaque in-memory transport ID without dispatching a request.
    const OFFLINE_MARKER: &str = "synthetic-offline-profile-fixture";
@@ -548,17 +654,20 @@ fn start_profile_fixture(root: &Path, place: Option<GuildPlace>) -> &'static Rec
    ], &[]);
    let transport = discord::held_session_id(&|marker| marker == OFFLINE_MARKER).unwrap();
    let recorder = Box::leak(Box::new(Recorder {
-      coordinator: COORDINATOR.to_owned(),
+      coordinator: coordinator.to_owned(),
       prompts: Mutex::default(), volumes: Mutex::default(),
-      profile: Some(ProfileFixture { transport, writes: Mutex::default(), place: Mutex::new(place) }),
+      profile: Some(ProfileFixture {
+         transport, writes: Mutex::default(), place: Mutex::new(place), pause_gif_read: Mutex::default(),
+      }),
    }));
    let image = crate::target().unwrap();
    let registry = Box::leak(Box::new(GatewayRegistry::default()));
    let started = crate::start_hooked(recorder, image, registry, home, vec![Plugin {
-      name: COORDINATOR.to_owned(),
-      code: Code::Js("// @permissions discord-read discord-write\nvoid phoenix;".to_owned()),
+      name: coordinator.to_owned(),
+      code: Code::Js(source),
    }]).unwrap();
-   assert!(started.plugins.iter().any(|name| name == COORDINATOR));
+   assert!(started.plugins.iter().any(|name| name == coordinator));
+   assert!(crate::plugins().iter().any(|plugin| plugin.name == coordinator && matches!(plugin.state, PluginState::On)));
    recorder
 }
 

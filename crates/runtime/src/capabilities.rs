@@ -71,6 +71,7 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::SaveAvatars
          | Tweak::CollapseChannels
          | Tweak::FolderColumn
+         | Tweak::FolderColumnAnimation
          | Tweak::ExpandProfileRoles
          | Tweak::StayAfterForward
          | Tweak::NoF1

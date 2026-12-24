@@ -49,6 +49,7 @@ pub enum Hold {
    StreamQuality,
    CollapsedChannels,
    FolderColumn,
+   FolderColumnAnimation,
    ExpandRoles,
    StayAfterForward,
    OpenUnloadedUsers,
@@ -87,6 +88,7 @@ impl Hold {
          Self::StreamQuality => "stream quality",
          Self::CollapsedChannels => "channel sidebar",
          Self::FolderColumn => "server folder column",
+         Self::FolderColumnAnimation => "server folder column animation",
          Self::ExpandRoles => "profile roles",
          Self::StayAfterForward => "forwarding",
          Self::OpenUnloadedUsers => "user links",
@@ -145,7 +147,7 @@ fn note(owner: &str, hold: Hold, taken: bool) {
 pub fn take(owner: &str, hold: Hold) -> Option<u64> {
    let taken = match hold {
       Hold::CollapsedChannels => sidebar::collapse(true),
-      Hold::FolderColumn => crate::folder_column::ready(),
+      Hold::FolderColumn | Hold::FolderColumnAnimation => crate::folder_column::ready(),
       Hold::ExpandRoles => roles::acquire(),
       Hold::StayAfterForward => forward::acquire(),
       Hold::OpenUnloadedUsers => user_link::acquire(),
@@ -245,6 +247,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          Hold::AvatarViewer
          | Hold::FavoriteMedia
          | Hold::FolderColumn
+         | Hold::FolderColumnAnimation
          | Hold::NoMessageFade
          | Hold::NativeTitlebar
          | Hold::CtrlEnterSend
@@ -288,7 +291,10 @@ fn apply(held: &[Held]) {
       if let Hold::SoundVolume(percent) = entry.hold { Some(percent) } else { None }
    }));
    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
-   crate::folder_column::enable(held.iter().any(|entry| entry.hold == Hold::FolderColumn));
+   crate::folder_column::enable(
+      held.iter().any(|entry| entry.hold == Hold::FolderColumn),
+      held.iter().any(|entry| entry.hold == Hold::FolderColumnAnimation),
+   );
    #[cfg(x86_desktop)]
    crate::favorite_media::enable(held.iter().any(|entry| entry.hold == Hold::FavoriteMedia));
    #[cfg(target_os = "linux")]

@@ -1411,6 +1411,7 @@ impl Platform for Desktop {
          Tweak::FavoriteMedia => Hold::FavoriteMedia,
          Tweak::CollapseChannels => Hold::CollapsedChannels,
          Tweak::FolderColumn => Hold::FolderColumn,
+         Tweak::FolderColumnAnimation => Hold::FolderColumnAnimation,
          Tweak::ExpandProfileRoles => Hold::ExpandRoles,
          Tweak::StayAfterForward => Hold::StayAfterForward,
          Tweak::OpenUnloadedUsers => Hold::OpenUnloadedUsers,

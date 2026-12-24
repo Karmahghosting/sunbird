@@ -14,11 +14,16 @@
 //! rail, so the published column gives the column back to them, all but the
 //! calls that add the rail back for the sidebar's edge.
 //!
-//! A folder also opens and closes at once while the tweak is held: the
+//! A folder's own drawer opens and closes at once while the tweak is held: the
 //! folder drawer's open transition reads as already settled, so neither the
 //! rail's tile nor the column's servers slide. In the rail, where an open
 //! folder's servers are hidden, its server area is sized as a closed one's,
 //! since Discord keeps one gap of it even with no servers.
+//!
+//! The separate `folder-column-animation` tweak slides the whole column
+//! into view without changing individual folders' transitions.
+
+mod slide;
 
 #[cfg(arm64_desktop)] use std::sync::atomic::AtomicUsize;
 use std::{
@@ -89,6 +94,11 @@ const PAD_PX: f32 = 12.0;
 /// `AlignItems::Center`.
 const ALIGN_CENTER: u8 = 4;
 const OVERFLOW_SCROLL: u8 = 3;
+const OVERFLOW_HIDDEN: u8 = 2;
+static ANIMATE: AtomicBool = AtomicBool::new(false);
+thread_local! {
+   static SLIDE: Cell<slide::Slide> = Cell::default();
+}
 /// How long the column asks for frames after its folders change, so the
 /// drawer's 150 ms open transitions run to the end.
 const SETTLE_MS: u64 = 600;
@@ -377,10 +387,13 @@ pub fn shown() -> bool {
 }
 
 /// Turns the column on or off as the holds say.
-pub fn enable(on: bool) {
+pub fn enable(on: bool, animate: bool) {
+   let changed = ANIMATE.swap(on && animate, Ordering::AcqRel) != (on && animate);
    if HELD.swap(on, Ordering::AcqRel) != on {
       // The list measured each open folder with or without its servers.
       crate::server_list::remeasure();
+      crate::accessories::invalidate_discord_windows();
+   } else if changed {
       crate::accessories::invalidate_discord_windows();
    }
 }
@@ -521,13 +534,16 @@ pub fn wrap(
    } else {
       Vec::new()
    };
-   let width = build(out, rail, &open, &draw).unwrap_or(0.0);
+   let mut slide = SLIDE.get();
+   let fraction = slide.sample(gpui::now_ms(), !open.is_empty(), ANIMATE.load(Ordering::Acquire));
+   SLIDE.set(slide);
+   let width = build(out, rail, &open, &draw, fraction).unwrap_or(0.0);
    let bits = if width > 0.0 { width.to_bits() } else { 0 };
    if SHOWN.swap(bits, Ordering::AcqRel) != bits {
       // The workspace boxed the rail for the last frame's column.
       crate::accessories::invalidate_discord_windows();
    }
-   settle(&open, window, cx);
+   settle(&open, window, cx, fraction > 0.0);
 }
 
 /// Keeps frames coming for [`SETTLE_MS`] after the column's folders change.
@@ -535,7 +551,7 @@ pub fn wrap(
 /// first frame in the column until an input redrew the window. A forced
 /// redraw rebuilds every view, so the column's render asks for one while it
 /// settles (at most every 100 ms), and for an animation frame too.
-fn settle(open: &[usize], window: *mut c_void, cx: *mut c_void) {
+fn settle(open: &[usize], window: *mut c_void, cx: *mut c_void, visible: bool) {
    let now = gpui::now_ms();
    let drawn = open.iter().fold(open.len() as u64, |hash, &index| {
       hash.rotate_left(13) ^ (index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -543,7 +559,7 @@ fn settle(open: &[usize], window: *mut c_void, cx: *mut c_void) {
    if DRAWN.swap(drawn, Ordering::AcqRel) != drawn {
       DRAWN_AT.store(now, Ordering::Release);
    }
-   if open.is_empty() || now.saturating_sub(DRAWN_AT.load(Ordering::Acquire)) > SETTLE_MS {
+   if (open.is_empty() && !visible) || now.saturating_sub(DRAWN_AT.load(Ordering::Acquire)) > SETTLE_MS {
       return;
    }
    let app = if cx.is_null() {
@@ -565,8 +581,9 @@ fn build(
    rail: *mut u8,
    open: &[usize],
    draw: &impl Fn(*mut RawAnyElement, usize) -> bool,
+   fraction: f32,
 ) -> Option<f32> {
-   if open.is_empty() || out.is_null() || rail.is_null() {
+   if fraction <= 0.0 || out.is_null() || rail.is_null() {
       return None;
    }
    let size = gpui::layout()?.div.size;
@@ -625,9 +642,15 @@ fn build(
          let _ = push_any(&mut column, &mut element);
       }
    }
+   // Keep the tiles full-sized and clip their container. On close the
+   // empty column contracts without redrawing a now-invalid folder index.
+   let visible_width = px * fraction;
    let mut row = gpui::flex(gpui::raw_div()?)?;
    style_div(&mut row, |s| {
-      s.length(s.at.size[0], gpui_px(px * 2.0));
+      s.length(s.at.size[0], gpui_px(px + visible_width));
+      if fraction < 1.0 {
+         s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+      }
       if let Some(height) = height {
          s.length(s.at.size[1], height);
       }
@@ -636,7 +659,7 @@ fn build(
    // SAFETY: the row is a `Div` of the same `size` bytes, which takes the
    // rail's place in the render's return slot.
    unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out, size) };
-   Some(px)
+   Some(visible_width)
 }
 
 /// Widens the box `style` lays a view out in by the column.

@@ -161,6 +161,8 @@ pub enum Tweak {
    CollapseChannels,
    /// Open server folders show in a column beside the server rail.
    FolderColumn,
+   /// Animate the width of the server folder column as it opens and closes.
+   FolderColumnAnimation,
    /// Keeps the profile popout's role list drawn whole.
    ExpandProfileRoles,
    StayAfterForward,
@@ -232,6 +234,7 @@ impl FromStr for Tweak {
          "favorite-media" => Self::FavoriteMedia,
          "collapse-channels" => Self::CollapseChannels,
          "folder-column" => Self::FolderColumn,
+         "folder-column-animation" => Self::FolderColumnAnimation,
          "expand-profile-roles" => Self::ExpandProfileRoles,
          "stay-after-forward" => Self::StayAfterForward,
          "no-f1" => Self::NoF1,

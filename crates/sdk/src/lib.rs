@@ -145,6 +145,8 @@ names! {
       /// Open server folders show in a column beside the server rail, each under its own
       /// tile, and the rail keeps only the tiles. Desktop only.
       FolderColumn = "folder-column",
+      /// Animate the folder column while held together with FolderColumn. Desktop only.
+      FolderColumnAnimation = "folder-column-animation",
       /// Profile popouts draw every role in their list, not just the ones that fit.
       ExpandProfileRoles = "expand-profile-roles",
       /// Forwarding to one destination keeps the current channel open.

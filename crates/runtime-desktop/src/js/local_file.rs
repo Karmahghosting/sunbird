@@ -1,5 +1,7 @@
 //! Windows file dialogs whose bytes belong to one plugin and foreground account.
 
+mod official_player;
+
 use std::{
    ffi::{OsStr, OsString, c_void},
    fs::{File, Metadata, OpenOptions, symlink_metadata},
@@ -95,6 +97,7 @@ pub(super) fn live_scope(scope: &LocalFileScope) -> bool {
 }
 
 pub(super) fn bind<'js>(ctx: &Ctx<'js>, ui: &Object<'js>, plugin: &str) -> rquickjs::Result<()> {
+   official_player::bind(ctx, ui, plugin)?;
    let Some(grant) = granted(ctx, plugin) else {
       return Ok(());
    };

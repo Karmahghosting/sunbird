@@ -8,6 +8,12 @@
 !.rustfmt.toml
 !.tombi.toml
 !AGENTS.md
+!tools/
+!tools/official-player/
+!tools/official-player/Program.cs
+!tools/official-player/PolicyTests.cs
+!tools/official-player/build.ps1
+!tools/official-player/README.md
 !Cargo.lock
 !Cargo.toml
 !CONTRIBUTING.md

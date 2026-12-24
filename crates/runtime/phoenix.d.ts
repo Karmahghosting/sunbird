@@ -1992,6 +1992,8 @@ declare namespace Phoenix {
   /// land a moment after the screen they belong to. Everything goes away when the plugin is
   /// turned off.
   interface Ui {
+    /** Optional account-scoped WebView2 player. Resolves on exit, never receives a URL. */
+    openOfficialPlayer?(expectedAccount: string, provider: "youtube" | "tidal-track" | "tidal-album", id: string, startSeconds: number): Promise<boolean>;
     /// States of installed WASM companions that declare this coordinator and match its digest pins.
     /// Only available on the supported Windows x64 build and in the current foreground account.
     companionPluginStates?(): Readonly<Record<string, "enabled" | "disabled" | "unsupported" | "failed">>;

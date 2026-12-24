@@ -72,6 +72,7 @@ pub(super) fn add<'js>(
    })?)?;
    let owner = plugin.to_owned();
    let permissions = Arc::clone(permissions);
+   api.set("supportsNewGuildMobilePush", true)?;
    api.set(
       "applyNewGuildNotificationsForForeground",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, expected: String, guild: String, joined_at: String, preferences: Value<'js>| {

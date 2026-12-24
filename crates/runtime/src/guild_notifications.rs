@@ -46,6 +46,18 @@ fn highlight_level<S: Serializer>(suppress: &Option<bool>, serializer: S) -> Res
    }
 }
 
+#[expect(
+   clippy::ref_option,
+   clippy::trivially_copy_pass_by_ref,
+   reason = "Serde calls serialize_with using the field reference"
+)]
+fn mobile_push<S: Serializer>(mute: &Option<bool>, serializer: S) -> Result<S::Ok, S::Error> {
+   match mute {
+      Some(mute) => serializer.serialize_bool(!*mute),
+      None => serializer.serialize_none(),
+   }
+}
+
 fn supplied<'de, D: Deserializer<'de>, T: Deserialize<'de>>(value: D) -> Result<Option<T>, D::Error> {
    T::deserialize(value).map(Some)
 }
@@ -72,6 +84,12 @@ struct Preferences {
       serialize_with = "message_level",
    )]
    message_notifications: Option<MessageNotifications>,
+   #[serde(
+      rename(deserialize = "muteMobilePush", serialize = "mobile_push"),
+      default, deserialize_with = "supplied", skip_serializing_if = "Option::is_none",
+      serialize_with = "mobile_push",
+   )]
+   mute_mobile_push: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -233,6 +251,8 @@ mod tests {
       }));
       let default = request(r#"{"suppressHighlights":false}"#).unwrap();
       assert_eq!(default.body(), br#"{"notify_highlights":0}"#);
+      assert_eq!(request(r#"{"muteMobilePush":true}"#).unwrap().body(), br#"{"mobile_push":false}"#);
+      assert_eq!(request(r#"{"muteMobilePush":false}"#).unwrap().body(), br#"{"mobile_push":true}"#);
    }
 
    #[test]

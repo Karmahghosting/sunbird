@@ -1553,6 +1553,8 @@ declare namespace Phoenix {
     applyNewGuildNotificationsForForeground?(
       expectedAccount: string, guildId: string, joinedAt: string, preferences: NewGuildNotificationPreferences,
     ): Promise<"applied" | "refused" | "unconfirmed">;
+    /// True when `applyNewGuildNotificationsForForeground` accepts `muteMobilePush`.
+    readonly supportsNewGuildMobilePush?: true;
     request(path: string, init?: FetchInit): Promise<FetchResponse>;
     get(path: string, init?: FetchInit): Promise<FetchResponse>;
     delete(path: string, init?: FetchInit): Promise<FetchResponse>;
@@ -1577,6 +1579,8 @@ declare namespace Phoenix {
     suppressHighlights?: boolean;
     /// Omit this to leave the guild's existing/default notification level as it is.
     messageNotifications?: "all" | "mentions" | "none";
+    /// True stops push notifications from this guild on the account's phones.
+    muteMobilePush?: boolean;
   }
 
   interface LocalOptions {

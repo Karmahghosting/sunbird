@@ -351,7 +351,8 @@ fn allow(
 /// Whether a `phoenix.discord.voice` call is still running.
 static BUSY: AtomicBool = AtomicBool::new(false);
 
-/// `phoenix.discord.voice(action)`, Discord's own mute, deafen and leave.
+/// `phoenix.discord.voice(action, channel)`, Discord's own mute, deafen,
+/// leave and join.
 fn voice<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
@@ -359,16 +360,20 @@ fn voice<'js>(
 ) -> rquickjs::Result<Function<'js>> {
    let granted = Arc::clone(permissions);
    let owner = plugin.to_owned();
-   Function::new(ctx.clone(), move |ctx: Ctx<'js>, action: String| {
+   Function::new(ctx.clone(), move |ctx: Ctx<'js>, action: String, channel: Opt<String>| {
       allow(&ctx, &granted, "POST", "voice")?;
-      let action = match action.as_str() {
-         "toggleMute" => crate::VoiceAction::ToggleMute,
-         "toggleDeafen" => crate::VoiceAction::ToggleDeafen,
-         "leave" => crate::VoiceAction::Leave,
+      let action = match (action.as_str(), channel.0) {
+         ("toggleMute", None) => crate::VoiceAction::ToggleMute,
+         ("toggleDeafen", None) => crate::VoiceAction::ToggleDeafen,
+         ("leave", None) => crate::VoiceAction::Leave,
+         ("join", Some(channel)) => match voice_channel(&channel) {
+            Some(channel) => crate::VoiceAction::Join(channel),
+            None => return Err(Exception::throw_type(&ctx, "voice join takes a channel ID")),
+         },
          _ => {
             return Err(Exception::throw_type(
                &ctx,
-               "voice takes toggleMute, toggleDeafen or leave",
+               "voice takes toggleMute, toggleDeafen, leave, or join with a channel ID",
             ));
          },
       };
@@ -388,6 +393,13 @@ fn voice<'js>(
       })
       .inspect_err(|_| BUSY.store(false, Ordering::Release))
    })
+}
+
+fn voice_channel(id: &str) -> Option<std::num::NonZeroU64> {
+   if id.is_empty() || id.len() > 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
+      return None;
+   }
+   id.parse().ok()
 }
 
 /// `phoenix.discord`, Discord's API on the app's own client and session.
@@ -532,5 +544,13 @@ mod tests {
          let foreground: Function<'_> = restricted.get("foregroundUser").unwrap();
          assert!(matches!(foreground.call::<_, Value<'_>>(()), Err(rquickjs::Error::Exception)));
       });
+   }
+
+   #[test]
+   fn voice_join_takes_only_a_channel_snowflake() {
+      assert_eq!(super::voice_channel("1234567890123456789").map(|id| id.get()), Some(1_234_567_890_123_456_789));
+      for id in ["", "0", "-1", "12 34", "1e5", "123456789012345678901", "18446744073709551616"] {
+         assert_eq!(super::voice_channel(id), None, "{id}");
+      }
    }
 }

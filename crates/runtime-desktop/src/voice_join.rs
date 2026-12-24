@@ -29,6 +29,9 @@ static WASM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 static CHANNEL_ARG: AtomicUsize = AtomicUsize::new(1);
 static ORIG_JOINS: [OnceLock<JoinFn>; MAX_SLOTS] = [const { OnceLock::new() }; MAX_SLOTS];
+/// The 2.0 join, `(window, channel, select, flag, cx)`, which plugins call.
+#[cfg(all(windows, x86_desktop))]
+static ENTRY: OnceLock<usize> = OnceLock::new();
 
 /// Hooks the join functions from [`crate::prepare`], before Discord's threads
 /// run.
@@ -49,6 +52,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    }
    CHANNEL_ARG.store(found.channel_arg, Ordering::Relaxed);
+   #[cfg(all(windows, x86_desktop))]
+   if found.channel_arg == 1 && found.joins.len() == 1 {
+      let _ = ENTRY.set(found.joins[0]);
+   }
 
    let mut hooked = 0;
    for (slot, &addr) in found.joins.iter().enumerate() {
@@ -74,6 +81,22 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 
 pub fn ready() -> bool {
    READY.load(Ordering::Acquire)
+}
+
+/// Joins `channel` the way a channel list click does, without opening its
+/// view. Goes through the detour, so join handlers still see it.
+#[cfg(all(windows, x86_desktop))]
+pub fn join(channel: u64) -> Result<(), phoenix_runtime::discord::DiscordError> {
+   type EntryFn = unsafe extern "C" fn(*mut std::ffi::c_void, u64, bool, bool, *mut std::ffi::c_void);
+   let entry = *ENTRY.get().ok_or(phoenix_runtime::discord::DiscordError::NotInBuild {
+      what: "the voice channel join",
+   })?;
+   crate::gpui_actions::with_window(move |window, app| {
+      // SAFETY: the located 2.0 join with the main window's live Window and
+      // App in its overlay render, as its own click listeners pass them.
+      unsafe { std::mem::transmute::<usize, EntryFn>(entry)(window, channel, false, false, app) };
+      Ok(())
+   })
 }
 
 pub fn set_wasm_active(active: bool) {

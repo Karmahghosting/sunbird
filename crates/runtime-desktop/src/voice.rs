@@ -41,6 +41,15 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
 
 /// Runs `action` on Discord's UI thread, as its button would.
 pub fn run(action: VoiceAction) -> Result<(), DiscordError> {
+   if let VoiceAction::Join(channel) = action {
+      #[cfg(all(windows, x86_desktop))]
+      return crate::voice_join::join(channel.get());
+      #[cfg(not(all(windows, x86_desktop)))]
+      {
+         let _ = channel;
+         return Err(DiscordError::NotInBuild { what: "the voice channel join" });
+      }
+   }
    let found = *CONTROLS.get().ok_or(DiscordError::NotInBuild {
       what: "the voice controls",
    })?;
@@ -58,6 +67,7 @@ pub fn run(action: VoiceAction) -> Result<(), DiscordError> {
                let toggle: extern "C" fn(u8, *mut c_void) = std::mem::transmute(entry);
                toggle(SOURCE, app);
             },
+            VoiceAction::Join(_) => {},
             VoiceAction::Leave => {
                let leave: extern "C" fn(*mut c_void, *const u8, usize) =
                   std::mem::transmute(found.leave);

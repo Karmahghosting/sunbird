@@ -95,6 +95,8 @@ pub enum VoiceAction {
    ToggleMute,
    ToggleDeafen,
    Leave,
+   /// Joins this voice channel the way a click on it in the channel list does.
+   Join(std::num::NonZeroU64),
 }
 
 /// Where a wasm plugin's button goes.

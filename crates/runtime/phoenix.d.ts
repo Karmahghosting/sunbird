@@ -1480,6 +1480,9 @@ declare namespace Phoenix {
     /// Toggles mute or deafen, or leaves the voice channel, the way Discord's own buttons do.
     /// Needs `discord-write`. Desktop on x86-64 and macOS only; rejects elsewhere.
     voice(action: "toggleMute" | "toggleDeafen" | "leave"): Promise<void>;
+    /// Joins a voice channel the way a click on it in the channel list does, without opening it.
+    /// Needs `discord-write`. Windows x64 from Discord 2.0 only; rejects elsewhere.
+    voice(action: "join", channelId: string): Promise<void>;
     /// Reads the selected account ID from the foreground session, when known. Returns null
     /// when the platform cannot identify the session. Requires discord-read.
     foregroundUser(): string | null;

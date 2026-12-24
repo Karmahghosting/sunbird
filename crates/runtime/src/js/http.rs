@@ -139,6 +139,7 @@ pub fn start_fetch<'js>(
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod binary {
+   mod strict;
    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
    use rquickjs::{CatchResultExt, Ctx, Function, Object, TypedArray, Value};
@@ -215,6 +216,7 @@ mod binary {
       if !permissions.allows(Permission::Http) {
          return Ok(());
       }
+      strict::add(ctx, owner, api, permissions)?;
       let owner = owner.to_owned();
       let grant = Arc::clone(permissions);
       api.set("fetchBytes", Function::new(ctx.clone(), move |ctx: Ctx<'js>, url: String, options: Value<'js>| {

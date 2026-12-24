@@ -1090,6 +1090,15 @@ pub trait Platform: Sync {
       Err(DiscordError::NoSession)
    }
 
+   /// Friend invite writes use the exact session that the foreground account selected.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_change_friend_invites(
+      &self, _session: &ForegroundSession, _change: crate::friend_invites::Change,
+      _live: Arc<std::sync::atomic::AtomicBool>,
+   ) -> Result<Response, DiscordError> {
+      Err(DiscordError::NoSession)
+   }
+
    /// Updates only the current user's images through the exact foreground transport session.
    #[cfg(all(windows, target_arch = "x86_64"))]
    fn discord_patch_profile_images(

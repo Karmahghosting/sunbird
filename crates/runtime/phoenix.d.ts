@@ -1417,6 +1417,10 @@ declare namespace Phoenix {
     getForForeground?(expectedAccount: string, path: string): Promise<FetchResponse>;
     /// Checks the route rules for `getForForeground` locally.
     canReadForForeground?(path: string): boolean;
+    /** Both grants required. Re-read /users/@me/invites after a change. Never retry a write automatically. */
+    createFriendInviteForForeground?(expectedAccount: string): Promise<boolean>;
+    /** Invalidates ALL friend links for this account. Confirm with the user first. */
+    revokeFriendInvitesForForeground?(expectedAccount: string): Promise<boolean>;
     /// True only for the current user's global profile path, `/users/@me`.
     canPatchForForeground?(path: string): boolean;
     /// Windows x64 only. Updates one or both global images as the verified foreground user.

@@ -1042,6 +1042,14 @@ impl Platform for Desktop {
    }
 
    #[cfg(all(windows, target_arch = "x86_64"))]
+   fn discord_change_friend_invites(
+      &self, session: &phoenix_runtime::discord::ForegroundSession, change: phoenix_runtime::friend_invites::Change,
+      live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+   ) -> Result<Response, DiscordError> {
+      discord::change_friend_invites(session, change, live)
+   }
+
+   #[cfg(all(windows, target_arch = "x86_64"))]
    fn discord_patch_profile_images(
       &self,
       session: &phoenix_runtime::discord::ForegroundSession,

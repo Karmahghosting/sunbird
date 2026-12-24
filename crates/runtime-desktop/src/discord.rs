@@ -1796,6 +1796,28 @@ pub fn read_for_session(scope: &ForegroundSession, path: &str) -> Result<Respons
    Ok(response)
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn change_friend_invites(
+   scope: &ForegroundSession, change: phoenix_runtime::friend_invites::Change, live: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Response, DiscordError> {
+   let account = scope.selection.account;
+   if !live.load(Ordering::Acquire) || foreground_session(account).as_ref() != Some(scope) {
+      return Err(DiscordError::NoSession);
+   }
+   let (url, headers) = scoped_json_request(scope, phoenix_runtime::friend_invites::PATH)?;
+   let (method, body) = change.request();
+   let expected = scope.clone();
+   let current = Arc::clone(&live);
+   let (response, claimed) = outgoing::send_if_current(method, &url, headers, body.to_vec(), move || {
+      current.load(Ordering::Acquire) && foreground_session(account).as_ref() == Some(&expected)
+         && current.load(Ordering::Acquire)
+   });
+   if !claimed || !live.load(Ordering::Acquire) || foreground_session(account).as_ref() != Some(scope) {
+      return Err(DiscordError::NoSession);
+   }
+   response
+}
+
 /// Writes only the current account's validated image fields through its exact session.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn patch_profile_images(

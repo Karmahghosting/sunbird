@@ -336,8 +336,9 @@ mod dwrite {
          return hr;
       }
       // SAFETY: a successful call wrote a live layout, slot 0 is
-      // `QueryInterface`, slot 78 of `IDWriteTextLayout2` is `SetFontFallback`,
-      // which takes its own reference to the never-released fallback.
+      // `QueryInterface`, slots 78 and 79 of `IDWriteTextLayout2` are
+      // `SetFontFallback`, which takes its own reference to the never-released
+      // fallback, and `GetFontFallback`, which writes null or one to release.
       unsafe {
          let layout = *layout;
          let query: unsafe extern "system" fn(Com, *const Guid, *mut Com) -> i32 =
@@ -345,17 +346,27 @@ mod dwrite {
          if let Ok(layout2) = out("layout2", |o| {
             query(layout, &raw const IID_IDWRITE_TEXT_LAYOUT2, o)
          }) {
-            let set: unsafe extern "system" fn(Com, Com) -> i32 = method(layout2, 78);
-            set(layout2, FALLBACK.load(Ordering::Acquire));
+            let get: OutFn = method(layout2, 79);
+            let mut own = std::ptr::null_mut();
+            get(layout2, &raw mut own);
+            // IMEs lay out their candidate windows in this process too, and
+            // Weasel names its fonts only in the fallback a layout takes from
+            // its format.
+            if own.is_null() {
+               let set: unsafe extern "system" fn(Com, Com) -> i32 = method(layout2, 78);
+               set(layout2, FALLBACK.load(Ordering::Acquire));
+            } else {
+               release(own);
+            }
             release(layout2);
          }
       }
       hr
    }
 
-   /// Gives every new DirectWrite layout a fallback that draws Japanese with
-   /// [`JAPANESE_FAMILIES`] ahead of the system's, which picks Yu Gothic UI
-   /// whatever Discord's language. GPUI never sets one itself.
+   /// Gives every new DirectWrite layout without a fallback one that draws
+   /// Japanese with [`JAPANESE_FAMILIES`] ahead of the system's, which picks Yu
+   /// Gothic UI whatever Discord's language. GPUI never sets one itself.
    pub(super) fn fall_back_to_japanese() -> Result<(), String> {
       let names =
          JAPANESE_FAMILIES.map(|family| family.encode_utf16().chain([0]).collect::<Vec<u16>>());

@@ -2,6 +2,7 @@
   pkgs,
   fenix,
   crane,
+  microcord,
   plugins,
 }:
 
@@ -31,6 +32,7 @@ in
 lib.fix (self: {
   live-macos-aarch64 = import ./live-macos.nix {
     inherit pkgs harness plugins;
+    backend = import ./microcord.nix { inherit pkgs microcord; };
     inherit (pin) version;
     loader = self.macos;
     tls = import ./live-tls.nix { inherit pkgs; };

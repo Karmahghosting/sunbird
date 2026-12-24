@@ -19,6 +19,7 @@ use phoenix_runtime::markup::{
    Item,
    Line,
    LineKind,
+   Mention,
    Span,
    Style as Marks,
 };
@@ -131,20 +132,20 @@ struct Painter<'a> {
    base:    [f32; 4],
 }
 
-/// `prepared` as a column of lines, its text in `color` (or Discord's muted
+/// `prepared` as a column of lines, its text in `base` (or Discord's muted
 /// text) where markdown sets no other.
 pub(super) fn draw(
    b: &Builder,
    prepared: &Prepared,
    message: u64,
-   color: Option<u32>,
+   base: Option<[f32; 4]>,
 ) -> RawDiv {
    let palette = crate::markup::palette();
    let painter = Painter {
       b,
       palette,
       message,
-      base: color.map_or(palette.muted, argb_to_hsla),
+      base: base.unwrap_or(palette.muted),
    };
    let mut column = b.v_stack(2.0);
    let mut quote: Option<RawDiv> = None;
@@ -313,17 +314,7 @@ impl Painter<'_> {
          Item::Text(text) => {
             pieces.extend(words(text).filter_map(|word| self.text(word, &look, false)));
          },
-         Item::Mention(mention) => {
-            let label = prepared.names.label(*mention);
-            let (fg, bg) = prepared.names.color(*mention).map_or(
-               (self.palette.mention_fg, self.palette.mention_bg),
-               |rgb| {
-                  let hsla = argb_to_hsla(0xFF00_0000 | rgb);
-                  (hsla, [hsla[0], hsla[1], hsla[2], 0.1])
-               },
-            );
-            pieces.extend(self.pill(&label, &look, fg, bg, spoiler));
-         },
+         Item::Mention(mention) => pieces.extend(self.mention(prepared, *mention, &look, spoiler)),
          Item::Time { secs, style } => {
             let shown = crate::markup::clock().format(*secs, *style, crate::markup::now());
             let bg = self.palette.code_bg;
@@ -379,6 +370,34 @@ impl Painter<'_> {
          row = b.push_div(row, piece);
       }
       row
+   }
+
+   /// `mention` as a pill, which opens a user's profile on a press.
+   fn mention(
+      &self,
+      prepared: &Prepared,
+      mention: Mention,
+      look: &Look,
+      spoiler: Option<(u64, bool)>,
+   ) -> Option<RawDiv> {
+      static PRESS: RcFnVtbl = RcFnVtbl::zst(mention_press as *const c_void);
+      let label = prepared.names.label(mention);
+      let (fg, bg) = prepared.names.color(mention).map_or(
+         (self.palette.mention_fg, self.palette.mention_bg),
+         |rgb| {
+            let hsla = argb_to_hsla(0xFF00_0000 | rgb);
+            (hsla, [hsla[0], hsla[1], hsla[2], 0.1])
+         },
+      );
+      let mut pill = self.pill(&label, look, fg, bg, spoiler)?;
+      if let Mention::User(id) = mention
+         && !matches!(spoiler, Some((_, false)))
+      {
+         self.b.style_div(&mut pill, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+         let data = ptr::with_exposed_provenance_mut::<u8>(usize::try_from(id).unwrap_or(1));
+         crate::modal::listen_mouse_down(&mut pill, data, &PRESS);
+      }
+      Some(pill)
    }
 
    /// Draws `piece` inside a spoiler: a box hiding it until pressed, then a
@@ -484,6 +503,22 @@ unsafe fn spoiler_press(
       if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
          crate::markup::reveal(data.addr() as u64);
          crate::accessories::redraw();
+      }
+   });
+}
+
+/// Rust ABI like the `Fn::call` slot it fills, see `gpui::element_press`.
+unsafe fn mention_press(
+   data: *const u8,
+   _event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
+         crate::open_profile(data.addr() as u64);
       }
    });
 }

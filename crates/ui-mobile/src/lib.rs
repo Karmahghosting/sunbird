@@ -30,6 +30,7 @@ use crate::motion::Worklet;
 pub mod inspect;
 pub mod mirror;
 pub mod motion;
+pub mod recolor;
 
 /// The prop and event name table (`lh/c2.a`, versionCode 356207). The index is
 /// the wire key.
@@ -633,6 +634,58 @@ const HAPTIC_PROPS: [Prop; 6] = [
    prop!("dropHaptic"),
 ];
 
+const RADII: [Prop; 11] = [
+   Prop::RADIUS,
+   Prop::RADIUS_TOP_LEFT,
+   Prop::RADIUS_TOP_RIGHT,
+   Prop::RADIUS_BOTTOM_LEFT,
+   Prop::RADIUS_BOTTOM_RIGHT,
+   prop!("activeRadius"),
+   prop!("activeRadiusTopLeft"),
+   prop!("activeRadiusTopRight"),
+   prop!("activeRadiusBottomLeft"),
+   prop!("activeRadiusBottomRight"),
+   prop!("bgRadius"),
+];
+
+#[must_use]
+pub fn is_radius(key: Prop) -> bool {
+   RADII.contains(&key)
+}
+
+/// Scales numeric radii without changing their wire type. Returns whether any
+/// changed.
+#[expect(
+   clippy::cast_possible_truncation,
+   reason = "rounded pixel values saturate at i32 bounds"
+)]
+pub fn scale_radii(ops: &mut [Op], percent: u16) -> bool {
+   if percent == 100 {
+      return false;
+   }
+   let scale = f64::from(percent) / 100.0;
+   let mut changed = false;
+   for op in ops {
+      let (Op::Create { props, .. } | Op::Update { props, .. }) = op else {
+         continue;
+      };
+      for (key, value) in props {
+         if !is_radius(*key) {
+            continue;
+         }
+         match value {
+            Value::F64(radius) if *radius != 0.0 => *radius *= scale,
+            Value::I32(radius) if *radius != 0 => {
+               *radius = (f64::from(*radius) * scale).round() as i32;
+            },
+            _ => continue,
+         }
+         changed = true;
+      }
+   }
+   changed
+}
+
 /// Suppresses haptic props in `ops`.
 ///
 /// Boolean `true` becomes `false` so native defaults stay off without changing
@@ -825,6 +878,34 @@ mod word_patches {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn radius_scale_preserves_wire_types_and_other_props() {
+      let batch = |float, int| {
+         vec![
+            Op::Create {
+               id:    1,
+               kind:  ViewKind::View,
+               props: RADII.map(|key| (key, Value::F64(float))).into(),
+            },
+            Op::Update {
+               id:    1,
+               props: vec![
+                  (Prop::RADIUS, Value::I32(int)),
+                  (Prop::HEIGHT, Value::I32(6)),
+                  (Prop::RADIUS_TOP_LEFT, Value::Null),
+               ],
+            },
+         ]
+      };
+      let mut ops = decode(&encode(&batch(3.5, 5))).expect("batch");
+      assert!(!scale_radii(&mut ops, 100));
+      assert!(scale_radii(&mut ops, 150));
+      assert_eq!(encode(&ops), encode(&batch(5.25, 8)));
+      assert!(scale_radii(&mut ops, 0));
+      assert_eq!(encode(&ops), encode(&batch(0.0, 0)));
+      assert!(!scale_radii(&mut ops, 0));
+   }
 
    #[test]
    fn strip_haptic_props_disables_bool_and_drops_typed_values() {

@@ -68,6 +68,8 @@ Each `scenario!` runs once as every client the plugin supports (Android, Linux, 
 
 For a new plugin, add its module to `main.rs` in that folder. Run the tests with `nu scripts/test-plugins.nu --linux <path to discord-phoenix>` (`--help` lists the other clients), plus a module name like `quick_delete` to run one plugin's. `quick_delete.rs` and `message_latency.rs` there are the examples to copy, and `crates/plugin-harness/src/app.rs` is what a test can do. When a test needs something `App` lacks, add it there in the same change.
 
+For a local end-to-end run, [test Linux Phoenix against Microcord](scripts/microcord/README.md) with a disposable account, database and gateway.
+
 Scenarios run the plugin with no real Discord. When what a plugin does only shows on a real client, add a live step too: non-obvious or intricate end-to-end behavior such as rewriting or dropping a gateway event before Discord stores it, or state that has to hold across several steps. Add one function to `crates/plugin-harness/src/live.rs` that checks the result in the client, the way `clear_urls`, `block_keywords` and `no_blocked_messages` read Discord's cache, and call it from `Live::run`. Every live step runs on every patchset on every pinned client, so add one per behavior only a real client can show, not a copy of the scenarios, and skip it for plugins whose scenarios already cover what they do.
 
 ## Before uploading

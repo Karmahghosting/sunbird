@@ -11,6 +11,10 @@ use wasmtime::component::{
 use crate::{
    Face,
    LookError,
+   timestamps::{
+      Pattern,
+      Timestamps,
+   },
    wasm::{
       Guest,
       bindings::sunbird::plugin::appearance::{
@@ -99,6 +103,25 @@ impl appearance::Host for Guest {
       mono: String,
    ) -> Result<Resource<Look>, appearance::LookError> {
       self.look(&crate::Look::Fonts { main, mono })
+   }
+
+   fn set_timestamps(
+      &mut self,
+      formats: appearance::TimestampFormats,
+   ) -> Result<Resource<Look>, appearance::LookError> {
+      let parse = |format: Option<String>| {
+         format
+            .as_deref()
+            .map(Pattern::parse)
+            .transpose()
+            .map_err(appearance::LookError::Failed)
+      };
+      self.look(&crate::Look::Timestamps(Timestamps {
+         same_day: parse(formats.same_day)?,
+         last_day: parse(formats.last_day)?,
+         older:    parse(formats.older)?,
+         tooltip:  parse(formats.tooltip)?,
+      }))
    }
 
    fn restart(&mut self) -> Result<(), appearance::LookError> {

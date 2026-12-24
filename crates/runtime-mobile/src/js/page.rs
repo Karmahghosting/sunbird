@@ -16,7 +16,14 @@ use rquickjs::{
 };
 
 use crate::{
-   js::Mobile,
+   js::{
+      Mobile,
+      mount::{
+         keep_handlers,
+         next_mount_id,
+         parse_mount_node,
+      },
+   },
    patches::{
       self,
       ContributionId,
@@ -72,11 +79,75 @@ pub fn page_press(engine: &Engine, page: u32, index: u32) {
    });
 }
 
-/// Drops button callbacks for a closed plugin full-screen page.
+/// Pushes page `id` drawn from the plugin's own `view` tree, with a handle
+/// that closes it or redraws it in place.
+fn open_view<'js>(
+   ctx: &Ctx<'js>,
+   owner: &str,
+   id: u32,
+   title: String,
+   view: &Object<'js>,
+   on_close: Option<Function<'js>>,
+) -> rquickjs::Result<Object<'js>> {
+   let mut handlers = Vec::new();
+   let node = parse_mount_node(ctx, view, &mut handlers)?;
+   let mount = next_mount_id();
+   keep_handlers(ctx, owner, mount, handlers)?;
+   {
+      let registry = ctx
+         .userdata::<Mobile<'js>>()
+         .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
+      // Listed with the plain pages, so unloading the plugin closes it.
+      registry
+         .open_pages
+         .borrow_mut()
+         .insert(id, (owner.to_owned(), Vec::new()));
+      registry
+         .view_pages
+         .borrow_mut()
+         .insert(id, (mount, on_close));
+   }
+   patches::pages::open_view(id, title, mount, node);
+   let handle = Object::new(ctx.clone())?;
+   handle.set(
+      "close",
+      Function::new(ctx.clone(), move || patches::pages::close_page(id))?,
+   )?;
+   let owner = owner.to_owned();
+   handle.set(
+      "update",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, view: Object<'js>| {
+         let mut handlers = Vec::new();
+         let node = parse_mount_node(&ctx, &view, &mut handlers)?;
+         keep_handlers(&ctx, &owner, mount, handlers)?;
+         patches::pages::redraw_view(id, mount, node);
+         Ok::<_, rquickjs::Error>(())
+      })?,
+   )?;
+   Ok(handle)
+}
+
+/// Drops the callbacks of a closed plugin full-screen page, and tells a page
+/// drawn from the plugin's own tree that it closed.
 pub fn page_closed(engine: &Engine, page: u32) {
    engine.with(|ctx| {
-      if let Some(registry) = ctx.userdata::<Mobile<'_>>() {
-         registry.open_pages.borrow_mut().remove(&page);
+      let Some(registry) = ctx.userdata::<Mobile<'_>>() else {
+         return;
+      };
+      let owner = registry
+         .open_pages
+         .borrow_mut()
+         .remove(&page)
+         .map(|(owner, _)| owner);
+      let view = registry.view_pages.borrow_mut().remove(&page);
+      if let Some((mount, on_close)) = view {
+         registry.mounts.borrow_mut().remove(&mount);
+         drop(registry);
+         if let Some(on_close) = on_close
+            && let Err(err) = on_close.call::<_, Value<'_>>(()).catch(&ctx)
+         {
+            log::error!("[{}] page onClose: {err}", owner.unwrap_or_default());
+         }
       }
    });
 }
@@ -252,6 +323,10 @@ pub fn add_page<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickjs
          let title = options
             .get::<_, Option<String>>("title")?
             .unwrap_or_else(|| owner.clone());
+         if let Some(view) = options.get::<_, Option<Object<'js>>>("view")? {
+            let on_close = options.get::<_, Option<Function<'js>>>("onClose")?;
+            return open_view(&ctx, &owner, id, title, &view, on_close);
+         }
          let raw_sections = options
             .get::<_, Option<Vec<Object<'js>>>>("sections")?
             .unwrap_or_default();

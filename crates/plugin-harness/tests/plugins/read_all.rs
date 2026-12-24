@@ -1,4 +1,7 @@
-use phoenix_runtime::MountSlot;
+use phoenix_runtime::{
+   ButtonStyle,
+   MountSlot,
+};
 use plugin_harness::scenario;
 
 scenario!(reads_a_server_whose_ping_is_in_a_muted_channel, |app| {
@@ -13,6 +16,26 @@ scenario!(reads_a_server_whose_ping_is_in_a_muted_channel, |app| {
    assert!(!quiet.unread() && !chatty.unread());
    assert_eq!(pinged.mentions(), 0);
    assert_eq!(app.toasts(), ["Marked 2 servers as read"]);
+});
+
+scenario!(reads_a_server_unread_in_an_unopened_channel, |app| {
+   let fresh = app.server();
+   fresh.channel().unopened().message();
+
+   app.button(MountSlot::ServerList).press();
+
+   assert!(!fresh.unread());
+   assert_eq!(app.toasts(), ["Marked 1 server as read"]);
+});
+
+scenario!(reads_a_server_whose_channel_row_lags, |app| {
+   let busy = app.server();
+   busy.channel().stale().message();
+
+   app.button(MountSlot::ServerList).press();
+
+   assert!(!busy.unread());
+   assert_eq!(app.toasts(), ["Marked 1 server as read"]);
 });
 
 scenario!(leaves_unread_dms_alone, |app| {
@@ -64,4 +87,15 @@ scenario!(says_so_when_nothing_is_unread, |app| {
    app.button(MountSlot::ServerList).press();
 
    assert_eq!(app.toasts(), ["No unread servers"]);
+});
+
+scenario!(drops_the_background_when_told_to, |app| {
+   let style = || app.button(MountSlot::ServerList).style();
+   assert_eq!(style(), ButtonStyle::Secondary);
+
+   app.setting("textOnly").switch(true);
+   assert_eq!(style(), ButtonStyle::Ghost);
+
+   app.setting("textOnly").switch(false);
+   assert_eq!(style(), ButtonStyle::Secondary);
 });

@@ -66,8 +66,10 @@ pub mod local;
 pub mod located;
 pub mod markup;
 pub mod native;
+pub mod pending_delete;
 pub mod permissions;
 mod platform;
+pub mod plugin_list;
 mod plugin_platform;
 mod plugin_registry;
 pub mod presence;
@@ -77,9 +79,11 @@ pub mod friend_invites;
 pub mod profile_images;
 pub mod remote;
 pub mod repos;
+mod settings;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod sidecar_read;
 pub mod store;
+pub mod timestamps;
 pub mod traffic;
 pub mod update;
 pub mod wasm;
@@ -97,18 +101,28 @@ pub use platform::{
    DialogSize,
    DialogSpec,
    DiscordBuild,
+   DmChannelMove,
+   DmListLayoutSpec,
+   DmSectionEvent,
+   DmSectionMove,
+   DmSectionOrder,
+   DmSectionSpec,
    Face,
    FloatingPanelLook,
    FolderAct,
    Gesture,
    Glyph,
+   HeldKeys,
    Here,
    Holding,
    IconSpec,
+   ImageLens,
    Look,
    LookError,
    MenuEntry,
+   MenuSide,
    MenuTarget,
+   MessageFold,
    MountSlot,
    Notice,
    PageEvent,
@@ -126,8 +140,16 @@ pub use platform::{
    Platform,
    ProgressSpec,
    Rendered,
+   RoleColorPlace,
+   RowAlign,
+   RowLook,
    SelectEntry,
+   Share,
+   ShareSource,
+   ShareSources,
    ShortcutSpec,
+   ShortcutWait,
+   SoundSource,
    SliderMark,
    Space,
    TapModifiers,
@@ -141,6 +163,7 @@ pub use platform::{
    WasmCompletions,
    WasmDecorator,
    WasmGifAction,
+   WasmMediaAction,
    WasmTab,
    steps_fit,
 };
@@ -148,6 +171,7 @@ pub use platform::{
 pub use plugin_platform::PluginPlatform;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use platform::{SoundboardPreviewResult, SoundboardSaveRequest, SoundboardSaveResult};
+pub use wasm::session::Busy;
 
 #[derive(Debug, flub::Error)]
 pub enum Error {
@@ -444,6 +468,13 @@ pub enum Control {
       chosen:  Vec<String>,
    },
    Number(f64),
+   Slider {
+      value: f64,
+      min:   f64,
+      max:   f64,
+      step:  f64,
+   },
+   Color(String),
    Button,
    Notice {
       danger: bool,
@@ -480,6 +511,8 @@ impl Control {
          | Self::Text(_)
          | Self::Secret(_)
          | Self::Number(_)
+         | Self::Slider { .. }
+         | Self::Color(_)
          | Self::Button
          | Self::Notice { .. }
          | Self::Shortcut { .. } => None,
@@ -545,6 +578,17 @@ fn after_js_hooks(
          discord::RequestAction::Replace(body) => {
             match wasm::imports::intercept_request(wasm, method, path, &body) {
                discord::RequestAction::Pass => discord::RequestAction::Replace(body),
+               other => other,
+            }
+         },
+         // The wasm hooks matched the path Phoenix asked for, and see the one
+         // the request now goes to.
+         discord::RequestAction::Rewrite { path, body } => {
+            match wasm::imports::intercept_request(wasm, method, &path, &body) {
+               discord::RequestAction::Pass => discord::RequestAction::Rewrite { path, body },
+               discord::RequestAction::Replace(body) => {
+                  discord::RequestAction::Rewrite { path, body }
+               },
                other => other,
             }
          },
@@ -662,6 +706,14 @@ pub fn wasm_on_send(text: String, channel: Option<&str>) -> Option<String> {
    wasm::imports::on_send(text, channel)
 }
 
+/// What `text` sent in `channel` would be posted as, past every plugin's send
+/// and request hooks, or `None` when one keeps it from going out. Nothing is
+/// sent. Blocks on each plugin with a hook.
+#[must_use]
+pub fn wasm_sent_as(channel: &str, text: String) -> Option<String> {
+   wasm::imports::rehearse_send(channel, text)
+}
+
 /// Whether a wasm plugin draws at `decoration`.
 #[must_use]
 pub fn wasm_decorates(decoration: Decoration) -> bool {
@@ -682,10 +734,10 @@ pub fn wasm_try_decorate(decoration: Decoration, id: u64) -> Option<Vec<Rendered
    wasm::decorations::try_render(decoration, id)
 }
 
-/// What wasm decorator `decorator` draws for `id`. Blocks on its plugin, so
-/// call it off Discord's UI threads.
-#[must_use]
-pub fn wasm_decorate_with(decorator: u64, id: u64) -> Option<Rendered> {
+/// What wasm decorator `decorator` draws for `id`, or [`Busy`] when its plugin
+/// stayed busy, so the caller can ask again. Blocks on its plugin, so call it
+/// off Discord's UI threads.
+pub fn wasm_decorate_with(decorator: u64, id: u64) -> Result<Option<Rendered>, Busy> {
    wasm::decorations::render_one(decorator, id)
 }
 
@@ -739,6 +791,35 @@ pub fn wasm_voice_join(channel: u64) -> bool {
    wasm::actions::voice_join(channel)
 }
 
+/// Sends a DM list header interaction event to the active layout owner plugin.
+pub fn wasm_dm_section(owner: Option<u64>, event: DmSectionEvent) {
+   wasm::actions::dm_section(owner, event);
+}
+
+pub use wasm::actions::wasm_decorator_clicks;
+
+/// Whether a wasm plugin asking about clicks took the click on `message`, the
+/// message's JSON.
+///
+/// Blocks on each plugin in turn, and each one hears it. A click on what
+/// `decorator` drew on the message reaches its plugin alone.
+#[must_use]
+pub fn wasm_message_click(message: &str, decorator: Option<u64>) -> bool {
+   wasm::actions::clicked(message, decorator)
+}
+
+/// Tells the wasm plugin behind image lens `id` what zoom and size a press
+/// ended with, if it changed either.
+pub fn wasm_lens_changed(id: u64, zoom: f64, size: f64) {
+   wasm::actions::lens_changed(id, zoom, size);
+}
+
+/// Tells the wasm plugins that asked about a click on the "(edited)" mark of
+/// message `message`.
+pub fn wasm_edited_click(message: u64) {
+   wasm::actions::edited_clicked(message);
+}
+
 /// Passes what the user did on wasm page `page` to the plugin that opened it.
 pub fn wasm_page_event(page: u64, event: PageEvent) {
    wasm::pages::event(page, event);
@@ -781,6 +862,12 @@ pub fn wasm_menu_press(action: u64, child: Option<u32>, target: MenuTarget, id: 
 /// Runs the plugin's GIF picker action `action` on `gif`.
 pub fn wasm_gif_press(action: u64, gif: PickedGif) {
    wasm::actions::gif_press(action, gif);
+}
+
+/// Runs wasm media button `action` on `message`, the message the pressed
+/// media is in.
+pub fn wasm_media_press(action: u64, message: &str) {
+   wasm::actions::media_press(action, message);
 }
 
 /// Redraws the platform's settings pages.

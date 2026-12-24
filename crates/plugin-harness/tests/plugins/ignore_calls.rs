@@ -28,6 +28,46 @@ scenario!(ignores_no_server_channel, |app| {
    ]);
 });
 
+scenario!(declares_what_the_command_takes, |app| {
+   let _dm = app.dm().open();
+   drop(app.command("ignorecalls", "lst"));
+   drop(app.command("ignorecalls", "list"));
+
+   assert_eq!(app.toasts(), [
+      "/ignorecalls: action takes one of list, clear",
+      "No calls are ignored from here yet",
+   ]);
+});
+
+scenario!(lists_who_is_ignored_by_name, |app| {
+   let (shown, plain) = (app.user(), app.user());
+   shown.display_name("Ana");
+   let dm = app.dm_with(shown).open();
+   drop(app.command("ignorecalls", ""));
+   let group = app.group_dm(&[shown, plain]).open();
+   drop(app.command("ignorecalls", ""));
+   drop(app.command("ignorecalls", "list"));
+
+   assert_eq!(app.toasts()[2..], [format!(
+      "Ignoring calls from Ana ({}), Ana & {} ({})",
+      dm.id(),
+      plain.username(),
+      group.id()
+   )]);
+});
+
+scenario!(clears_the_list_and_says_how_many, |app| {
+   let _dm = app.dm().open();
+   drop(app.command("ignorecalls", ""));
+   drop(app.command("ignorecalls", "clear"));
+   drop(app.command("ignorecalls", "list"));
+
+   assert_eq!(app.toasts()[1..], [
+      "Cleared the ignore list, 1 removed",
+      "No calls are ignored from here yet",
+   ]);
+});
+
 scenario!(takes_a_dm_off_the_list_when_run_again, |app| {
    let _dm = app.dm().open();
    drop(app.command("ignorecalls", ""));

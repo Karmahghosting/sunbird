@@ -23,8 +23,12 @@ use crate::{
    wasm::{
       Guest,
       bindings::sunbird::plugin::ui,
+      imports::refusal,
       lock,
-      session::Session,
+      session::{
+         Busy,
+         Session,
+      },
    },
 };
 
@@ -37,7 +41,7 @@ struct Registration {
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
 /// the lock.
-static COUNTS: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
+static COUNTS: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -51,7 +55,12 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::ProfileSection => 7,
       Decoration::MessageContentMarkup => 8,
       Decoration::MessageText => 9,
-      Decoration::ComposerCount => 10,
+      Decoration::MessageEdits => 10,
+      Decoration::MessageRow => 11,
+      Decoration::MessageToolbar => 12,
+      Decoration::MessageMedia => 13,
+      Decoration::MessageMark => 14,
+      Decoration::ComposerCount => 15,
    }
 }
 
@@ -63,12 +72,17 @@ pub fn named(name: &str) -> Option<Decoration> {
       "message-content" => Decoration::MessageContent,
       "message-content-markup" => Decoration::MessageContentMarkup,
       "message-header" => Decoration::MessageHeader,
+      "message-mark" => Decoration::MessageMark,
       "message-text" => Decoration::MessageText,
       "member-name" => Decoration::MemberName,
       "author-name" => Decoration::AuthorName,
       "channel-start" => Decoration::ChannelStart,
       "channel-end" => Decoration::ChannelEnd,
       "server-tooltip" => Decoration::ServerTooltip,
+      "message-edits" => Decoration::MessageEdits,
+      "message-row" => Decoration::MessageRow,
+      "message-toolbar" => Decoration::MessageToolbar,
+      "message-media" => Decoration::MessageMedia,
       "composer-count" => Decoration::ComposerCount,
       _ => return None,
    })
@@ -93,6 +107,7 @@ mod tests {
       for existing in [
          "message-content", "message-content-markup", "message-header", "message-text",
          "member-name", "author-name", "channel-start", "channel-end", "server-tooltip",
+         "message-edits", "message-row", "message-toolbar", "message-media", "message-mark",
       ] {
          let decoration = named(existing).unwrap();
          assert_ne!(slot(counter), slot(decoration));
@@ -127,6 +142,9 @@ impl Guest {
          return Err(ui::UiError::NotFoundInThisBuild);
       }
       static NEXT: AtomicU64 = AtomicU64::new(1);
+      if let Some(platform) = crate::platform() {
+         platform.supports_decoration(decoration).map_err(refusal)?;
+      }
       let id = NEXT.fetch_add(1, Ordering::Relaxed);
       let decorator = WasmDecorator {
          id,
@@ -186,10 +204,19 @@ pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
       .collect::<Vec<_>>();
    let mut drawn = decorators
       .into_iter()
-      .filter_map(|decorator| render_one(decorator, id))
+      .filter_map(|decorator| render_one(decorator, id).ok().flatten())
       .collect::<Vec<_>>();
    drawn.sort_by_key(|rendered| rendered.priority);
    drawn
+}
+
+/// The session of the plugin that registered `decorator`, while it is
+/// registered.
+pub(crate) fn owner(decorator: u64) -> Option<Weak<Session>> {
+   lock(&REGISTRATIONS)
+      .iter()
+      .find(|registration| registration.decorator.id == decorator)
+      .map(|registration| registration.session.clone())
 }
 
 /// Non-blocking variant of [`render`]: returns `None` if any active decorator's
@@ -214,23 +241,18 @@ pub fn try_render(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
    Some(drawn)
 }
 
-/// What `decorator` draws for `id`, or `None` when it draws nothing or its
-/// plugin is busy, stopped or trapped. Plugins may register or drop
-/// decorators, so the lock goes before calling them.
-#[must_use]
-pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
-   render_one_with(decorator, id, true).ok().flatten()
+/// What `decorator` draws for `id`, or [`Busy`] when another step held its
+/// store too long.
+///
+/// `None` when it draws nothing or its plugin is gone, stopped or trapped.
+/// Plugins may register or drop decorators, so the lock goes before calling
+/// them.
+pub fn render_one(decorator: u64, id: u64) -> Result<Option<Rendered>, Busy> {
+   render_one_with(decorator, id, true)
 }
 
-/// The decorator is gone, or its plugin is busy, stopped or trapped.
-struct Unavailable;
-
-fn render_one_with(
-   decorator: u64,
-   id: u64,
-   blocking: bool,
-) -> Result<Option<Rendered>, Unavailable> {
-   let (session, tag, priority) = lock(&REGISTRATIONS)
+fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendered>, Busy> {
+   let Some((session, tag, priority, decoration)) = lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
       .map(|registration| {
@@ -238,21 +260,23 @@ fn render_one_with(
             registration.session.clone(),
             registration.tag,
             registration.decorator.priority,
+            registration.decorator.decoration,
          )
       })
-      .ok_or(Unavailable)?;
-   let session = session.upgrade().ok_or(Unavailable)?;
+   else {
+      return Ok(None);
+   };
+   let Some(session) = session.upgrade() else {
+      return Ok(None);
+   };
    let call = async |accessor: &wasmtime::component::Accessor<crate::wasm::Guest>,
                      exports: &crate::wasm::Exports| match exports.ui.as_ref() {
       Some(handler) => handler.call_render(accessor, tag, id).await,
       None => Ok(None),
    };
-   let called = if blocking {
-      session.blocking(call)
-   } else {
-      session.try_blocking(call)
-   };
-   let Some(rendered) = called.ok_or(Unavailable)? else {
+   let Some(Some(rendered)) =
+      session.blocking_or_busy(wait, format_args!("render {decoration:?}"), call)?
+   else {
       return Ok(None);
    };
    let pieces = rendered
@@ -265,12 +289,24 @@ fn render_one_with(
             icons: piece.icons.into_iter().map(Glyph::from).collect(),
          }
       })
-      .filter(|piece| !piece.text.is_empty() || !piece.icons.is_empty())
+      .filter(|piece| {
+         !piece.text.is_empty()
+            || !piece.icons.is_empty()
+            || (decoration == Decoration::MessageText && piece.color.is_some())
+      })
       .collect::<Vec<_>>();
-   Ok((!pieces.is_empty() || rendered.tint.is_some()).then_some(Rendered {
+   // Answering at all is what hides a toolbar's buttons and grays pictures.
+   let draws = !pieces.is_empty()
+      || rendered.tint.is_some()
+      || matches!(
+         decoration,
+         Decoration::MessageToolbar | Decoration::MessageMedia
+      );
+   Ok(draws.then_some(Rendered {
       priority,
       pieces,
       tint: rendered.tint,
+      decorator,
    }))
 }
 

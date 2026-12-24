@@ -32,6 +32,8 @@ pub struct LauncherConfig {
    /// Unlocks unsupported developer tools (like installing any Discord build
    /// from manifests on Windows) and marks `/debug` reports accordingly.
    pub developer_mode:     bool,
+   /// Sunbird's tray icon (menu bar icon on macOS) shows.
+   pub tray_icon:          bool,
    /// Where the launcher fetches the loader from on its next start, which
    /// the runtime's update checks follow from then on.
    pub channel:            Channel,
@@ -46,6 +48,7 @@ impl Default for LauncherConfig {
          auto_update:        true,
          patch_build_expiry: true,
          developer_mode:     false,
+         tray_icon:          true,
          channel:            Channel::Stable,
       }
    }
@@ -76,6 +79,7 @@ impl LauncherConfig {
             "auto_update" => config.auto_update = value,
             "patch_build_expiry" => config.patch_build_expiry = value,
             "developer_mode" => config.developer_mode = value,
+            "tray_icon" => config.tray_icon = value,
             _ => {},
          }
       }
@@ -85,13 +89,14 @@ impl LauncherConfig {
    #[must_use]
    pub fn render(self) -> String {
       let mut text = format!(
-         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\npatch_build_expiry={}\ndeveloper_mode={}\n",
+         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\npatch_build_expiry={}\ndeveloper_mode={}\ntray_icon={}\n",
          self.onboarded,
          self.auto_start,
          self.start_minimized,
          self.auto_update,
          self.patch_build_expiry,
-         self.developer_mode
+         self.developer_mode,
+         self.tray_icon
       );
       text.push_str("channel=");
       text.push_str(self.channel.name());
@@ -168,6 +173,12 @@ pub fn update(change: impl FnOnce(&mut LauncherConfig)) {
 /// Writes the current config and updates the OS login entry to match it.
 fn save() -> Result<(), String> {
    let _writing = SAVE.lock().unwrap_or_else(PoisonError::into_inner);
+   let config = write()?;
+   phoenix_ui_desktop::set_autostart(config.autostart()).map_err(|err| err.to_string())
+}
+
+/// Writes the current config and returns it. Callers hold [`SAVE`].
+fn write() -> Result<LauncherConfig, String> {
    let config = load();
    if UNREADABLE.load(std::sync::atomic::Ordering::Relaxed) {
       return Err("launcher.conf could not be read, leaving it untouched".to_owned());
@@ -179,7 +190,7 @@ fn save() -> Result<(), String> {
    std::fs::write(&tmp, config.render())
       .and_then(|()| std::fs::rename(&tmp, &path))
       .map_err(|err| format!("{}: {err}", path.display()))?;
-   phoenix_ui_desktop::set_autostart(config.autostart()).map_err(|err| err.to_string())
+   Ok(config)
 }
 
 /// Saves `channel` as the one the launcher starts from next, keeping the
@@ -194,9 +205,23 @@ pub fn save_channel(channel: Channel) -> Result<(), String> {
 
 /// Saves the current config, logging and toasting what failed.
 pub fn save_or_report() {
-   if let Err(err) = save() {
+   report(save());
+}
+
+/// Saves a switch that leaves the login entry as it is, so an install
+/// without the launcher, where that entry can't be written, saves it too.
+pub fn save_switch_or_report() {
+   let written = {
+      let _writing = SAVE.lock().unwrap_or_else(PoisonError::into_inner);
+      write().map(drop)
+   };
+   report(written);
+}
+
+fn report(saved: Result<(), String>) {
+   if let Err(err) = saved {
       log::warn!("launcher.conf: {err}");
-      phoenix_ui_desktop::toast(&format!("Could not save Sunbird's startup settings: {err}"));
+      phoenix_ui_desktop::toast(&format!("Could not save Sunbird's settings: {err}"));
    }
 }
 
@@ -218,6 +243,7 @@ mod tests {
             && defaults.auto_update
             && defaults.patch_build_expiry
             && !defaults.developer_mode
+            && defaults.tray_icon
             && defaults.channel == Channel::Stable
       );
    }
@@ -231,6 +257,7 @@ mod tests {
          auto_update:        false,
          patch_build_expiry: false,
          developer_mode:     true,
+         tray_icon:          false,
          channel:            Channel::Prerelease,
       };
       assert_eq!(LauncherConfig::parse(&config.render()), config);

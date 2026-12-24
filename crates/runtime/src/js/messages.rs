@@ -1,6 +1,7 @@
 //! `phoenix.messages`, local-only messages.
 
 use rquickjs::{
+   CatchResultExt,
    Ctx,
    Exception,
    Function,
@@ -9,7 +10,13 @@ use rquickjs::{
 };
 use serde_json::value::RawValue;
 
-use crate::local;
+use crate::{
+   js::{
+      Registry,
+      restart_budget,
+   },
+   local,
+};
 
 /// `phoenix.messages`, local-only messages.
 pub fn messages_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
@@ -69,4 +76,66 @@ pub fn messages_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
       })?,
    )?;
    Ok(messages)
+}
+
+/// The context `onSend` hooks and commands get for a message to `channel_id`.
+pub fn send_context<'js>(ctx: &Ctx<'js>, channel_id: &str) -> rquickjs::Result<Object<'js>> {
+   let argument = Object::new(ctx.clone())?;
+   argument.set("channelId", channel_id)?;
+   #[cfg(not(any(target_os = "android", target_os = "ios")))]
+   argument.set("currentUserId", Value::new_null(ctx.clone()))?;
+   #[cfg(any(target_os = "android", target_os = "ios"))]
+   argument.set(
+      "currentUserId",
+      crate::account::current_user().map(|id| id.to_string()),
+   )?;
+   // Desktop shows a wasm command's reply the same way.
+   argument.set(
+      "reply",
+      Function::new(ctx.clone(), |text: String| crate::toast(&text))?,
+   )?;
+   Ok(argument)
+}
+
+/// `text` after every `phoenix.messages.onSend` hook, or `None` when one
+/// cancels the send.
+#[must_use]
+pub fn intercept_text(ctx: &Ctx<'_>, channel_id: &str, text: String) -> Option<String> {
+   apply_send_hooks(ctx, text, || send_context(ctx, channel_id))
+}
+
+pub fn apply_send_hooks<'js>(
+   ctx: &Ctx<'js>,
+   text: String,
+   context: impl FnOnce() -> rquickjs::Result<Object<'js>>,
+) -> Option<String> {
+   let interceptors = ctx.userdata::<Registry<'_>>().map_or_default(|registry| {
+      registry
+         .interceptors
+         .borrow()
+         .iter()
+         .map(|(_, plugin, function)| (plugin.clone(), function.clone()))
+         .collect::<Vec<_>>()
+   });
+   if interceptors.is_empty() {
+      return Some(text);
+   }
+   let argument = context().ok()?;
+   let mut value = text;
+   for (plugin, function) in interceptors {
+      restart_budget(ctx);
+      match function
+         .call::<_, Value<'_>>((value.clone(), argument.clone()))
+         .catch(ctx)
+      {
+         Ok(result) if result.as_bool() == Some(false) => return None,
+         Ok(result) => {
+            if let Some(text) = result.as_string().and_then(|text| text.to_string().ok()) {
+               value = text;
+            }
+         },
+         Err(err) => log::error!("[{plugin}] onSend: {err}"),
+      }
+   }
+   Some(value)
 }

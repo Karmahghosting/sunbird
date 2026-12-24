@@ -67,6 +67,7 @@ use crate::{
       clear_exception,
       env,
       jni,
+      library_symbol,
       new_bytes,
       on_thread_stack,
       read_bytes,
@@ -665,21 +666,22 @@ unsafe fn bind_natives(env: *mut JNIEnv, guest_host: jobject) {
 
    // SAFETY: RTLD_NOLOAD only returns a handle to the already loaded library,
    // which the handle then pins, and the export has `nativeDispatch`'s JNI
-   // signature.
+   // signature. When this library lives in another linker namespace,
+   // `library_symbol` reads the export through `dl_iterate_phdr` instead.
    let original = unsafe {
       let handle = libc::dlopen(
          c"liblibdiscord_wasm_host.so".as_ptr(),
          libc::RTLD_NOW | libc::RTLD_NOLOAD,
       );
-      if handle.is_null() {
-         None
-      } else {
-         WASM_RUNTIMES.into_iter().find_map(|(class, export)| {
-            let symbol = libc::dlsym(handle, export.as_ptr());
-            (!symbol.is_null())
-               .then(|| (class, std::mem::transmute::<*mut c_void, DispatchFn>(symbol)))
-         })
-      }
+      WASM_RUNTIMES.into_iter().find_map(|(class, export)| {
+         let symbol = if handle.is_null() {
+            library_symbol(b"liblibdiscord_wasm_host.so", export.to_bytes())
+         } else {
+            libc::dlsym(handle, export.as_ptr())
+         };
+         (!symbol.is_null())
+            .then(|| (class, std::mem::transmute::<*mut c_void, DispatchFn>(symbol)))
+      })
    };
    let Some((wasm_runtime, original)) = original else {
       log::warn!("bridge: nativeDispatch symbol not found");

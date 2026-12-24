@@ -50,12 +50,33 @@ pub fn mapped<'a>(manifest: &'a str, build: &str, platform: &str) -> Option<Mapp
    })
 }
 
+fn distro<'a>(pins: &'a str, platform: &str) -> Option<&'a str> {
+   let distros = object_after(pins, "\"distros\"")?;
+   object_after(distros, &format!("\"{platform}\""))
+}
+
 /// The Discord build `discord.json` pins for `platform` (`windows-x86_64`).
 pub fn pinned<'a>(pins: &'a str, platform: &str) -> Option<&'a str> {
-   let distros = object_after(pins, "\"distros\"")?;
-   let entry = object_after(distros, &format!("\"{platform}\""))?;
+   let entry = distro(pins, platform)?;
    let version = own_string(entry, "\"version\"")?;
    parts(version).map(|_| version)
+}
+
+/// A known build outside the two tested pins and the older releases
+/// served with their own loader. Missing pins can't establish a mismatch.
+pub fn unsupported(pins: &str, platform: &str, build: &str) -> bool {
+   let Some(current) = pinned(pins, platform) else {
+      return false;
+   };
+   let previous = distro(pins, platform)
+      .and_then(|entry| object_after(entry, "\"previous\""))
+      .and_then(|entry| own_string(entry, "\"version\""));
+   build != current
+      && previous != Some(build)
+      && parts(build).is_some()
+      && object_after(pins, "\"loaders\"")
+         .and_then(|map| object_after(map, &format!("\"{build}\"")))
+         .is_none()
 }
 
 /// A Discord package from `discord.json` or one of Discord's manifests.
@@ -70,8 +91,7 @@ pub struct Package {
 
 /// The package `discord.json` pins for `platform` (`windows-x86_64`).
 pub fn pin(pins: &str, platform: &str) -> Option<Package> {
-   let distros = object_after(pins, "\"distros\"")?;
-   let entry = object_after(distros, &format!("\"{platform}\""))?;
+   let entry = distro(pins, platform)?;
    let version = own_string(entry, "\"version\"")?;
    parts(version)?;
    let size = own_value(entry, "\"size\"")?;
@@ -281,6 +301,24 @@ mod tests {
       assert_eq!(pinned(PINS, "linux-x86_64"), None);
       assert_eq!(pinned(&PINS[..PINS.len() / 2], "windows-x86_64"), None);
       assert_eq!(pinned(MANIFEST, "windows-x86_64"), None);
+   }
+
+   #[test]
+   fn warns_only_for_known_unsupported_builds() {
+      let pins = PINS.replace(
+         "\"desktop\"",
+         r#""loaders":{"0.1.0.2383":{"release":"v0.6.2"}},"desktop""#,
+      );
+      let warns = |build| unsupported(&pins, "windows-x86_64", build);
+      assert!(warns("2.0.100826"));
+      assert!(warns("2.0.100824"));
+      assert!(warns("0.1.0.238"));
+      assert!(!warns("2.0.100825"));
+      assert!(!warns("0.1.0.2498"));
+      assert!(!warns("0.1.0.2383"));
+      assert!(!warns("unknown"));
+      assert!(!unsupported(&pins, "windows-aarch64", "2.0.100826"));
+      assert!(!unsupported("", "windows-x86_64", "2.0.100826"));
    }
 
    #[test]

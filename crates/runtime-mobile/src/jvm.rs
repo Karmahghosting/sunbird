@@ -5,6 +5,7 @@
 //! bridge swapped two of its slots, so phoenix never sees its own calls.
 
 use std::{
+   cell::RefCell,
    ffi::{
       CStr,
       c_char,
@@ -253,7 +254,7 @@ pub fn vm() -> *mut JavaVM {
          }
       }
       if symbol.is_null() {
-         symbol = art_symbol(b"JNI_GetCreatedJavaVMs");
+         symbol = library_symbol(b"libart.so", b"JNI_GetCreatedJavaVMs");
          if symbol.is_null() {
             return ptr::null_mut();
          }
@@ -270,17 +271,19 @@ pub fn vm() -> *mut JavaVM {
    }
 }
 
-/// The address of `name` in the loaded `libart.so`, read from its dynamic
-/// symbol table, or null.
+/// The address of `name` in a loaded library named `library` (matched by exact
+/// name or `/<library>` suffix), read from its dynamic symbol table, or null.
 ///
 /// Before Android 12 (API 31) `libnativehelper.so` is not a public library
-/// and libart lives outside the app's linker namespace, so neither `dlsym`
-/// nor `dlopen` reaches `JNI_GetCreatedJavaVMs`. `dl_iterate_phdr` still
-/// reports every loaded library, whatever its namespace.
-fn art_symbol(name: &'static [u8]) -> *mut c_void {
-   struct Search {
-      name:  &'static [u8],
-      found: Option<usize>,
+/// and libart lives outside the app's linker namespace, and a loader loaded
+/// from another package lives outside the app's namespace too, so neither
+/// `dlsym` nor `dlopen` reaches symbols across namespaces. `dl_iterate_phdr`
+/// still reports every loaded library, whatever its namespace.
+pub fn library_symbol(library: &[u8], name: &[u8]) -> *mut c_void {
+   struct Search<'a> {
+      library: &'a [u8],
+      name:    &'a [u8],
+      found:   Option<usize>,
    }
 
    unsafe extern "C" fn visit(
@@ -290,22 +293,30 @@ fn art_symbol(name: &'static [u8]) -> *mut c_void {
    ) -> c_int {
       // SAFETY: the loader passes a valid record, and `out` is the Search
       // below.
-      let (info, search) = unsafe { (&*info, &mut *out.cast::<Search>()) };
-      // SAFETY: dlpi_name is NUL-terminated when present.
-      if info.dlpi_name.is_null()
-         || !unsafe { CStr::from_ptr(info.dlpi_name) }
-            .to_bytes()
-            .ends_with(b"/libart.so")
-      {
+      let (info, search) = unsafe { (&*info, &mut *out.cast::<Search<'_>>()) };
+      if info.dlpi_name.is_null() {
          return 0;
       }
-      // SAFETY: libart stays loaded for the life of the process, and the
-      // loader reported its headers.
+      // SAFETY: dlpi_name is NUL-terminated when present.
+      let path = unsafe { CStr::from_ptr(info.dlpi_name) }.to_bytes();
+      let matched = path == search.library
+         || path
+            .strip_suffix(search.library)
+            .is_some_and(|prefix| prefix.ends_with(b"/"));
+      if !matched {
+         return 0;
+      }
+      // SAFETY: the matched library stays loaded for the life of the process,
+      // and the loader reported its headers.
       search.found = unsafe { dynamic_symbol(info, search.name) };
-      1
+      c_int::from(search.found.is_some())
    }
 
-   let mut search = Search { name, found: None };
+   let mut search = Search {
+      library,
+      name,
+      found: None,
+   };
    // SAFETY: `visit` only touches `search` through the pointer it is handed.
    unsafe { libc::dl_iterate_phdr(Some(visit), (&raw mut search).cast()) };
    search
@@ -525,10 +536,30 @@ fn on_own_stack() -> bool {
    BOUNDS.with(|bounds| bounds.is_some_and(|(low, high)| (low..high).contains(&here)))
 }
 
-/// The current thread's `JNIEnv`, attaching the thread if needed. Attached
-/// threads stay attached. None on a stack ART doesn't know, see
-/// [`on_thread_stack`].
+/// Detaches the thread [`env`] attached as the thread ends. ART requires it,
+/// and otherwise keeps the ended thread in its list.
+struct Attached(*mut JavaVM);
+
+impl Drop for Attached {
+   fn drop(&mut self) {
+      // SAFETY: the VM lives as long as the process, and this thread, which
+      // `env` attached, has no Java frames left as it ends.
+      unsafe { ((**self.0).v1_2.DetachCurrentThread)(self.0) };
+   }
+}
+
+/// The current thread's `JNIEnv`, attaching the thread if needed. A thread
+/// attached here stays so until it ends. None on a stack ART doesn't know,
+/// see [`on_thread_stack`].
 pub fn env() -> Option<*mut JNIEnv> {
+   thread_local! {
+      #[allow(
+         clippy::missing_const_for_thread_local,
+         reason = "fires on Android only, where the initializer is already const"
+      )]
+      static ATTACHED: RefCell<Option<Attached>> = const { RefCell::new(None) };
+   }
+
    if !on_own_stack() {
       log::error!("jni: called off the thread's stack, wrap the call in on_thread_stack");
       return None;
@@ -544,9 +575,15 @@ pub fn env() -> Option<*mut JNIEnv> {
       if ((**vm).v1_2.GetEnv)(vm, &raw mut env, JNI_VERSION_1_6) == JNI_OK {
          return Some(env.cast());
       }
-      (((**vm).v1_2.AttachCurrentThread)(vm, &raw mut env, ptr::null_mut()) == JNI_OK)
-         .then_some(env.cast())
+      // Checked first, since a thread whose locals are gone could not detach.
+      if ATTACHED.try_with(|_| ()).is_err()
+         || ((**vm).v1_2.AttachCurrentThread)(vm, &raw mut env, ptr::null_mut()) != JNI_OK
+      {
+         return None;
+      }
    }
+   ATTACHED.set(Some(Attached(vm)));
+   Some(env.cast())
 }
 
 /// # Safety

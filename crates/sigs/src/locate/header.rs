@@ -1319,3 +1319,101 @@ fn inlined_scale<'st>(ix: &Index<'_>, after: &'st [Step]) -> Option<(Scale, f32,
       ))
    })
 }
+
+/// `node_style(&node) -> &mut StyleRefinement`, the style Discord's node
+/// setters write.
+///
+/// [`NodeText::color`] calls it, then stores a color's `Some` at the style's
+/// `text_color`. Linux has a second copy the header doesn't use.
+pub fn node_style(ix: &Index<'_>, text: &NodeText, text_color: usize) -> Found<usize> {
+   let ret = ix.isa.ret();
+   let offset = isize::try_from(text_color).map_err(|err| err.to_string())?;
+   let some = |value| {
+      Op::Store {
+         value,
+         base: ret,
+         offset,
+         size: 4,
+      }
+   };
+   let mut getters = Vec::new();
+   for setter in ix.func(text.color)?.calls() {
+      let Ok(setter) = ix.func(setter) else {
+         continue;
+      };
+      let steps = setter.steps();
+      if ix.isa == Isa::Aarch64 {
+         // macOS may call an outlined prologue first. Check every call
+         // whose result receives the tag through a temporary register.
+         getters.extend(steps.array_windows().filter_map(|[call, tag, store]| {
+            let Op::Call(getter) = call.op else {
+               return None;
+            };
+            let Op::Imm { reg, value: 1 } = tag.op else {
+               return None;
+            };
+            (reg != ret && store.op == some(Value::Reg(reg))).then_some(getter)
+         }));
+      } else {
+         // Skip padding after a call, but never a write to the return register.
+         let steps = steps
+            .iter()
+            .filter(|step| step.op != Op::Other || step.writes & (1 << ret) != 0);
+         let mut previous = Op::Other;
+         for step in steps {
+            if let Op::Call(getter) = previous
+               && step.op == some(Value::Imm(1))
+            {
+               getters.push(getter);
+            }
+            previous = step.op;
+         }
+      }
+   }
+   only(getters, "the node style getter")
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      Index,
+      Isa,
+      NodeText,
+      node_style,
+   };
+   use crate::index::test_image::{
+      BASE,
+      macho,
+   };
+
+   #[test]
+   fn rejects_distinct_style_getters_in_one_setter() {
+      // Two calls in the setter each store a tag at the same field of their result.
+      let locate = |second: u32| {
+         let words = [
+            0x9400_0002,
+            0xD65F_03C0,
+            0x9400_0007,
+            0x5280_0028,
+            0xB900_0808,
+            second,
+            0x5280_0028,
+            0xB900_0808,
+            0xD65F_03C0,
+            0xD65F_03C0,
+            0xD65F_03C0,
+         ];
+         let image = macho(words.into_iter().flat_map(u32::to_le_bytes).collect(), &[
+            1, 8, 28, 4,
+         ]);
+         let text = NodeText {
+            new:   0,
+            color: BASE,
+            push:  0,
+         };
+         node_style(&Index::new(&image, Isa::Aarch64), &text, 8)
+      };
+      assert_eq!(locate(0x9400_0004), Ok(BASE + 36));
+      assert!(locate(0x9400_0005).is_err());
+   }
+}

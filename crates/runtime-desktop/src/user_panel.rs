@@ -43,7 +43,6 @@ use crate::{
       RcFnVtbl,
       W_FULL,
       gpui_px,
-      gpui_rems,
       h_row,
       image_any,
       push_any,
@@ -55,6 +54,7 @@ use crate::{
       text_block,
       v_stack,
    },
+   headers::chrome_px,
    js,
    mana_theme,
    modal,
@@ -120,8 +120,8 @@ thread_local! {
    static CARDS: RefCell<Vec<RawDiv>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Buttons sit 1.25rem wide with 1.25rem between them, like the chat bar's.
-const ICON_REMS: f32 = 1.25;
+/// Button icons are as wide as the chat bar's.
+const ICON_PX: f32 = 20.0;
 /// `CursorStyle::PointingHand`.
 const CURSOR_POINTING_HAND: u8 = 5;
 /// `AlignItems::Center`.
@@ -132,7 +132,7 @@ const DISPLAY_NONE: u8 = 3;
 const WHITE_SPACE_NOWRAP: u8 = 1;
 /// A panel's padding and line, its title over its subtitle, and the gap before
 /// each part after them. Spacers hold this much room, so the parts have fixed
-/// heights.
+/// heights. All of them are px at 100% zoom, drawn through [`scaled`].
 const FRAME_PX: f32 = 17.0;
 const TEXT_PX: f32 = 38.0;
 /// What each line after the first adds to the title and to the subtitle (a
@@ -147,6 +147,15 @@ const BUTTONS_PX: f32 = 28.0;
 /// rounding.
 const IMAGE_GAP_PX: f32 = 8.0;
 const IMAGE_RADIUS_PX: f32 = 4.0;
+/// The gap under each card and its rounding, matching Discord's own cards
+/// in the floating user area.
+const CARD_GAP_PX: f32 = 8.0;
+const CARD_RADIUS_PX: f32 = 8.0;
+
+/// `px` at Discord's zoom, as its own account row is drawn.
+fn scaled(px: f32) -> u64 {
+   gpui_px(chrome_px(px))
+}
 
 /// How tall `panel` draws.
 fn height(panel: &Panel) -> f32 {
@@ -193,6 +202,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       );
       return;
    }
+   crate::headers::locate_chrome_scale(ix);
    let _ = ANCHOR.set(found.anchor);
    let _ = APP_ARG.set(found.args - 1);
    // SAFETY: runs from `prepare` before Discord's threads, and `wrap_detour`
@@ -309,6 +319,14 @@ pub fn inside() -> bool {
    IN_PANEL.get()
 }
 
+/// Whether the panels join the host div, which from 2.0.101321 floats over
+/// the server rail and the channel list. Those scroll on under it, so a panel
+/// there is a card of its own, as Discord's voice and account cards are,
+/// rather than a see-through row.
+fn floating() -> bool {
+   ANCHOR.get() == Some(&Anchor::Host)
+}
+
 /// Whether `id` names the div the plugin panels join.
 pub fn is_anchor(id: &[u8]) -> bool {
    ANCHOR.get().is_some_and(|anchor| anchor.id() == id)
@@ -349,6 +367,7 @@ pub fn join(stack: *mut RawDiv) {
       for panel in panels.iter() {
          let px = height(panel);
          if let Some(card) = card(panel, top, px) {
+            let px = if floating() { px + CARD_GAP_PX } else { px };
             room.push(px);
             cards.push(card);
             top += px;
@@ -372,37 +391,73 @@ pub fn join(stack: *mut RawDiv) {
    }));
 }
 
+/// Leaves room under the end of the server rail (`rail`) and of the channel
+/// list (`channels`) for the plugin panels floating over them, since Discord
+/// keeps those clear of its own cards only. Discord pads `channels` itself
+/// after naming it, so that one takes a margin.
+pub fn clear_under(id: &[u8], div: *mut RawDiv) {
+   if id != b"rail" && id != b"channels" || !floating() {
+      return;
+   }
+   let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+      let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
+      let room: f32 = panels.iter().map(|panel| height(panel) + CARD_GAP_PX).sum();
+      drop(panels);
+      if room > 0.0 {
+         // SAFETY: `div` holds the div `Div::id` just returned.
+         style_div(unsafe { &mut *div }, |s| {
+            let field = if id == b"rail" {
+               s.at.padding[2]
+            } else {
+               s.at.margin[2]
+            };
+            s.length(field, scaled(room));
+         });
+      }
+   }));
+}
+
 /// The room one panel takes in the stack.
 fn spacer(px: f32) -> Option<RawDiv> {
    let mut spacer = raw_div()?;
    style_div(&mut spacer, |s| {
       s.length(s.at.size[0], W_FULL);
-      s.length(s.at.size[1], gpui_px(px));
+      s.length(s.at.size[1], scaled(px));
       s.float(s.at.flex_shrink, 0.0);
    });
    Some(spacer)
 }
 
 /// Panel `index`: its title over its subtitle, then its buttons spread across
-/// the width, set off from what follows by a line in the theme's border color.
-/// It has no background of its own, so it shows the account area's.
+/// the width. Over the floating user area it is a card of its own, and
+/// otherwise a row set off from what follows by a line in the theme's border
+/// color, showing the account area's background.
 fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
    let palette = mana_theme::sunbird_palette();
    let line = mana_theme::color_to_hsla(palette.border, None);
    let icon = mana_theme::color_to_hsla(palette.icon, None);
    let accent = mana_theme::color_to_hsla(palette.accent, None);
    let muted = mana_theme::color_to_hsla(palette.text_muted, None);
-   let mut card = v_stack(GAP_PX)?;
+   let mut card = v_stack(chrome_px(GAP_PX))?;
    style_div(&mut card, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[0], gpui_px(top));
+      s.length(s.at.inset[0], scaled(top));
       s.length(s.at.inset[1], gpui_px(0.0));
       s.length(s.at.inset[3], gpui_px(0.0));
-      s.length(s.at.size[1], gpui_px(px));
+      s.length(s.at.size[1], scaled(px));
       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
       s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
-      s.lengths(&s.at.padding, gpui_px(8.0));
-      s.length(s.at.border_widths[2], gpui_px(1.0));
+      s.lengths(&s.at.padding, scaled(8.0));
+      if floating() {
+         s.solid_background(mana_theme::color_to_hsla(
+            mana_theme::gradient_tinted(palette.bg_surface),
+            None,
+         ));
+         s.lengths(&s.at.corner_radii, gpui_px(CARD_RADIUS_PX));
+         s.lengths(&s.at.border_widths, gpui_px(1.0));
+      } else {
+         s.length(s.at.border_widths[2], gpui_px(1.0));
+      }
       s.hsla(s.at.border_color, line);
    });
    card = push_div(card, heading(panel)?);
@@ -432,13 +487,14 @@ fn heading(panel: &Panel) -> Option<RawDiv> {
    let Some(url) = &panel.image else {
       return Some(text);
    };
-   let mut row = h_row(IMAGE_GAP_PX, false)?;
+   let mut row = h_row(chrome_px(IMAGE_GAP_PX), false)?;
    style_div(&mut row, |s| s.length(s.at.size[0], W_FULL));
-   if let Some(mut image) = image_any(url, TEXT_PX, TEXT_PX, 0.0) {
+   let side = chrome_px(TEXT_PX);
+   if let Some(mut image) = image_any(url, side, side, 0.0) {
       let mut frame = raw_div()?;
       style_div(&mut frame, |s| {
-         s.length(s.at.size[0], gpui_px(TEXT_PX));
-         s.length(s.at.size[1], gpui_px(TEXT_PX));
+         s.length(s.at.size[0], gpui_px(side));
+         s.length(s.at.size[1], gpui_px(side));
          s.float(s.at.flex_shrink, 0.0);
          s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
          s.lengths(&s.at.corner_radii, gpui_px(IMAGE_RADIUS_PX));
@@ -457,16 +513,16 @@ fn progress_bar(
    fill: [f32; 4],
    muted: [f32; 4],
 ) -> Option<RawDiv> {
-   let mut part = v_stack(4.0)?;
+   let mut part = v_stack(chrome_px(4.0))?;
    style_div(&mut part, |s| {
       s.length(s.at.size[0], W_FULL);
-      s.length(s.at.size[1], gpui_px(PROGRESS_PX));
+      s.length(s.at.size[1], scaled(PROGRESS_PX));
    });
    let mut bar = raw_div()?;
    style_div(&mut bar, |s| {
       s.length(s.at.size[0], W_FULL);
-      s.length(s.at.size[1], gpui_px(BAR_PX));
-      s.lengths(&s.at.corner_radii, gpui_px(BAR_PX / 2.0));
+      s.length(s.at.size[1], scaled(BAR_PX));
+      s.lengths(&s.at.corner_radii, scaled(BAR_PX / 2.0));
       s.solid_background(track);
    });
    let mut filled = raw_div()?;
@@ -475,8 +531,8 @@ fn progress_bar(
          s.at.size[0],
          crate::gpui::fraction(progress.value.clamp(0.0, 1.0)),
       );
-      s.length(s.at.size[1], gpui_px(BAR_PX));
-      s.lengths(&s.at.corner_radii, gpui_px(BAR_PX / 2.0));
+      s.length(s.at.size[1], scaled(BAR_PX));
+      s.lengths(&s.at.corner_radii, scaled(BAR_PX / 2.0));
       s.solid_background(fill);
    });
    bar = push_div(bar, filled);
@@ -486,8 +542,8 @@ fn progress_bar(
    for text in [&progress.start, &progress.end] {
       let mut label = raw_div()?;
       style_div(&mut label, |s| {
-         s.length(s.at.font_size, gpui_px(12.0));
-         s.length(s.at.line_height, gpui_px(16.0));
+         s.length(s.at.font_size, scaled(12.0));
+         s.length(s.at.line_height, scaled(16.0));
          s.hsla(s.at.text_color, muted);
       });
       let mut text = str_to_any(text)?;
@@ -503,18 +559,18 @@ fn button_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
    let mut cell = h_row(0.0, false)?;
    style_div(&mut cell, |s| {
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-      s.lengths(&s.at.padding, gpui_px(4.0));
+      s.lengths(&s.at.padding, scaled(4.0));
    });
    if let Some(mut icon) = button
       .icon
-      .and_then(|path| svg_any(path, gpui_rems(ICON_REMS), color))
+      .and_then(|path| svg_any(path, scaled(ICON_PX), color))
    {
       push_any(&mut cell, &mut icon);
    } else {
       let mut label = raw_div()?;
       style_div(&mut label, |s| {
-         s.length(s.at.font_size, gpui_px(13.0));
-         s.length(s.at.line_height, gpui_px(18.0));
+         s.length(s.at.font_size, scaled(13.0));
+         s.length(s.at.line_height, scaled(18.0));
          s.hsla(s.at.text_color, color);
       });
       let mut text = str_to_any(&button.label)?;

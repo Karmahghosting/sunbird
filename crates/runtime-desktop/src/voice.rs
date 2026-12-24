@@ -44,15 +44,7 @@ pub fn run(action: VoiceAction) -> Result<(), DiscordError> {
    let found = *CONTROLS.get().ok_or(DiscordError::NotInBuild {
       what: "the voice controls",
    })?;
-   // The task claims this to start and a caller giving up claims it to cancel,
-   // so exactly one of them wins.
-   let claimed = Arc::new(AtomicBool::new(false));
-   let (done, ran) = mpsc::channel();
-   let started = Arc::clone(&claimed);
-   let task = Box::new(move |app: *mut c_void| {
-      if started.swap(true, Ordering::AcqRel) {
-         return;
-      }
+   with_app(move |app| {
       // SAFETY: located functions taking `(source, cx: &mut App)` or
       // `(cx, label, len)`, called with the live App inside an update.
       unsafe {
@@ -73,7 +65,23 @@ pub fn run(action: VoiceAction) -> Result<(), DiscordError> {
             },
          }
       }
-      let _ = done.send(());
+      Ok(())
+   })
+}
+
+pub fn with_app(
+   run: impl FnOnce(*mut c_void) -> Result<(), DiscordError> + Send + 'static,
+) -> Result<(), DiscordError> {
+   // The task claims this to start and a caller giving up claims it to cancel,
+   // so exactly one of them wins.
+   let claimed = Arc::new(AtomicBool::new(false));
+   let (done, ran) = mpsc::channel();
+   let started = Arc::clone(&claimed);
+   let task = Box::new(move |app: *mut c_void| {
+      if started.swap(true, Ordering::AcqRel) {
+         return;
+      }
+      let _ = done.send(run(app));
    });
    if !crate::redraw::with_app(task) {
       return Err(DiscordError::NoWindow);
@@ -81,9 +89,9 @@ pub fn run(action: VoiceAction) -> Result<(), DiscordError> {
    // A task the queue drops unrun drops `done`. Only starting has a deadline:
    // a started task runs to the end, so the call waits for that.
    match ran.recv_timeout(WAIT) {
-      Ok(()) => Ok(()),
+      Ok(result) => result,
       Err(_) if claimed.swap(true, Ordering::AcqRel) => {
-         ran.recv().map_err(|_| DiscordError::NoWindow)
+         ran.recv().unwrap_or(Err(DiscordError::NoWindow))
       },
       Err(_) => Err(DiscordError::NoWindow),
    }

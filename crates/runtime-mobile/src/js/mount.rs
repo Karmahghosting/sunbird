@@ -46,6 +46,45 @@ pub fn mount_closed(engine: &Engine, mount: u32) {
    });
 }
 
+/// A fresh id for a mounted subtree, shared by mounts, sheets and pages drawn
+/// from a plugin's tree.
+pub fn next_mount_id() -> u32 {
+   static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+   NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Keeps `handlers` as the callbacks of mount `id`, replacing older ones.
+pub fn keep_handlers<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   id: u32,
+   handlers: Vec<Function<'js>>,
+) -> rquickjs::Result<()> {
+   ctx.userdata::<Mobile<'js>>()
+      .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
+      .mounts
+      .borrow_mut()
+      .insert(id, (plugin.to_owned(), handlers));
+   Ok(())
+}
+
+/// The remover of mount `id`, with `update(tree)` that redraws it in place.
+fn mount_handle<'js>(ctx: &Ctx<'js>, plugin: &str, id: u32) -> rquickjs::Result<Function<'js>> {
+   let handle = remover(ctx, move |_| patches::mount::unmount(id), None)?;
+   let owner = plugin.to_owned();
+   handle.set(
+      "update",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, node: Object<'js>| {
+         let mut handlers = Vec::new();
+         let tree = parse_mount_node(&ctx, &node, &mut handlers)?;
+         keep_handlers(&ctx, &owner, id, handlers)?;
+         patches::mount::redraw(id, tree);
+         Ok::<_, rquickjs::Error>(())
+      })?,
+   )?;
+   Ok(handle)
+}
+
 pub fn add_mount<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickjs::Result<()> {
    let owner = plugin.to_owned();
    ui.set(
@@ -53,7 +92,6 @@ pub fn add_mount<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickj
       Function::new(
          ctx.clone(),
          move |ctx: Ctx<'js>, parent: Value<'js>, node: Object<'js>, options: Opt<Object<'js>>| {
-            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
             let parent_id = if parent
                .as_string()
                .is_some_and(|s| s.to_string().ok().as_deref() == Some("root"))
@@ -99,21 +137,76 @@ pub fn add_mount<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickj
             };
             let mut handlers = Vec::new();
             let parsed = parse_mount_node(&ctx, &node, &mut handlers)?;
-            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            ctx.userdata::<Mobile<'js>>()
-               .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
-               .mounts
-               .borrow_mut()
-               .insert(id, (owner.clone(), handlers));
+            let id = next_mount_id();
+            keep_handlers(&ctx, &owner, id, handlers)?;
             patches::mount::mount(id, parent_id, before, parsed);
-            remover(&ctx, move |_| patches::mount::unmount(id), None)
+            mount_handle(&ctx, &owner, id)
+         },
+      )?,
+   )?;
+   let owner = plugin.to_owned();
+   ui.set(
+      "openSheet",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, view: Object<'js>, options: Opt<Object<'js>>| {
+            let mut handlers = Vec::new();
+            let content = parse_mount_node(&ctx, &view, &mut handlers)?;
+            let id = next_mount_id();
+            let on_dismiss = options
+               .0
+               .and_then(|options| options.get::<_, Option<Function<'js>>>("onDismiss").ok())
+               .flatten();
+            // A swipe or a tap on the scrim closes the sheet for good, then
+            // tells the plugin.
+            let dismissed = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+               patches::mount::unmount(id);
+               if let Some(callback) = &on_dismiss
+                  && let Err(err) = callback.call::<_, Value<'_>>(()).catch(&ctx)
+               {
+                  log::error!("sheet onDismiss: {err}");
+               }
+            })?;
+            let tree = with_dismiss(content, &mut handlers, dismissed.clone());
+            keep_handlers(&ctx, &owner, id, handlers)?;
+            patches::mount::mount(id, None, patches::mount::MountBefore::End, tree);
+            let handle = remover(&ctx, move |_| patches::mount::unmount(id), None)?;
+            // A redraw keeps the dismiss callback, which comes last.
+            let owner = owner.clone();
+            handle.set(
+               "update",
+               Function::new(ctx.clone(), move |ctx: Ctx<'js>, node: Object<'js>| {
+                  let mut handlers = Vec::new();
+                  let content = parse_mount_node(&ctx, &node, &mut handlers)?;
+                  let tree = with_dismiss(content, &mut handlers, dismissed.clone());
+                  keep_handlers(&ctx, &owner, id, handlers)?;
+                  patches::mount::redraw(id, tree);
+                  Ok::<_, rquickjs::Error>(())
+               })?,
+            )?;
+            Ok::<_, rquickjs::Error>(handle)
          },
       )?,
    )?;
    Ok(())
 }
 
-fn parse_mount_node<'js>(
+/// `content` inside Discord's sheet, its dismiss wired to `dismissed`.
+fn with_dismiss<'js>(
+   content: patches::mount::MountNode,
+   handlers: &mut Vec<Function<'js>>,
+   dismissed: Function<'js>,
+) -> patches::mount::MountNode {
+   #[expect(
+      clippy::cast_possible_truncation,
+      reason = "mounted trees have few callbacks"
+   )]
+   let index = handlers.len() as u32;
+   handlers.push(dismissed);
+   patches::mount::sheet(content, Some(index))
+}
+
+pub fn parse_mount_node<'js>(
    ctx: &Ctx<'js>,
    object: &Object<'js>,
    handlers: &mut Vec<Function<'js>>,

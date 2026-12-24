@@ -1,4 +1,4 @@
-//! What the emoji, staff and viewer star locators found on this host library,
+//! What the startup locators found on this host library,
 //! kept in the phoenix home so later starts skip indexing it. The index holds
 //! tens of MB, and building it held up startup by about 450 ms on a 358202
 //! phone, since the main thread waits on it in the loader's constructor.
@@ -44,9 +44,15 @@ use serde_json::{
 
 const FILE: &str = "locators.json";
 /// The startup locators that free the shared index once they have run: emoji
-/// and staff on Android, emoji only on iOS, which does not hook staff. The
-/// viewer star is located later, on demand.
-const STARTUP: usize = if cfg!(target_os = "ios") { 1 } else { 2 };
+/// and staff on Android, with the pending delete on arm64, and emoji only on
+/// iOS, which hooks neither. The viewer star is located later, on demand.
+const STARTUP: usize = if cfg!(target_os = "ios") {
+   1
+} else if cfg!(target_arch = "aarch64") {
+   3
+} else {
+   2
+};
 
 /// The saved results, as `locators.json` holds them.
 #[derive(Serialize, Deserialize)]
@@ -95,7 +101,7 @@ fn shared() -> MutexGuard<'static, Shared> {
 /// What `locate` finds in `image`, saved under `name`: the saved result for
 /// this library when there is one, else `locate`'s on the shared index (or a
 /// temporary one once startup has freed it), which is saved for the next
-/// start. A miss is saved too. `startup` marks the emoji and staff locators.
+/// start. A miss is saved too. `startup` marks the [`STARTUP`] locators.
 pub fn get<T: Serialize + DeserializeOwned>(
    name: &'static str,
    image: &'static Image<'static>,

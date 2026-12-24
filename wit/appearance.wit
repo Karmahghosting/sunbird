@@ -23,8 +23,23 @@ interface appearance {
       imported,
    }
 
-   /// Colors or fonts a plugin set. Dropping it brings Discord's back, unless something newer
-   /// replaced them first.
+   /// How message timestamps read, in moment.js tokens: `YYYY` `YY` year, `MMMM` `MMM` month
+   /// name, `MM` `M` month, `DD` `D` day, `dddd` `ddd` weekday name, `HH` `H` 24-hour and `hh`
+   /// `h` 12-hour hour, `mm` `m` minute, `ss` `s` second, `A` `a` AM or am. Names are English.
+   /// Text in `[brackets]` and any other character stays as written. A field left `none` keeps
+   /// Discord's own text.
+   record timestamp-formats {
+      /// The header over a message sent today, like `[Today at] HH:mm:ss`.
+      same-day: option<string>,
+      last-day: option<string>,
+      /// Every other day.
+      older: option<string>,
+      /// The full date on hovering the time.
+      tooltip: option<string>,
+   }
+
+   /// Colors, fonts or timestamps a plugin set. Dropping it brings Discord's back, unless
+   /// something newer replaced them first.
    resource look;
 
    themes: func() -> result<list<theme>, look-error>;
@@ -36,6 +51,10 @@ interface appearance {
    fonts: func() -> result<list<string>, look-error>;
    /// An empty name keeps Discord's font for that slot.
    set-fonts: func(main: string, mono: string) -> result<look, look-error>;
+   /// Desktop only. A format over 128 characters or with an unclosed `[` fails. Messages on
+   /// screen change when Discord next builds their rows. `<t:..>` timestamps in message text
+   /// stay as they are.
+   set-timestamps: func(formats: timestamp-formats) -> result<look, look-error>;
    /// Asks the user for a TTF or OTF file. False when they cancel.
    import-font: async func() -> result<bool, look-error>;
    /// Text already on screen keeps its face until Discord restarts.

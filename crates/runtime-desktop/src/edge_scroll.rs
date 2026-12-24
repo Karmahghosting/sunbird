@@ -1,6 +1,7 @@
 //! Scrolls a page's code box sideways while a drag that started in it runs
-//! past its left or right edge, as editors do, from GPUI's scroll handle and a
-//! mouse-move listener ([`phoenix_sigs::locate::scroll`]).
+//! past its left or right edge, as editors do, from GPUI's scroll handle
+//! ([`crate::scrolling`]) and a mouse-move listener
+//! ([`phoenix_sigs::locate::scroll`]).
 
 use std::{
    collections::HashMap,
@@ -20,10 +21,7 @@ use std::{
    time::Instant,
 };
 
-use phoenix_sigs::locate::scroll::{
-   MouseMove,
-   ScrollHandle,
-};
+use phoenix_sigs::locate::scroll::MouseMove;
 
 use crate::{
    gpui::{
@@ -34,41 +32,33 @@ use crate::{
       DesktopOs,
       Os,
    },
+   scrolling::{
+      Handle,
+      Position,
+   },
 };
-
-type ScrollNewFn = unsafe extern "C" fn() -> usize;
-type SetOffsetFn = unsafe extern "C" fn(*const usize, f32, f32);
 
 /// What a code box needs to scroll itself while a drag runs past its sides.
 #[derive(Clone, Copy)]
 struct Edges {
-   handle: ScrollHandle,
-   moves:  MouseMove,
-   left:   u8,
+   moves: MouseMove,
+   left:  u8,
 }
 
 static EDGES: OnceLock<Edges> = OnceLock::new();
 
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
-   let handle = crate::located::get("scroll::scroll_handle", || {
-      phoenix_sigs::locate::scroll::scroll_handle(ix)
-   });
-   let moves = crate::located::get("scroll::mouse_move", || {
+   match crate::located::get("scroll::mouse_move", || {
       phoenix_sigs::locate::scroll::mouse_move(ix)
-   });
-   match (handle, moves) {
-      (Ok(handle), Ok(moves)) => {
+   }) {
+      Ok(moves) => {
          if let Some(left) = moves.left {
-            let _ = EDGES.set(Edges {
-               handle,
-               moves,
-               left,
-            });
+            let _ = EDGES.set(Edges { moves, left });
          } else {
             log::warn!("edge scroll: the left button's value did not decode, drags don't scroll");
          }
       },
-      (Err(err), _) | (_, Err(err)) => log::warn!("edge scroll: {err}, drags don't scroll"),
+      Err(err) => log::warn!("edge scroll: {err}, drags don't scroll"),
    }
 }
 
@@ -112,8 +102,7 @@ fn now_ms() -> u64 {
 /// One code box's scroll handle and the drag over it. Leaked: the listener
 /// holds it for as long as GPUI keeps the box's listener.
 struct Edge {
-   /// The `ScrollHandle`'s `Rc`, one reference ours for good.
-   handle:  usize,
+   handle:  Handle,
    page:    AtomicU64,
    /// A drag that started inside the box holds the left button.
    dragged: AtomicBool,
@@ -147,33 +136,27 @@ pub fn attach(div: &mut RawDiv, id: &str, page: u64) {
    let Some(edges) = EDGES.get() else {
       return;
    };
-   let Some(interactivity) = crate::modal::interactivity(div) else {
-      return;
+   let mut boxes = BOXES.lock().unwrap_or_else(PoisonError::into_inner);
+   let edge = if let Some(&edge) = boxes.get(id) {
+      edge
+   } else {
+      let Some(handle) = Handle::new() else {
+         return;
+      };
+      let edge: &Edge = Box::leak(Box::new(Edge {
+         handle,
+         page: AtomicU64::new(page),
+         dragged: AtomicBool::new(false),
+         speed: AtomicU32::new(0),
+         stepped: AtomicU64::new(0),
+      }));
+      boxes.insert(id.to_owned(), edge);
+      edge
    };
-   let layout = edges.handle;
-   let edge = *BOXES
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .entry(id.to_owned())
-      .or_insert_with(|| {
-         // SAFETY: `sigs` checked `new` takes nothing and returns the `Rc`.
-         let handle = unsafe { std::mem::transmute::<usize, ScrollNewFn>(layout.new)() };
-         Box::leak(Box::new(Edge {
-            handle,
-            page: AtomicU64::new(page),
-            dragged: AtomicBool::new(false),
-            speed: AtomicU32::new(0),
-            stepped: AtomicU64::new(0),
-         }))
-      });
-   // SAFETY: `set_offset` takes the address of a `ScrollHandle`, here our
-   // copy of its `Rc` pointer; the offset cell is free between frames.
-   let set_offset = |x: f32, y: f32| unsafe {
-      std::mem::transmute::<usize, SetOffsetFn>(layout.set_offset)(&raw const edge.handle, x, y);
-   };
+   drop(boxes);
    if edge.page.swap(page, Ordering::Relaxed) != page {
       edge.speed.store(0, Ordering::Relaxed);
-      set_offset(0.0, 0.0);
+      edge.handle.scroll_to([0.0, 0.0]);
    }
    if Os::primary_held() == Some(false) {
       edge.dragged.store(false, Ordering::Relaxed);
@@ -182,49 +165,30 @@ pub fn attach(div: &mut RawDiv, id: &str, page: u64) {
    let speed = f32::from_bits(edge.speed.load(Ordering::Relaxed));
    let now = now_ms();
    let elapsed = now.saturating_sub(edge.stepped.swap(now, Ordering::Relaxed));
-   if speed != 0.0 {
-      // SAFETY: the handle's `offset` is a live `Rc<RefCell<Point>>` and
-      // `max_offset` a `Size` in the handle, both decoded by `sigs`; the cell
-      // is read only when nothing borrows it.
-      let point = unsafe {
-         let handle = std::ptr::with_exposed_provenance::<u8>(edge.handle);
-         let cell = handle
-            .add(layout.offset)
-            .cast::<*const u8>()
-            .read_unaligned();
-         let free = cell.add(layout.borrow).cast::<isize>().read_unaligned() == 0;
-         let max = handle.add(layout.max_offset).cast::<f32>().read_unaligned();
-         free.then(|| {
-            (
-               cell.add(layout.point).cast::<[f32; 2]>().read_unaligned(),
-               max,
-            )
-         })
-      };
-      if let Some(([x, y], max)) = point {
-         #[expect(clippy::cast_precision_loss, reason = "at most LONGEST_STEP_MS")]
-         let seconds = elapsed.min(LONGEST_STEP_MS) as f32 / 1000.0;
-         let next = speed.mul_add(-seconds, x).clamp(-max.max(0.0), 0.0);
-         // Stop at either end, since every step asks for the next frame.
-         if (next - x).abs() < f32::EPSILON && seconds > 0.0 {
-            edge.speed.store(0, Ordering::Relaxed);
-         } else {
-            set_offset(next, y);
-            crate::modal::refresh_overlays();
-         }
+   if speed != 0.0
+      && let Some(Position {
+         offset: [x, y],
+         range: [max, _],
+      }) = edge.handle.position()
+   {
+      #[expect(clippy::cast_precision_loss, reason = "at most LONGEST_STEP_MS")]
+      let seconds = elapsed.min(LONGEST_STEP_MS) as f32 / 1000.0;
+      let next = speed.mul_add(-seconds, x).clamp(-max.max(0.0), 0.0);
+      // Stop at either end, since every step asks for the next frame.
+      if (next - x).abs() < f32::EPSILON && seconds > 0.0 {
+         edge.speed.store(0, Ordering::Relaxed);
+      } else {
+         edge.handle.scroll_to([next, y]);
+         crate::modal::refresh_overlays();
       }
    }
-   // SAFETY: `interactivity` is the div's live `Interactivity`, whose
-   // `tracked_scroll_handle` starts empty and takes one counted reference;
-   // `push` was located for its mouse-move listeners, and `edge` lives
-   // forever.
+   edge.handle.track(div);
+   let Some(interactivity) = crate::modal::interactivity(div) else {
+      return;
+   };
+   // SAFETY: `interactivity` is the div's live `Interactivity`, `push` was
+   // located for its mouse-move listeners, and `edge` lives forever.
    unsafe {
-      let strong = std::ptr::with_exposed_provenance_mut::<usize>(edge.handle);
-      strong.write(strong.read() + 1);
-      interactivity
-         .add(layout.tracked)
-         .cast::<usize>()
-         .write_unaligned(edge.handle);
       crate::gpui::push_listener(
          edges.moves.push,
          interactivity.add(edges.moves.listeners).cast::<c_void>(),

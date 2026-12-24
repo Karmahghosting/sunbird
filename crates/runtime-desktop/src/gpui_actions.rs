@@ -46,11 +46,12 @@ type DispatchFn = unsafe extern "C" fn(
 
 static ACTIONS: OnceLock<(Actions, DispatchFn)> = OnceLock::new();
 
-/// An action waiting for the main window's next overlay render.
+type Task = Box<dyn FnOnce(*mut c_void, *mut c_void) -> Result<(), DiscordError> + Send>;
+
 struct Pending {
-   id:     u64,
-   vtable: usize,
-   done:   mpsc::Sender<()>,
+   id:   u64,
+   task: Task,
+   done: mpsc::Sender<Result<(), DiscordError>>,
 }
 
 static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
@@ -91,7 +92,7 @@ fn pending() -> MutexGuard<'static, Vec<Pending>> {
 /// Hands the main window the unit action `name` and returns once it has it.
 /// Its handlers run when the window's update ends.
 pub fn dispatch(name: &str) -> Result<(), DiscordError> {
-   let (actions, _) = ACTIONS.get().ok_or(DiscordError::NotInBuild {
+   let (actions, dispatch) = ACTIONS.get().ok_or(DiscordError::NotInBuild {
       what: "GPUI's action dispatch",
    })?;
    let vtable = actions
@@ -100,38 +101,7 @@ pub fn dispatch(name: &str) -> Result<(), DiscordError> {
          what: "a unit action by that name",
       })?
       .vtable;
-   let id = NEXT.fetch_add(1, Ordering::Relaxed);
-   let (done, taken) = mpsc::channel();
-   pending().push(Pending { id, vtable, done });
-   // macOS has drawn no overlay after the targeted redraw while the
-   // shortcuts dialog was open, so a whole-window redraw follows.
-   let asked = crate::redraw::invalidate(&[crate::redraw::Target::Overlays]);
-   if asked && taken.recv_timeout(NUDGE).is_ok() {
-      return Ok(());
-   }
-   crate::accessories::invalidate_discord_windows();
-   if taken.recv_timeout(WAIT).is_ok() {
-      return Ok(());
-   }
-   pending().retain(|waiting| waiting.id != id);
-   Err(DiscordError::NoWindow)
-}
-
-/// Hands the main window the actions waiting for it.
-///
-/// # Safety
-///
-/// `window` and `app` are the main window's live `&mut Window` and `&mut App`
-/// in its overlay render, on GPUI's UI thread.
-pub unsafe fn deliver(window: *mut c_void, app: *mut c_void) {
-   let Some(&(_, dispatch)) = ACTIONS.get() else {
-      return;
-   };
-   if window.is_null() || app.is_null() {
-      return;
-   }
-   let waiting = mem::take(&mut *pending());
-   for Pending { vtable, done, .. } in waiting {
+   with_window(move |window, app| {
       // SAFETY: the caller's live Window and App. A unit's box is a dangling
       // pointer and its vtable, which reports size 0, so the window owns and
       // later drops a box that holds no allocation.
@@ -143,6 +113,54 @@ pub unsafe fn deliver(window: *mut c_void, app: *mut c_void) {
             app,
          );
       }
-      let _ = done.send(());
+      Ok(())
+   })
+}
+
+/// Runs one action in the main window's next overlay render.
+pub fn with_window(
+   task: impl FnOnce(*mut c_void, *mut c_void) -> Result<(), DiscordError> + Send + 'static,
+) -> Result<(), DiscordError> {
+   let id = NEXT.fetch_add(1, Ordering::Relaxed);
+   let (done, taken) = mpsc::channel();
+   pending().push(Pending {
+      id,
+      task: Box::new(task),
+      done,
+   });
+   // macOS has drawn no overlay after the targeted redraw while the
+   // shortcuts dialog was open, so a whole-window redraw follows.
+   let asked = crate::redraw::invalidate(&[crate::redraw::Target::Overlays]);
+   if asked && let Ok(result) = taken.recv_timeout(NUDGE) {
+      return result;
+   }
+   crate::accessories::invalidate_discord_windows();
+   if let Ok(result) = taken.recv_timeout(WAIT) {
+      return result;
+   }
+   let mut queue = pending();
+   if let Some(at) = queue.iter().position(|action| action.id == id) {
+      queue.remove(at);
+      return Err(DiscordError::NoWindow);
+   }
+   // Already claimed on the UI thread. Never report a cancelled share and
+   // then start it after the caller gave up.
+   drop(queue);
+   taken.recv().unwrap_or(Err(DiscordError::NoWindow))
+}
+
+/// Hands the main window the actions waiting for it.
+///
+/// # Safety
+///
+/// `window` and `app` are the main window's live `&mut Window` and `&mut App`
+/// in its overlay render, on GPUI's UI thread.
+pub unsafe fn deliver(window: *mut c_void, app: *mut c_void) {
+   if window.is_null() || app.is_null() {
+      return;
+   }
+   let waiting = mem::take(&mut *pending());
+   for Pending { task, done, .. } in waiting {
+      let _ = done.send(task(window, app));
    }
 }

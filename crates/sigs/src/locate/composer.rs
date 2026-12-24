@@ -22,6 +22,27 @@ use crate::{
    one,
 };
 
+/// DM sidebar `Vec::retain_mut` filter and Nitro/Shop/Quests render addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DmRows {
+   /// `Vec::retain_mut` on `Vec<AreaRowDescriptor>`, `(vec, env) -> ()`.
+   pub retain:     usize,
+   /// Byte offset of the `Vec`'s data pointer inside `*mut Vec`.
+   pub ptr_off:    usize,
+   /// Byte offset of the `Vec`'s length inside `*mut Vec`.
+   pub len_off:    usize,
+   /// Stride of one `AreaRowDescriptor` in bytes.
+   pub elem_size:  usize,
+   /// Byte offset of the row's render function pointer inside an element.
+   pub render_off: usize,
+   /// Render function address for `dm.nitro`.
+   pub nitro:      usize,
+   /// Render function address for `dm.shop`.
+   pub shop:       usize,
+   /// Render function address for `dm.quests`.
+   pub quests:     usize,
+}
+
 /// The chat bar's button row render, the one function loading the gift
 /// button wrapper's `gift-button.wrap` element id.
 ///
@@ -202,4 +223,280 @@ fn none_store(ix: &Index<'_>, steps: &[Step], regs: &[Regs], after: usize) -> Fo
       })
       .map(|index| steps[index].at)
       .ok_or_else(|| format!("gift button jumps to {after:#x}, after no None store"))
+}
+
+/// Locates the DM sidebar's `AreaRowDescriptor` visibility filter and the
+/// render functions of the Nitro, Shop and Quests rows.
+pub fn dm_rows(ix: &Index<'_>) -> Found<DmRows> {
+   let area = ix.source("area_rows.rs");
+   let area_starts: Vec<usize> = area.iter().map(|func| func.start).collect();
+   if area_starts.is_empty() {
+      return Err("no area_rows.rs functions found".to_owned());
+   }
+   let mut first_callees = Vec::new();
+   for func in area.iter() {
+      if let Some(callee) = func.calls().first().copied()
+         && !first_callees.contains(&callee)
+      {
+         first_callees.push(callee);
+      }
+   }
+   let mut found_retains = Vec::new();
+   for callee in first_callees {
+      let Ok(func) = ix.func(callee) else {
+         continue;
+      };
+      let callers = func.callers();
+      if !(2..=8).contains(&callers.len()) {
+         continue;
+      }
+      for caller in callers.iter() {
+         if area_starts.contains(&caller.start)
+            || caller.end - caller.start >= 256
+            || caller.calls().first() != Some(&callee)
+         {
+            continue;
+         }
+         let Ok(retain) = find_dm_retain(ix, callee, caller.start) else {
+            continue;
+         };
+         if ix.func(retain).map_or(true, |r| r.callers().len() != 1) {
+            continue;
+         }
+         let Ok((ptr_off, len_off, elem_size)) = decode_retain_layout(ix, retain) else {
+            continue;
+         };
+         let entry = (retain, ptr_off, len_off, elem_size);
+         if !found_retains.contains(&entry) {
+            found_retains.push(entry);
+         }
+      }
+   }
+   let (retain, ptr_off, len_off, elem_size) = one("dm entry points filter", &found_retains)?;
+   let nitro = row_render(ix, "dm nitro row", b"dm-nitro-row-bounds")?;
+   let shop = row_render(ix, "dm shop row", b"dm-shop-row-item")?;
+   let quests = row_render(ix, "dm quests row", b"dm-quests-ix")?;
+   let render_off = decode_render_off(ix, elem_size, [nitro, shop, quests])?;
+   Ok(DmRows {
+      retain,
+      ptr_off,
+      len_off,
+      elem_size,
+      render_off,
+      nitro,
+      shop,
+      quests,
+   })
+}
+
+fn find_dm_retain(ix: &Index<'_>, all_entries: usize, visible: usize) -> Found<usize> {
+   let func = ix.func(visible)?;
+   let calls = func.calls();
+   let after = calls
+      .iter()
+      .position(|&target| target == all_entries)
+      .ok_or_else(|| format!("visible_dm_entry_points {visible:#x} does not call {all_entries:#x}"))?;
+   let cand = *calls
+      .get(after + 1)
+      .ok_or_else(|| format!("visible_dm_entry_points {visible:#x} has no retain call"))?;
+   let cand_func = ix.func(cand)?;
+   if cand_func.end - cand_func.start <= 64 {
+      let mut targets = Vec::new();
+      for target in cand_func.calls() {
+         if ix.func(target).is_ok_and(|inner| inner.end - inner.start > 64)
+            && !targets.contains(&target)
+         {
+            targets.push(target);
+         }
+      }
+      if targets.len() == 1 {
+         return Ok(targets[0]);
+      }
+   }
+   Ok(cand)
+}
+
+fn decode_retain_layout(ix: &Index<'_>, retain: usize) -> Found<(usize, usize, usize)> {
+   let arg0 = ix
+      .isa
+      .arg(0)
+      .ok_or_else(|| "ISA has no arg0 register".to_owned())?;
+   let func = ix.func(retain)?;
+   let steps = func.steps();
+
+   let mut vec_regs = vec![arg0];
+   let mut vec_spills: Vec<(u8, isize)> = Vec::new();
+   let mut vec_loads: Vec<(usize, u8, usize)> = Vec::new();
+   for (index, step) in steps.iter().enumerate() {
+      match step.op {
+         Op::Move { dst, src } => {
+            if vec_regs.contains(&src) {
+               if !vec_regs.contains(&dst) {
+                  vec_regs.push(dst);
+               }
+            } else {
+               vec_regs.retain(|&reg| reg != dst);
+            }
+         },
+         Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset,
+            size: 8,
+         } if vec_regs.contains(&reg) => {
+            if !vec_spills.contains(&(base, offset)) {
+               vec_spills.push((base, offset));
+            }
+         },
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } if vec_spills.contains(&(base, offset)) => {
+            if !vec_regs.contains(&reg) {
+               vec_regs.push(reg);
+            }
+         },
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } if vec_regs.contains(&base) => {
+            if let Ok(off) = usize::try_from(offset)
+               && off <= 16
+               && off.is_multiple_of(8)
+               && !vec_loads.iter().any(|(_, _, seen)| *seen == off)
+            {
+               vec_loads.push((index, reg, off));
+            }
+            if reg != base {
+               vec_regs.retain(|&seen| seen != reg);
+            }
+         },
+         Op::LoadPair {
+            regs: pair,
+            base,
+            offset,
+            size: 8,
+         } if vec_regs.contains(&base) => {
+            if let Ok(off) = usize::try_from(offset)
+               && off <= 8
+               && off.is_multiple_of(8)
+            {
+               for (slot, reg) in pair.into_iter().enumerate() {
+                  let field = off + slot * 8;
+                  if field <= 16 && !vec_loads.iter().any(|(_, _, seen)| *seen == field) {
+                     vec_loads.push((index, reg, field));
+                  }
+               }
+            }
+         },
+         _ => {},
+      }
+      if vec_loads.len() >= 2 {
+         break;
+      }
+   }
+   if vec_loads.len() < 2 {
+      return Err(format!(
+         "dm rows retain {retain:#x}: expected 2 Vec field loads, got {}",
+         vec_loads.len()
+      ));
+   }
+   let (len_off, ptr_off) = order_vec_fields(&steps, vec_loads[0], vec_loads[1]);
+   let elem_size = decode_retain_stride(ix, &steps)?;
+   Ok((ptr_off, len_off, elem_size))
+}
+
+fn order_vec_fields(
+   steps: &[Step],
+   first: (usize, u8, usize),
+   second: (usize, u8, usize),
+) -> (usize, usize) {
+   let (first_idx, first_reg, first_off) = first;
+   let (second_idx, second_reg, second_off) = second;
+   if first_idx != second_idx {
+      return (first_off, second_off);
+   }
+   let used_as_base = |target: u8| {
+      steps[first_idx + 1..].iter().take(24).any(|step| {
+         matches!(
+            step.op,
+            Op::Load { base, .. } | Op::LoadIndexed { base, .. } if base == target
+         )
+      })
+   };
+   if used_as_base(first_reg) && !used_as_base(second_reg) {
+      (second_off, first_off)
+   } else {
+      (first_off, second_off)
+   }
+}
+
+fn decode_retain_stride(ix: &Index<'_>, steps: &[Step]) -> Found<usize> {
+   let sp = ix.isa.sp();
+   let collect = |slice: &[Step]| {
+      let mut strides = Vec::new();
+      for step in slice {
+         if let Op::Offset { reg, base, offset } = step.op
+            && reg == base
+            && reg != sp
+            && let Ok(stride) = usize::try_from(offset)
+            && (0x18..=0x80).contains(&stride)
+            && stride.is_multiple_of(8)
+            && !strides.contains(&stride)
+         {
+            strides.push(stride);
+         }
+      }
+      strides
+   };
+   let ret_pos = steps
+      .iter()
+      .position(|step| step.op == Op::Ret)
+      .unwrap_or(steps.len());
+   let mut strides = collect(&steps[..ret_pos]);
+   if strides.is_empty() && ret_pos < steps.len() {
+      strides = collect(&steps[ret_pos + 1..]);
+   }
+   one("dm row descriptor size", &strides)
+}
+
+fn row_render(ix: &Index<'_>, label: &str, needle: &[u8]) -> Found<usize> {
+   let sites = ix
+      .text(needle)
+      .into_iter()
+      .flat_map(|text| ix.loads_of(text..text + 1))
+      .map(|(site, _)| site);
+   ix.funcs(sites).one(label).map(|func| func.start)
+}
+
+fn decode_render_off(ix: &Index<'_>, elem_size: usize, renders: [usize; 3]) -> Found<usize> {
+   let mut found = Vec::new();
+   for render in renders {
+      let mut offs = Vec::new();
+      for slot in ix.image.pointers_to(render) {
+         let closest = ix
+            .loads_of(slot.saturating_sub(elem_size)..slot + 1)
+            .into_iter()
+            .filter(|&(_, target)| ix.location_at(target).is_none())
+            .filter_map(|(_, target)| {
+               let off = slot.checked_sub(target)?;
+               (off < elem_size && off.is_multiple_of(8)).then_some(off)
+            })
+            .min();
+         if let Some(off) = closest
+            && !offs.contains(&off)
+         {
+            offs.push(off);
+         }
+      }
+      found.push(one("dm row render slot offset", &offs)?);
+   }
+   if found[0] != found[1] || found[0] != found[2] {
+      return Err(format!("dm row render slot offsets disagree: {found:x?}"));
+   }
+   Ok(found[0])
 }

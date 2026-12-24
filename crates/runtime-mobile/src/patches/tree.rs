@@ -60,6 +60,7 @@ const ACCENT: i64 = 0xFF58_65F2;
 const DANGER: i64 = 0xFFDA_373C;
 const FILL: i64 = 0xFF4E_5058;
 const LINE: i64 = 0x33F6_F6F7;
+const PICKED: i64 = 0x3397_979F;
 
 /// Phone page ids for wasm pages, clear of the ones JS pages count up from.
 const FIRST_PAGE: u32 = 1 << 31;
@@ -204,15 +205,20 @@ fn label(text: &str, size: f64, weight: i32, color: i64) -> Draft {
    )
 }
 
-/// A label inside something pressable, which a selectable text would take
-/// the press from.
+/// A label that stays as it is under a press.
 fn caption(text: &str, size: f64, weight: i32, color: i64) -> Draft {
    let mut caption = label(text, size, weight, color);
    caption.set(Prop::SELECTABLE, None);
    caption
 }
 
+/// `draft` sending `press`, which a selectable text in it would take.
 fn pressable(mut draft: Draft, label: &str, press: Handler) -> Draft {
+   fn unselectable(draft: &mut Draft) {
+      draft.set(Prop::SELECTABLE, None);
+      draft.kids.iter_mut().for_each(unselectable);
+   }
+   unselectable(&mut draft);
    draft.set(Prop::ROLE, Some(str("button")));
    draft.set(Prop::ACCESSIBILITY_LABEL, Some(str(label)));
    draft.set(Prop::ON, Some(Value::Arr(vec![str("press")])));
@@ -297,7 +303,11 @@ pub fn draft(page: u32, node: &PageNode) -> Draft {
                (prop!("gap"), Value::F64(f64::from(gap.px()))),
                (prop!("align"), str(align(*at))),
             ],
-            kids(),
+            if *wrap {
+               kids()
+            } else {
+               side_by_side(page, node)
+            },
          )
       },
       PageKind::Column { gap, align: at } => {
@@ -317,6 +327,13 @@ pub fn draft(page: u32, node: &PageNode) -> Draft {
          columns,
       } => scroll(page, node, *max_height, *columns),
       PageKind::Text { text, style, color } => styled(text, *style, *color),
+      PageKind::Button {
+         label: text,
+         icon: None,
+         style: ButtonStyle::Ghost,
+         active,
+         disabled,
+      } => list_row(page, node, text, *active, *disabled),
       PageKind::Button {
          label: text,
          icon,
@@ -341,24 +358,7 @@ pub fn draft(page: u32, node: &PageNode) -> Draft {
             Vec::new(),
          )
       },
-      PageKind::Icon(icon) => {
-         let Some(uri) = uri(Some(icon)) else {
-            return view(ViewKind::View, Vec::new(), Vec::new());
-         };
-         let mut image = view(
-            ViewKind::Image,
-            vec![
-               (prop!("uri"), str(&uri)),
-               (prop!("width"), Value::F64(20.0)),
-               (prop!("height"), Value::F64(20.0)),
-            ],
-            Vec::new(),
-         );
-         if !matches!(icon, IconSpec::Url(_)) {
-            image.set(Prop::TINT, Some(Value::I64(MUTED)));
-         }
-         image
-      },
+      PageKind::Icon(icon) => glyph(icon),
       PageKind::Toggle { label: text, on } => toggle(page, node.key, text, *on),
       PageKind::Divider => {
          view(
@@ -491,6 +491,85 @@ fn scroll(page: u32, node: &PageNode, max_height: Option<u32>, columns: u8) -> D
       props.push((prop!("maxHeight"), Value::F64(f64::from(height))));
    }
    view(ViewKind::Scroll, props, vec![content])
+}
+
+/// `icon` in its own colors where it has any, and muted otherwise.
+fn glyph(icon: &IconSpec) -> Draft {
+   let Some(uri) = uri(Some(icon)) else {
+      return view(ViewKind::View, Vec::new(), Vec::new());
+   };
+   let mut image = view(
+      ViewKind::Image,
+      vec![
+         (prop!("uri"), str(&uri)),
+         (prop!("width"), Value::F64(20.0)),
+         (prop!("height"), Value::F64(20.0)),
+      ],
+      Vec::new(),
+   );
+   let colored = match icon {
+      IconSpec::Mana(_) => false,
+      IconSpec::Svg(svg) => svg.contains("fill=\"#") || svg.contains("stroke=\"#"),
+      IconSpec::Url(_) => true,
+   };
+   if !colored {
+      image.set(Prop::TINT, Some(Value::I64(MUTED)));
+   }
+   image
+}
+
+/// What `node` holds, for a row.
+fn side_by_side(page: u32, node: &PageNode) -> Vec<Draft> {
+   let side = |child: &PageNode| {
+      let mut kid = draft(page, child);
+      match child.kind {
+         // As on Desktop, a column gets the width its siblings leave, where a
+         // filling one would push those after it off the page.
+         PageKind::Column { .. } => {
+            kid.set(prop!("width"), None);
+            kid.set(prop!("flex"), Some(Value::F64(1.0)));
+         },
+         PageKind::Divider => {
+            kid.set(prop!("width"), Some(Value::F64(1.0)));
+            kid.set(prop!("height"), None);
+         },
+         _ => {},
+      }
+      kid
+   };
+   node.children.iter().map(side).collect()
+}
+
+/// A row of a list to pick from, which holds its children or else says `text`,
+/// with Discord's `background-mod-strong` behind the picked one.
+fn list_row(page: u32, node: &PageNode, text: &str, active: bool, disabled: bool) -> Draft {
+   let mut kids = side_by_side(page, node);
+   if kids.is_empty() {
+      kids.push(caption(text, 14.0, 500, if active { TEXT } else { MUTED }));
+   }
+   let mut row = view(
+      ViewKind::View,
+      vec![
+         (prop!("direction"), str("row")),
+         (prop!("align"), str("center")),
+         (prop!("gap"), Value::F64(8.0)),
+         (Prop::PADDING, Value::Rect([8.0, 8.0, 8.0, 8.0])),
+         (prop!("radius"), Value::F64(5.0)),
+      ],
+      kids,
+   );
+   if active {
+      row.set(prop!("background"), Some(Value::I64(PICKED)));
+   }
+   if disabled {
+      row.set(prop!("opacity"), Some(Value::F64(0.5)));
+      return row;
+   }
+   pressable(row, text, Handler::Tree {
+      page,
+      key: node.key,
+      toggle: None,
+   })
 }
 
 fn button(

@@ -48,9 +48,23 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "E:\phoenix-build\target" }
-$OutApk = if ($env:PHOENIX_OUT_APK) { $env:PHOENIX_OUT_APK } else { "E:\phoenix-build\phoenix-updated.apk" }
-$SplitDir = if ($env:PHOENIX_SPLITS) { $env:PHOENIX_SPLITS } else { Join-Path (Split-Path $RepoRoot -Parent) "arm64\dl" }
+# Where plain cargo builds: CARGO_TARGET_DIR, a `.cargo/config.toml` target-dir, or `target/`.
+$TargetDir = [IO.Path]::GetFullPath((cargo metadata --format-version 1 --no-deps --manifest-path (Join-Path $RepoRoot "Cargo.toml") | ConvertFrom-Json).target_directory)
+$OutApk = if ($env:PHOENIX_OUT_APK) { $env:PHOENIX_OUT_APK } else { Join-Path $TargetDir "phoenix-updated.apk" }
+$SplitDir = $env:PHOENIX_SPLITS
+
+# Git's MinGW dlltool writes raw-dylib import libraries its ld cannot link, so
+# take dlltool from the toolchain, with the `as` it runs from its own directory.
+function Get-WinTools {
+   $tools = Join-Path (Split-Path $TargetDir -Parent) "wintools"
+   if (-not (Test-Path (Join-Path $tools "as.exe"))) {
+      New-Item -ItemType Directory -Force $tools | Out-Null
+      $sysroot = rustup run stable-x86_64-pc-windows-gnu rustc --print sysroot
+      Copy-Item (Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained\dlltool.exe") $tools -Force
+      Copy-Item (Get-Command as.exe).Source $tools -Force
+   }
+   $tools
+}
 
 function Find-Esbuild {
    if ($env:ESBUILD -and (Test-Path $env:ESBUILD)) { return $env:ESBUILD }
@@ -210,8 +224,7 @@ if ($ResetOnboarding) {
    if (-not $Desktop) { exit 0 }
 }
 if ($Sigscan) {
-   $tools = Join-Path (Split-Path $TargetDir -Parent) "wintools"
-   if (Test-Path $tools) { $env:PATH = "$tools;$env:PATH" }
+   $env:PATH = "$(Get-WinTools);$env:PATH"
    $env:CARGO_TARGET_DIR = $TargetDir
    & cargo +stable-x86_64-pc-windows-gnu build -q --release -p sigscan
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -303,17 +316,8 @@ if ($Desktop) {
    try {
       $profileName = if ($Release) { "release" } else { "dev-fast" }
       if (-not $SkipBuild) {
-         # Git's MinGW dlltool writes raw-dylib import libraries its ld cannot
-         # link, so take dlltool from the toolchain, with the `as` it runs from
-         # its own directory, and keep Git's gcc for QuickJS and SQLite.
-         $tools = Join-Path (Split-Path $TargetDir -Parent) "wintools"
-         if (-not (Test-Path (Join-Path $tools "as.exe"))) {
-            New-Item -ItemType Directory -Force $tools | Out-Null
-            $sysroot = rustup run stable-x86_64-pc-windows-gnu rustc --print sysroot
-            Copy-Item (Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained\dlltool.exe") $tools -Force
-            Copy-Item (Get-Command as.exe).Source $tools -Force
-         }
-         $env:PATH = "$tools;$env:PATH"
+         # Keep Git's gcc for QuickJS and SQLite.
+         $env:PATH = "$(Get-WinTools);$env:PATH"
          if (-not (Get-Command gcc.exe -ErrorAction SilentlyContinue) -and (Test-Path "C:\Program Files\Git\mingw64\bin\gcc.exe")) {
             # Newer Git for Windows keeps gcc's libiconv and libwinpthread only
             # beside cc1, so gcc.exe fails to start (0xc0000135) without it.
@@ -321,9 +325,6 @@ if ($Desktop) {
             Get-ChildItem "C:\Program Files\Git\mingw64\libexec\gcc\x86_64-w64-mingw32" -Directory -ErrorAction SilentlyContinue |
                ForEach-Object { $env:PATH = "$env:PATH;$($_.FullName)" }
          }
-         # wasm-opt for the plugin bundler.
-         $buildBin = Join-Path (Split-Path $TargetDir -Parent) "bin"
-         if (Test-Path $buildBin) { $env:PATH = "$buildBin;$env:PATH" }
          $env:CARGO_TARGET_DIR = $TargetDir
          # A running Phoenix maps the DLL, so cargo can't replace it, but Windows
          # lets a mapped file be renamed.
@@ -368,6 +369,9 @@ if ($Desktop) {
 }
 
 # Build + bundle + patch + install loop
+if (-not $SplitDir) {
+   throw "Set PHOENIX_SPLITS to the folder holding base.apk, config.arm64_v8a.apk, config.xxhdpi.apk and config.en.apk"
+}
 Push-Location $RepoRoot
 try {
    $profileName = if ($Release) { "release" } else { "dev-fast" }
@@ -376,8 +380,6 @@ try {
    if (-not $SkipBuild) {
       $ndk = if ($env:ANDROID_NDK_HOME -and (Test-Path $env:ANDROID_NDK_HOME)) {
          $env:ANDROID_NDK_HOME
-      } elseif (Test-Path "C:/Users/manti/AppData/Local/Android/Sdk/ndk/26.0.10792818") {
-         "C:/Users/manti/AppData/Local/Android/Sdk/ndk/26.0.10792818"
       } else {
          (Get-ChildItem "$env:LOCALAPPDATA\Android\Sdk\ndk" | Sort-Object Name -Descending | Select-Object -First 1).FullName.Replace('\', '/')
       }
@@ -391,12 +393,7 @@ try {
          "Process"
       )
       $cleanPath = ($env:PATH -split ';' | Where-Object { $_ -notmatch 'mingw' }) -join ';'
-      $buildBin = Join-Path (Split-Path $TargetDir -Parent) "bin"
-      if (Test-Path $buildBin) {
-         $env:PATH = "$buildBin;$cleanPath"
-      } else {
-         $env:PATH = $cleanPath
-      }
+      $env:PATH = "$(Get-WinTools);$cleanPath"
 
       Write-Host "Building phoenix-loader (arm64-v8a, profile=$profileName)..."
       $cargoArgs = @("+stable-x86_64-pc-windows-gnu", "ndk", "-t", "arm64-v8a", "-P", "28", "--link-builtins", "build", "-p", "phoenix-loader")

@@ -1,0 +1,28 @@
+package sunbird:plugin@0.1.0;
+
+/// Write-only desktop exports. Requires the files grant.
+interface files {
+   enum file-error { not-on-this-platform, invalid-name, already-exists, disk, dialog }
+
+   /// Shows Save As for one new file. Cancelling returns none. An existing
+   /// file returns already-exists, even if the picker lets the user select it.
+   save-as: async func(suggested: string) -> result<option<file>, file-error>;
+
+   /// A fresh directory under Sunbird's exports folder for one export.
+   new-folder: func() -> result<folder, file-error>;
+
+   resource folder {
+      /// Creates a new file only. A name that cleans to an existing name fails.
+      create: func(suggested: string) -> result<file, file-error>;
+      /// Shows the folder in the system file manager without opening any file.
+      show: async func() -> result<_, file-error>;
+   }
+
+   /// Dropping the handle closes the file. Files remain on disk after close.
+   resource file {
+      /// The actual filename, for links between files in the same folder.
+      name: func() -> string;
+      /// Await each chunk before writing the next one.
+      write: async func(chunk: list<u8>) -> result<_, file-error>;
+   }
+}

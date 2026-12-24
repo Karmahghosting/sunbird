@@ -92,7 +92,7 @@ fn label(text: &str, size: f64, weight: i32, color: i64) -> Draft {
    ])
 }
 
-fn pressable(mut draft: Draft, press: Handler) -> Draft {
+pub fn pressable(mut draft: Draft, press: Handler) -> Draft {
    draft.set(Prop::ROLE, Some(str("button")));
    draft.set(Prop::ON, Some(Value::Arr(vec![str("press")])));
    draft.press = Some(press);

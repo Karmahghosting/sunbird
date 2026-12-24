@@ -75,6 +75,15 @@ pub struct Options<'a> {
 /// returns its id. Nothing is sent to Discord.
 #[must_use]
 pub fn add(channel_id: &str, content: &str, options: &Options<'_>) -> Option<String> {
+   add_for(channel_id, content, options, None)
+}
+
+pub(crate) fn add_for(
+   channel_id: &str,
+   content: &str,
+   options: &Options<'_>,
+   target: Option<gateway::Destination>,
+) -> Option<String> {
    let event = gateway::event("MESSAGE_CREATE")?;
    let now = SystemTime::now()
       .duration_since(UNIX_EPOCH)
@@ -112,7 +121,7 @@ pub fn add(channel_id: &str, content: &str, options: &Options<'_>) -> Option<Str
       },
    };
    let json = serde_json::to_string(&message).expect("a local message serializes");
-   gateway::enqueue(event, json);
+   gateway::enqueue_for(event, json, target);
    Some(id)
 }
 
@@ -128,11 +137,15 @@ pub fn update(message: String) -> bool {
 
 #[must_use]
 pub fn delete(channel_id: &str, id: &str) -> bool {
+   delete_for(channel_id, id, None)
+}
+
+pub(crate) fn delete_for(channel_id: &str, id: &str, target: Option<gateway::Destination>) -> bool {
    let Some(event) = gateway::event("MESSAGE_DELETE") else {
       return false;
    };
    let json = serde_json::to_string(&Deleted { id, channel_id }).expect("a delete serializes");
-   gateway::enqueue(event, json);
+   gateway::enqueue_for(event, json, target);
    true
 }
 

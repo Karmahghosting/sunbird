@@ -90,6 +90,8 @@ struct Manifest {
    unlisted:    bool,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    min_discord: Option<String>,
+   #[serde(default, skip_serializing)]
+   min_sunbird: Option<String>,
 }
 
 /// One line of output per plugin.
@@ -230,6 +232,7 @@ fn finish(name: &str, target: &Path, out: &Path, build: Build) -> misstep::Resul
    let listed = manifest(&module)
       .context("the module has no sunbird:manifest section, call sunbird_sdk::plugin!")?
       .context("sunbird:manifest needs description, version and author")?;
+   check_settings(name, &module, listed.min_sunbird.as_deref())?;
    let component = wit_component::ComponentEncoder::default()
       .module(&module)
       .and_then(|encoder| encoder.validate(true).encode())
@@ -242,6 +245,31 @@ fn finish(name: &str, target: &Path, out: &Path, build: Build) -> misstep::Resul
       name:     name.to_owned(),
       manifest: listed,
    })
+}
+
+/// Check the imports left after optimization, so hand-written pages and
+/// derived settings have the same loader requirement.
+fn check_settings(name: &str, module: &[u8], minimum: Option<&str>) -> misstep::Result<()> {
+   const PAGE: &str = "2026.12.19.2012";
+   if minimum.is_some_and(|version| version >= PAGE) {
+      return Ok(());
+   }
+   for payload in wasmparser::Parser::new(0).parse_all(module) {
+      if let wasmparser::Payload::ImportSection(imports) = payload? {
+         for import in imports.into_imports() {
+            let import = import?;
+            if import.module == "sunbird:plugin/settings@0.1.0"
+               && matches!(import.name, "define-page" | "get-list" | "set-list")
+            {
+               bail!(
+                  "{name}: settings.{} requires min_sunbird: \"{PAGE}\" or later",
+                  import.name
+               );
+            }
+         }
+      }
+   }
+   Ok(())
 }
 
 fn manifest(bytes: &[u8]) -> Option<serde_json::Result<Manifest>> {

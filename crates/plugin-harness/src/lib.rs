@@ -9,10 +9,10 @@
 mod app;
 mod cache;
 mod discord;
+mod go_live;
 mod live;
 mod probe;
 mod recorder;
-mod server;
 mod session;
 
 pub use app::{
@@ -23,33 +23,49 @@ pub use app::{
    Button,
    Change,
    Channel,
+   ChannelAction,
    Draft,
    Event,
+   Keys,
+   MediaButton,
    Message,
    Method,
    Panel,
    Posted,
+   Preview,
    Read,
    Received,
    Routine,
    Server,
+   ServerAction,
    User,
    UserAction,
    run,
+   run_with_settings,
+   run_with_storage,
 };
 pub use discord::Device;
-pub use live::Live;
+pub use go_live::Stream;
+pub use live::{
+   Live,
+   Microcord,
+};
+pub use phoenix_runtime::HeldKeys;
 pub use probe::{
    Report,
    buttons,
    canary,
    probe,
 };
-pub use recorder::Host;
-pub use server::{
-   serve,
-   sign_in,
+pub use phoenix_runtime::{
+   DmChannelMove,
+   DmListLayoutSpec,
+   DmSectionEvent,
+   DmSectionMove,
+   DmSectionOrder,
+   DmSectionSpec,
 };
+pub use recorder::Host;
 pub use session::{
    Error,
    Paths,
@@ -70,10 +86,18 @@ pub use session::{
 #[macro_export]
 macro_rules! scenario {
    ($name:ident, | $app:ident | $body:block) => {
+      $crate::scenario!($name, storage = None, |$app| $body);
+   };
+   ($name:ident, storage = $storage:expr, | $app:ident | $body:block) => {
+      $crate::scenario!($name, storage = $storage, settings = &[], |$app| $body);
+   };
+   ($name:ident, storage = $storage:expr, settings = $settings:expr, | $app:ident | $body:block) => {
       #[test]
       fn $name() {
-         $crate::run(
+         $crate::run_with_settings(
             concat!(module_path!(), "::", stringify!($name)),
+            $storage,
+            $settings,
             |$app: &$crate::App| $body,
          );
       }

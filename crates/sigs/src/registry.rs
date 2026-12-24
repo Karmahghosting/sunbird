@@ -456,11 +456,12 @@ fn walk_from_slot(image: &Image<'_>, start: usize) -> Vec<GatewayEntry> {
 
 /// The one flat table holding `seed`. A match whose walk finds no neighbouring
 /// record is skipped: 2.0.101086 keeps a `&str` naming `READY_SUPPLEMENTAL`
-/// right before a vtable whose first word starts a function.
+/// right before a vtable whose first word starts a function. On Intel macOS
+/// that copy of the name can precede the one the table points at.
 fn walk_flat(image: &Image<'_>, seed: &'static str) -> Result<Vec<GatewayEntry>, Error> {
    let mut seeds = table_entries(image, seed, 2 * image.pointer_width)
-      .next()
-      .unwrap_or_default();
+      .flatten()
+      .collect::<Vec<_>>();
    seeds.sort_unstable();
    seeds.dedup();
    let mut tables = seeds
@@ -631,4 +632,35 @@ fn table_entries<'image>(
             .collect::<Vec<_>>()
       })
       .filter(|group| !group.is_empty())
+}
+
+#[test]
+fn session_table_can_use_a_later_copy_of_its_seed() {
+   use phoenix_hook::image::{Format, Segment};
+   use crate::index::test_image::{BASE, image};
+
+   let mut text = vec![0xC3; 2];
+   let mut data = Vec::new();
+   let mut record = |data: &mut Vec<u8>, name: &str, handler| {
+      for word in [BASE + text.len(), name.len(), handler] {
+         data.extend_from_slice(&word.to_le_bytes());
+      }
+      text.extend_from_slice(name.as_bytes());
+   };
+   record(&mut data, DOMAIN_SEED, BASE);
+   data.extend_from_slice(&0usize.to_le_bytes());
+   record(&mut data, DOMAIN_SEED, BASE + 1);
+   record(&mut data, "RESUMED", BASE);
+
+   let mut image = image(Format::MachO, text);
+   image.pointer_width = size_of::<usize>();
+   image.segments.push(Segment {
+      addr:       0x4000,
+      bytes:      data.into(),
+      executable: false,
+      writable:   false,
+   });
+   let table = walk_flat(&image, DOMAIN_SEED).unwrap();
+   assert_eq!(table.len(), 2);
+   assert_eq!(table[0].handler, BASE + 1);
 }

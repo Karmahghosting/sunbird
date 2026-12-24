@@ -728,26 +728,48 @@ fn sunbird_title(sret: *mut c_void, title: &Title) -> *mut c_void {
    // name.
    const HASH: u64 = 0x5355_4E42_4952_4400;
    let tab = gpui::selected_tab();
-   let key = tab.id();
-   let name = tab.title();
+   // SAFETY: `sret` is the caller's slot for a page's name, which translate
+   // fills with the same type.
+   unsafe { translate(title, sret, tab.id(), HASH + tab as u64, tab.title()) }
+}
 
+/// Fills `sret` with the text of `key`, or `english` when the language
+/// Discord shows has none.
+///
+/// # Safety
+///
+/// `sret` is writable for a `SharedString`.
+unsafe fn translate(
+   title: &Title,
+   sret: *mut c_void,
+   key: &'static str,
+   hash: u64,
+   english: &'static str,
+) -> *mut c_void {
    let default = Untranslated {
-      text: name.as_ptr(),
-      len:  name.len(),
+      text: english.as_ptr(),
+      len:  english.len(),
       one:  1,
       zero: 0,
    };
-   // SAFETY: `sret` is the caller's slot for a page's name, which translate
-   // fills with the same type; the key and default are static.
-   unsafe {
-      (title.translate)(
-         sret,
-         key.as_ptr(),
-         key.len(),
-         HASH + tab as u64,
-         &raw const default,
-      )
-   }
+   // SAFETY: the caller's `sret`; the key and default are static.
+   unsafe { (title.translate)(sret, key.as_ptr(), key.len(), hash, &raw const default) }
+}
+
+/// Discord's text for `key`, whose `xxh64` is `hash`, in the language it
+/// shows, `None` when translate didn't decode. What an `Arc` answer holds is
+/// never freed, so callers keep it.
+pub fn translated(key: &'static str, hash: u64, english: &'static str) -> Option<String> {
+   let title = TITLE.get()?;
+   let mut text = SharedString::from_static("");
+   // SAFETY: `text` is a `SharedString`, read back right after.
+   let (at, len) = unsafe {
+      translate(title, (&raw mut text).cast(), key, hash, english);
+      SharedString::text_at((&raw const text).cast())
+   }?;
+   // SAFETY: `text` lives and holds `len` bytes at `at`.
+   let text = unsafe { std::slice::from_raw_parts(at, len) };
+   String::from_utf8(text.to_vec()).ok()
 }
 
 /// The header's call of the page-name function for its title.

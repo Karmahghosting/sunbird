@@ -88,13 +88,89 @@ pub fn send_within(
    request: Request,
    allowed: impl Fn(&str) -> bool,
 ) -> Result<Response, FetchError> {
-   send_within_using(request, allowed, send)
+   follow(request, allowed, send)
 }
 
-fn send_within_using(
+/// Whether `url` is plain http on the machine's own network, where TLS is
+/// not needed: localhost, `.local` hosts, loopback, private and link-local
+/// addresses.
+#[must_use]
+pub fn local_http(url: &str) -> bool {
+   let Some(rest) = url.strip_prefix("http://") else {
+      return false;
+   };
+   let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+   let host = authority.rsplit('@').next().unwrap_or(authority);
+   let host = if let Some(rest) = host.strip_prefix('[') {
+      let Some((inner, _)) = rest.split_once(']') else {
+         return false;
+      };
+      inner
+   } else {
+      host.split(':').next().unwrap_or(host)
+   };
+   if host.is_empty() {
+      return false;
+   }
+   let trimmed = host.trim_end_matches('.');
+   if trimmed.eq_ignore_ascii_case("localhost")
+      || (trimmed.len() > ".local".len()
+         && trimmed[trimmed.len() - ".local".len()..].eq_ignore_ascii_case(".local"))
+   {
+      return true;
+   }
+   trimmed.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+      match ip {
+         std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+         std::net::IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+         },
+      }
+   })
+}
+
+
+pub(crate) fn send_plugin(
+   request: Request,
+   permissions: &crate::permissions::Permissions,
+   hosts: Option<&[String]>,
+) -> Result<Response, FetchError> {
+   // Foundation's synchronous loader reports the final URL only after it
+   // has followed redirects. It cannot enforce a per-hop restriction.
+   if cfg!(target_os = "ios") && hosts.is_some() {
+      return Err(FetchError::Platform {
+         url:     request.url,
+         message: "restricted redirects unavailable on iOS".to_owned(),
+      });
+   }
+   send_within(request, |url| {
+      permissions.fetch(url) && permitted(url, hosts)
+   })
+}
+
+fn permitted(url: &str, hosts: Option<&[String]>) -> bool {
+   let Some(hosts) = hosts else { return true };
+   let Some(rest) = url.strip_prefix("https://") else {
+      return false;
+   };
+   // Reject ambiguous authorities instead of guessing which host the OS
+   // will read from credentials, escapes or backslashes.
+   let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+   let host = authority.strip_suffix(":443").unwrap_or(authority);
+   !host.is_empty()
+      && host
+         .bytes()
+         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+      && hosts
+         .iter()
+         .any(|allowed| host.eq_ignore_ascii_case(allowed))
+}
+
+fn follow(
    mut request: Request,
    allowed: impl Fn(&str) -> bool,
-   send: impl Fn(&Request) -> Result<Response, FetchError>,
+   mut send: impl FnMut(&Request) -> Result<Response, FetchError>,
 ) -> Result<Response, FetchError> {
    request.follow_redirects = false;
    for _ in 0..=REDIRECTS {
@@ -212,7 +288,7 @@ fn binary_get_using(
       binary_origin(target).is_some_and(|(next, next_port)| next_port == port && next.eq_ignore_ascii_case(host))
          && allowed(target)
    };
-   send_within_using(
+   follow(
       Request { url: url.to_owned(), method: "GET".to_owned(), headers: Vec::new(), body: None, follow_redirects: false },
       allowed,
       |request| {
@@ -235,13 +311,19 @@ fn binary_get_using(
 fn origin(url: &str) -> String {
    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+   let authority = authority
+      .strip_suffix(":443")
+      .filter(|_| scheme.eq_ignore_ascii_case("https"))
+      .unwrap_or(authority);
    format!("{scheme}://{authority}").to_ascii_lowercase()
 }
 
 /// `location` read against `base`, per RFC 3986's reference forms.
 pub(crate) fn resolve(base: &str, location: &str) -> String {
-   if location.starts_with("http://") || location.starts_with("https://") {
-      return location.to_owned();
+   for scheme in ["http://", "https://"] {
+      if location.get(..scheme.len()).is_some_and(|it| it.eq_ignore_ascii_case(scheme)) {
+         return format!("{scheme}{}", &location[scheme.len()..]);
+      }
    }
    let (scheme, rest) = base.split_once("://").unwrap_or(("https", base));
    if let Some(path) = location.strip_prefix("//") {
@@ -265,6 +347,164 @@ pub(crate) fn resolve(base: &str, location: &str) -> String {
    }
    let dir = path.rfind('/').map_or("/", |at| &path[..=at]);
    format!("{scheme}://{authority}{dir}{location}")
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   const PAGE: &str = "https://mirror.example/post/1";
+
+   fn reply(location: Option<&str>) -> Response {
+      Response {
+         status:  if location.is_some() { 302 } else { 200 },
+         headers: location
+            .into_iter()
+            .map(|url| ("location".to_owned(), url.to_owned()))
+            .collect(),
+         body:    Vec::new(),
+      }
+   }
+
+   fn redirects(
+      hosts: Option<&[String]>,
+      hops: &[&str],
+   ) -> (Vec<String>, Result<Response, FetchError>) {
+      let mut sent = Vec::new();
+      let request = Request {
+         url:              PAGE.to_owned(),
+         method:           "GET".to_owned(),
+         headers:          Vec::new(),
+         body:             None,
+         follow_redirects: true,
+      };
+      let result = follow(
+         request,
+         |url| permitted(url, hosts),
+         |request| {
+            assert!(!request.follow_redirects);
+            let location = hops.get(sent.len());
+            sent.push(request.url.clone());
+            Ok(reply(location.copied()))
+         },
+      );
+      (sent, result)
+   }
+
+   #[test]
+   fn reads_schemes_and_the_default_port_either_way() {
+      assert_eq!(resolve(PAGE, "HTTPS://cdn.example/a"), "https://cdn.example/a");
+      assert_eq!(origin("https://Mirror.example:443/a"), origin(PAGE));
+      assert_ne!(origin("http://mirror.example:443/"), origin("http://mirror.example/"));
+   }
+
+   #[test]
+   fn checks_every_hop_before_sending() {
+      let allowed = ["mirror.example".to_owned(), "cdn.example".to_owned()];
+      let next = "https://CDN.example:443/image";
+      let (sent, result) = redirects(Some(&allowed), &["/photo", next]);
+      assert_eq!(sent, [PAGE, "https://mirror.example/photo", next]);
+      assert_eq!(result.unwrap().status, 200);
+
+      for refused in [
+         "//other.example/a",
+         "https://cdn.example.other.example/",
+         "https://cdn.example@other.example/",
+         "https://other.example@cdn.example/",
+         "https://cdn.example:8000/",
+         "https://cdn.example\\@other.example/",
+         "https://cdn%2eexample/",
+         "http://cdn.example/",
+      ] {
+         let (sent, result) = redirects(Some(&allowed), &[next, refused]);
+         assert_eq!(sent, [PAGE, next], "{refused}");
+         assert!(
+            matches!(result, Err(FetchError::Redirected { .. })),
+            "{refused}"
+         );
+      }
+   }
+
+   #[test]
+   fn strips_credentials_only_when_crossing_origins() {
+      let request = Request {
+         url:              PAGE.to_owned(),
+         method:           "GET".to_owned(),
+         headers:          ["Authorization", "cookie", "Proxy-Authorization", "Accept"]
+            .map(|name| (name.to_owned(), String::new()))
+            .into(),
+         body:             None,
+         follow_redirects: true,
+      };
+      let mut hops = ["/photo", "https://cdn.example/image"].into_iter();
+      let result = follow(
+         request,
+         |_| true,
+         |request| {
+            let location = hops.next();
+            if location.is_some() {
+               assert_eq!(request.headers.len(), 4);
+            } else {
+               assert!(matches!(request.headers.as_slice(), [(name, _)] if name == "Accept"));
+            }
+            Ok(reply(location))
+         },
+      );
+      assert_eq!(result.unwrap().status, 200);
+   }
+
+   #[test]
+   fn no_redirects_and_default_redirects_are_distinct() {
+      let other = "https://other.example/1";
+      let (sent, result) = redirects(Some(&[]), &[other]);
+      assert_eq!(sent, [PAGE]);
+      assert!(matches!(result, Err(FetchError::Redirected { .. })));
+      let (sent, result) = redirects(None, &[other]);
+      assert_eq!(sent, [PAGE, other]);
+      assert_eq!(result.unwrap().status, 200);
+      assert!(matches!(
+         redirects(None, &["http://other.example/"]).1,
+         Err(FetchError::Redirected { .. })
+      ));
+   }
+
+   #[test]
+   fn stops_a_redirect_loop_at_the_limit() {
+      let hosts = ["mirror.example".to_owned()];
+      assert!(redirects(Some(&hosts), &[PAGE; REDIRECTS]).1.is_ok());
+      let (sent, result) = redirects(Some(&hosts), &[PAGE; REDIRECTS + 1]);
+      assert_eq!(sent.len(), REDIRECTS + 1);
+      assert!(
+         matches!(result, Err(FetchError::Platform { message, .. }) if message.contains("redirects"))
+      );
+   }
+
+   #[test]
+   fn local_http_takes_only_this_network() {
+      use super::local_http;
+
+      for url in [
+         "http://localhost:8765/manifest.json",
+         "http://192.168.1.20/x",
+         "http://10.0.0.2:80/x?y",
+         "http://172.16.4.4/x",
+         "http://127.0.0.1/x",
+         "http://[::1]:9000/x",
+         "http://phone.local/x",
+         "http://user@192.168.0.2/x",
+      ] {
+         assert!(local_http(url), "{url}");
+      }
+      for url in [
+         "https://example.com/x",
+         "http://example.com/x",
+         "http://8.8.8.8/x",
+         "http://172.32.0.1/x",
+         "ftp://192.168.1.1/x",
+      ] {
+         assert!(!local_http(url), "{url}");
+      }
+   }
 }
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]

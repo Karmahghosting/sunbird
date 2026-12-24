@@ -42,18 +42,31 @@ struct Options {
       default = ""
    )]
    blacklisted_guild_ids: String,
+   #[setting(
+      key = "textOnly",
+      title = "Text-only button",
+      description = "Show the button as plain text, with no background",
+      default = false
+   )]
+   text_only:             bool,
+}
+
+/// Holds the mount too, since dropping it removes the button.
+struct ListButton {
+   node:     Node,
+   _mounted: Mounted,
 }
 
 thread_local! {
-   static BUTTON: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   static BUTTON: RefCell<Option<ListButton>> = const { RefCell::new(None) };
    static BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
-fn look() -> Component {
+fn look(text_only: bool) -> Component {
    Component::Button(Button {
       label:    "Read All".to_owned(),
       icon:     None,
-      style:    ButtonStyle::Secondary,
+      style:    if text_only { ButtonStyle::Ghost } else { ButtonStyle::Secondary },
       active:   false,
       disabled: false,
    })
@@ -171,14 +184,19 @@ struct ReadAll;
    grants: [discord_write, gateway],
    settings: Options,
    description: "Adds a button under Home in the server list that marks every server as read (Desktop)",
-   version: "1.2.1",
+   version: "1.3.0",
    author: "acasamit, toxin.zero",
 )]
 impl Plugin for ReadAll {
    async fn init() -> Result<(), String> {
-      let node = Node::create(0, &look())?;
+      let node = Node::create(0, &look(Options::load().text_only))?;
       match mount(Slot::ServerList.name(), &node) {
-         Ok(mounted) => BUTTON.set(Some(mounted)),
+         Ok(mounted) => {
+            BUTTON.set(Some(ListButton {
+               node,
+               _mounted: mounted,
+            }));
+         },
          Err(err) => {
             write(
                Level::Info,
@@ -187,6 +205,19 @@ impl Plugin for ReadAll {
          },
       }
       Ok(())
+   }
+
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      if !matches!(key, OptionsKey::TextOnly) {
+         return;
+      }
+      BUTTON.with_borrow(|button| {
+         if let Some(button) = button
+            && let Err(err) = button.node.update(&look(options.text_only))
+         {
+            write(Level::Warn, &format!("read-all: button style: {}", err.name()));
+         }
+      });
    }
 
    async fn ui_event(_tag: u32, event: ui_handler::Event, _place: sunbird::plugin::types::Place) {

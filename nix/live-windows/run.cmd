@@ -3,7 +3,7 @@ echo run.cmd started> COM1
 set DISK=%~d0
 set DATA=%LOCALAPPDATA%\DiscordPhoenix
 mkdir %DATA%\sunbird\plugins
-copy /y %DISK%\fake\*.json %DATA%\ > nul
+copy /y %DISK%\profile\*.json %DATA%\ > nul
 copy /y %DISK%\plugins\*.wasm %DATA%\sunbird\plugins\ > nul
 rem The probe installs the canary itself, and a first start would open Sunbird's welcome dialog.
 del %DATA%\sunbird\plugins\canary.wasm

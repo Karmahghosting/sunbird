@@ -131,6 +131,14 @@ pub fn queue_insert_composer(text: &str) -> Result<(), phoenix_runtime::UiRefusa
    }
 }
 
+/// The open message box's text as the mirror last saw it change.
+pub fn composer_text() -> Option<String> {
+   patches()
+      .mirror
+      .composer()
+      .map(|(_, text)| text.to_owned())
+}
+
 /// Appends `text` to the open message box and sends whether one was open.
 pub(super) fn insert_composer(text: &str, answer: &std::sync::mpsc::SyncSender<bool>) -> Vec<Op> {
    let current = patches()

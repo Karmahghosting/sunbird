@@ -7,6 +7,7 @@
 //!
 //! Each OS implements `DesktopHost`; everything above it is shared here.
 
+#[cfg(windows)] pub mod global_keys;
 #[cfg(target_os = "linux")] mod linux;
 #[cfg(target_os = "macos")] mod macos;
 #[cfg(windows)] mod webview;
@@ -54,6 +55,9 @@ pub struct TrayConfig {
    pub on_check_updates: Option<Arc<dyn Fn() + Send + Sync>>,
    /// Restarts Discord with every plugin off for one start.
    pub on_safe_restart:  Option<Arc<dyn Fn() + Send + Sync>>,
+   /// Whether the icon shows at start; [`set_tray_icon`] changes it later.
+   /// The hotkeys work either way.
+   pub show_icon:        bool,
 }
 
 /// What the tray menu offers, the same on every OS.
@@ -219,6 +223,11 @@ trait DesktopHost {
       None
    }
 
+   /// The pointer from the top left corner of Discord's window, in points.
+   fn pointer_in_window() -> Option<(f32, f32)> {
+      None
+   }
+
    /// Discord's own window in points, which is what a floating element is
    /// placed inside. `None` where this OS cannot find it.
    fn window_size() -> Option<(f32, f32)> {
@@ -231,9 +240,9 @@ trait DesktopHost {
       Err(Error::Unsupported)
    }
 
-   /// Asks for one file matching `pick` with the native picker.
-   fn pick_path(_pick: &Pick) -> Option<PathBuf> {
-      None
+   /// A suggested name switches the native picker from Open to Save As.
+   fn pick_path(_pick: &Pick, _save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+      Err(Error::Unsupported)
    }
 
    fn notify(_title: &str, _body: &str) {}
@@ -254,6 +263,10 @@ trait DesktopHost {
 
    /// Starts the tray and hotkeys after [`config`] is set.
    fn start_tray() {}
+
+   /// Adds or removes the tray icon to match [`tray_icon_shown`], from any
+   /// thread without waiting.
+   fn sync_tray_icon() {}
 
    /// Shows a native warning box and waits until it is dismissed.
    fn alert(_title: &str, _body: &str) {}
@@ -298,10 +311,30 @@ fn config() -> Option<&'static TrayConfig> {
    CONFIG.get()
 }
 
+/// Whether the user wants the tray icon. Backends read it each time they
+/// add or remove the icon, so racing changes end on the last one.
+static TRAY_ICON: AtomicBool = AtomicBool::new(true);
+
+#[cfg_attr(
+   not(any(windows, target_os = "linux", target_os = "macos")),
+   allow(dead_code, reason = "no tray backend on this target")
+)]
+fn tray_icon_shown() -> bool {
+   TRAY_ICON.load(Ordering::Acquire)
+}
+
 /// Starts the desktop system tray icon, which opens `DevTools`.
 pub fn start_tray(config: TrayConfig) {
+   TRAY_ICON.store(config.show_icon, Ordering::Release);
    let _ = CONFIG.set(config);
    Os::start_tray();
+}
+
+/// Shows or hides the tray icon (the menu bar icon on macOS) without a
+/// restart. Never waits, so Discord's UI thread may call it.
+pub fn set_tray_icon(shown: bool) {
+   TRAY_ICON.store(shown, Ordering::Release);
+   Os::sync_tray_icon();
 }
 
 /// The `DevTools` shortcut as Sunbird's pages name it: Command on macOS, where
@@ -390,6 +423,11 @@ impl Pick {
       label:      "Themes",
       extensions: &["css", "json"],
    };
+   pub const PLUGIN_LIST: Self = Self {
+      title:      "Import Sunbird Plugin List (.json)",
+      label:      "Plugin Lists",
+      extensions: &["json"],
+   };
    /// Any file, for a plugin command that takes one.
    pub const ANY: Self = Self {
       title:      "Choose a File for the Command",
@@ -416,13 +454,29 @@ impl Pick {
 /// Opens the native OS file picker for one file matching `pick`.
 #[must_use]
 pub fn pick_path(pick: &Pick) -> Option<PathBuf> {
-   Os::pick_path(pick)
+   Os::pick_path(pick, None).ok().flatten()
+}
+
+/// Asks where to save a new file. Blocks until the user chooses or cancels.
+pub fn save_path(suggested: &str) -> Result<Option<PathBuf>, Error> {
+   let pick = Pick {
+      title: "Save As",
+      ..Pick::ANY
+   };
+   Os::pick_path(&pick, Some(suggested))
 }
 
 /// The pointer now, or `None` where this OS has no reader yet.
 #[must_use]
 pub fn pointer() -> Option<Pointer> {
    Os::pointer()
+}
+
+/// The pointer from the top left corner of Discord's window, or `None` where
+/// this OS has no reader.
+#[must_use]
+pub fn pointer_in_window() -> Option<(f32, f32)> {
+   Os::pointer_in_window()
 }
 
 /// Whether this OS can answer [`pointer`] at all: Linux only once the
@@ -459,7 +513,7 @@ pub fn window_size() -> Option<(f32, f32)> {
 /// install (`(file_name, bytes)`).
 #[must_use]
 pub fn pick_plugin_file() -> Option<(String, Vec<u8>)> {
-   let path = Os::pick_path(&Pick::PLUGIN)?;
+   let path = pick_path(&Pick::PLUGIN)?;
    let name = path.file_name()?.to_string_lossy().into_owned();
    let bytes = std::fs::read(&path).ok()?;
    Some((name, bytes))

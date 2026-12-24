@@ -3,6 +3,7 @@
 //! plugins' SQL finds them.
 
 use std::{
+   collections::BTreeMap,
    iter,
    path::Path,
 };
@@ -15,10 +16,7 @@ use phoenix_runtime::{
    discord::DiscordError,
    store::StoreError,
 };
-use serde::{
-   Deserialize,
-   Serialize,
-};
+use serde::Serialize;
 
 use crate::{
    cache::{
@@ -26,20 +24,35 @@ use crate::{
       Row,
       Table,
    },
+   go_live::GoLive,
    recorder::ACCOUNT,
 };
 
 #[derive(Default)]
 struct Channel {
-   unread:   bool,
-   muted:    bool,
-   mentions: u32,
+   unread:     bool,
+   muted:      bool,
+   mentions:   u32,
+   kind:       u8,
+   recipients: Vec<u64>,
    /// The newest message's id.
-   last:     Option<u64>,
+   last:       Option<u64>,
+   cached:     Cached,
+}
+
+/// How the cache keeps a channel next to what Discord knows of it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Cached {
+   #[default]
+   Current,
+   /// Never opened, so the cache keeps no read state for it.
+   Unopened,
+   /// Its row in `channels` names the message before the newest, which only
+   /// its read state has.
+   Stale,
 }
 
 struct Server {
-   name:     String,
    muted:    bool,
    channels: Vec<u64>,
    members:  Vec<(u64, Member)>,
@@ -71,8 +84,10 @@ pub fn username(user: u64) -> String {
    format!("user{user}")
 }
 
-/// Ids count up from here, clear of the ones tests make up.
-const FIRST: u64 = 1_000_000;
+/// Ids count up from here, clear of the ones tests make up and past 40 bits,
+/// below which the desktop runtime takes an id for something other than a
+/// user and draws no member decorations for it.
+const FIRST: u64 = 1 << 50;
 
 #[derive(Default)]
 pub struct Discord {
@@ -93,19 +108,13 @@ pub struct Discord {
    hidden:    bool,
    /// The language Discord is set to, American English when empty.
    language:  String,
-   /// The messages a channel shows, oldest first.
-   said:      Vec<Said>,
+   /// Messages Phoenix has flushed to SQLite, independent of gateway delivery.
+   pub(crate) cached: BTreeMap<String, Vec<u8>>,
    last_said: u64,
-   /// The users the account blocks.
-   blocked:   Vec<u64>,
-}
+   go_live:   GoLive,
 
-struct Said {
-   id:      u64,
-   channel: u64,
-   author:  u64,
-   content: String,
-   edited:  bool,
+   /// Server folders in the account's settings, in sidebar order.
+   pub folders: Vec<u64>,
 }
 
 /// A server as `GET /users/@me/guilds?with_counts=true` lists one.
@@ -118,13 +127,7 @@ struct Counted {
 
 /// The one switch in the account's settings the harness keeps.
 pub const SHOW_CURRENT_GAME: &str = "status.show_current_game";
-
-/// `{"settings"}` in base64, how Discord's API carries a settings protobuf
-/// both ways.
-#[derive(Serialize, Deserialize)]
-struct Encoded {
-   settings: String,
-}
+pub const DISABLE_STREAM_PREVIEWS: &str = "voice_and_video.disable_stream_previews";
 
 /// A protobuf varint off the front of `bytes`.
 fn varint(bytes: &mut &[u8]) -> Option<u64> {
@@ -183,7 +186,7 @@ fn message(proto: &[u8], number: u64) -> Option<&[u8]> {
 
 /// `status.show_current_game` in a `PreloadedUserSettings`, or `None` when
 /// it leaves it out, as a partial write of other settings does.
-fn shown_in(proto: &[u8]) -> Option<bool> {
+pub fn shown_in(proto: &[u8]) -> Option<bool> {
    let wrapped = message(message(proto, 11)?, 3)?;
    Some(
       fields(wrapped)?
@@ -247,33 +250,26 @@ impl Discord {
    ///
    /// When `key` is a switch the harness does not keep.
    pub fn set_switch(&mut self, key: &str, on: bool) -> Result<(), DiscordError> {
-      if key != SHOW_CURRENT_GAME {
-         return Err(DiscordError::SettingRefused {
-            setting: key.to_owned(),
-         });
+      match key {
+         SHOW_CURRENT_GAME => self.hidden = !on,
+         DISABLE_STREAM_PREVIEWS => self.go_live.previews_off = on,
+         _ => {
+            return Err(DiscordError::SettingRefused {
+               setting: key.to_owned(),
+            });
+         },
       }
-      self.hidden = !on;
       Ok(())
    }
 
-   /// Takes `PATCH /users/@me/settings-proto/1`'s body, and gives what
-   /// Discord answers, the account's whole settings after it.
-   pub fn write_settings(&mut self, body: &[u8]) -> Option<Vec<u8>> {
-      let written = serde_json::from_slice::<Encoded>(body).ok()?;
-      let proto = STANDARD.decode(written.settings).ok()?;
-      if let Some(shown) = shown_in(&proto) {
-         self.hidden = !shown;
-      }
-      Some(self.settings_reply())
+   pub const fn go_live(&mut self) -> &mut GoLive {
+      &mut self.go_live
    }
 
-   /// What `GET /users/@me/settings-proto/1` answers: the account's
-   /// `PreloadedUserSettings` in base64.
-   pub fn settings_reply(&self) -> Vec<u8> {
-      serde_json::to_vec(&Encoded {
-         settings: STANDARD.encode(self.preloaded()),
-      })
-      .unwrap_or_default()
+   /// Puts the account in a new voice channel of `server`.
+   pub fn join_call(&mut self, server: u64) {
+      let channel = self.add_channel(Some(server));
+      self.go_live.join(server, channel);
    }
 
    pub fn set_language(&mut self, language: &str) {
@@ -372,7 +368,6 @@ impl Discord {
    pub fn add_server(&mut self) -> u64 {
       let id = self.next();
       self.servers.push((id, Server {
-         name:     format!("server {}", self.servers.len() + 1),
          muted:    false,
          channels: Vec::new(),
          members:  Vec::new(),
@@ -427,6 +422,9 @@ impl Discord {
          bot:          false,
          premium_type: 2,
       })?];
+      for (key, json) in &self.cached {
+         rows.push(Row(Table::Messages, key.clone(), json.clone()));
+      }
       for user in &self.users {
          rows.push(Row::new(Table::Users, cache::key(*user), &cache::User {
             id:            user.to_string(),
@@ -470,25 +468,36 @@ impl Discord {
             .map(|(server, _)| *server);
          // A DM's key was not read off a real cache: server 0 is a guess.
          let key = cache::key_in(server.unwrap_or(0), *id);
+         let listed = if channel.cached == Cached::Stale {
+            channel.last.map(|last| last - 1)
+         } else {
+            channel.last
+         };
          rows.push(Row::new(Table::Channels, key, &cache::Channel {
             id:              id.to_string(),
             guild_id:        server.map(|server| server.to_string()),
             nsfw:            false,
-            kind:            u8::from(server.is_none()),
+            kind:            if channel.kind != 0 {
+               channel.kind
+            } else {
+               u8::from(server.is_none())
+            },
             flags:           0,
             position:        0,
-            last_message_id: channel.last.map(|last| last.to_string()),
+            last_message_id: listed.map(|last| last.to_string()),
+            recipient_ids:   channel.recipients.iter().map(u64::to_string).collect(),
          })?);
-         if let Some(last) = channel.last {
+         if let Some(last) = channel.last.filter(|_| channel.cached != Cached::Unopened) {
             let acked = if channel.unread { last - 1 } else { last };
             rows.push(Row::new(
                Table::ReadStates,
                cache::key(*id),
                &cache::ReadState {
-                  ack_message_id: Some(acked.to_string()),
-                  mention_count:  channel.mentions,
-                  badge_count:    0,
-                  flags:          0,
+                  ack_message_id:  Some(acked.to_string()),
+                  last_message_id: Some(last.to_string()),
+                  mention_count:   channel.mentions,
+                  badge_count:     0,
+                  flags:           0,
                },
             )?);
          }
@@ -518,7 +527,7 @@ impl Discord {
                Table::GuildSettings,
                cache::key(*id),
                &cache::GuildSettings {
-                  guild_id:          id.to_string(),
+                  guild_id:          Some(id.to_string()),
                   muted:             server.muted,
                   mute_config:       None,
                   channel_overrides: overrides,
@@ -533,6 +542,23 @@ impl Discord {
             &cache::Relationship {
                id:   friend.to_string(),
                kind: 1,
+            },
+         )?);
+      }
+      if !self.folders.is_empty() {
+         #[derive(Serialize)]
+         struct Folder {
+            id: u64,
+         }
+         #[derive(Serialize)]
+         struct Settings {
+            guild_folders: Vec<Folder>,
+         }
+         rows.push(Row::new(
+            Table::Settings,
+            "settings.v2".to_owned(),
+            &Settings {
+               guild_folders: self.folders.iter().map(|&id| Folder { id }).collect(),
             },
          )?);
       }
@@ -553,7 +579,9 @@ impl Discord {
          &self.language
       };
       let shown = field(3, &[1 << 3, u8::from(!self.hidden)]);
+      let previews_off = field(10, &[1 << 3, u8::from(self.go_live.previews_off)]);
       [
+         field(5, &previews_off),
          field(11, &shown),
          field(12, &field(1, &field(1, locale.as_bytes()))),
       ]
@@ -576,6 +604,28 @@ impl Discord {
       if let Some(server) = server.and_then(|server| self.server(server)) {
          server.channels.push(id);
       }
+      id
+   }
+
+   /// A 1-on-1 DM with `user`.
+   pub fn add_dm_with(&mut self, user: u64) -> u64 {
+      let id = self.next();
+      self.channels.push((id, Channel {
+         kind: 1,
+         recipients: vec![user],
+         ..Channel::default()
+      }));
+      id
+   }
+
+   /// A group DM containing `users`.
+   pub fn add_group_dm(&mut self, users: &[u64]) -> u64 {
+      let id = self.next();
+      self.channels.push((id, Channel {
+         kind: 3,
+         recipients: users.to_vec(),
+         ..Channel::default()
+      }));
       id
    }
 
@@ -612,6 +662,18 @@ impl Discord {
    pub fn mute_channel(&mut self, id: u64) {
       if let Some(channel) = self.channel_mut(id) {
          channel.muted = true;
+      }
+   }
+
+   pub fn unopen_channel(&mut self, id: u64) {
+      if let Some(channel) = self.channel_mut(id) {
+         channel.cached = Cached::Unopened;
+      }
+   }
+
+   pub fn stale_channel(&mut self, id: u64) {
+      if let Some(channel) = self.channel_mut(id) {
+         channel.cached = Cached::Stale;
       }
    }
 
@@ -672,6 +734,10 @@ impl Discord {
          if let Some(channel) = self.channel_mut(id) {
             channel.unread = false;
             channel.mentions = 0;
+            // Acking a channel gives it a read state.
+            if channel.cached == Cached::Unopened {
+               channel.cached = Cached::Current;
+            }
          }
       }
    }
@@ -680,524 +746,3 @@ impl Discord {
 /// Message ids count up from here, clear of [`FIRST`]'s: the snowflake of 2026's first
 /// millisecond, since the arm64 clients draw decorations only on ids past 32 bits.
 const FIRST_SAID: u64 = 347_155_200_000 << 22;
-
-/// When everything this Discord holds was made.
-const STAMP: &str = "2026-01-01T00:00:00.000000+00:00";
-
-/// A user as the gateway and the API send one.
-#[derive(Serialize)]
-struct Person<'discord> {
-   id:            String,
-   username:      String,
-   discriminator: &'static str,
-   global_name:   Option<&'discord str>,
-   avatar:        Option<&'static str>,
-   bot:           bool,
-   flags:         u32,
-   public_flags:  u32,
-   premium_type:  u32,
-}
-
-/// The account as only it sees itself. Without an email Discord calls the
-/// account unclaimed.
-#[derive(Serialize)]
-struct Myself<'discord> {
-   #[serde(flatten)]
-   person:      Person<'discord>,
-   email:       &'static str,
-   verified:    bool,
-   mfa_enabled: bool,
-}
-
-#[derive(Serialize)]
-struct Role {
-   id:          String,
-   name:        &'static str,
-   permissions: &'static str,
-   position:    u32,
-   color:       u32,
-   hoist:       bool,
-   managed:     bool,
-   mentionable: bool,
-   flags:       u32,
-}
-
-#[derive(Serialize)]
-struct Room {
-   id:                    String,
-   guild_id:              String,
-   r#type:                u32,
-   name:                  String,
-   position:              usize,
-   permission_overwrites: [(); 0],
-   parent_id:             Option<&'static str>,
-   topic:                 Option<&'static str>,
-   nsfw:                  bool,
-   last_message_id:       Option<String>,
-   rate_limit_per_user:   u32,
-   flags:                 u32,
-}
-
-#[derive(Serialize)]
-struct Membership<'discord> {
-   user_id:   String,
-   roles:     [(); 0],
-   joined_at: &'static str,
-   nick:      Option<&'discord str>,
-   flags:     u32,
-   deaf:      bool,
-   mute:      bool,
-   pending:   bool,
-}
-
-/// What a client reads of a server whether it looks on the server itself or
-/// under its `properties`.
-#[derive(Clone, Serialize)]
-struct Properties<'discord> {
-   id:                            String,
-   name:                          &'discord str,
-   icon:                          Option<&'static str>,
-   owner_id:                      String,
-   afk_timeout:                   u32,
-   system_channel_flags:          u32,
-   verification_level:            u32,
-   default_message_notifications: u32,
-   explicit_content_filter:       u32,
-   mfa_level:                     u32,
-   nsfw_level:                    u32,
-   premium_tier:                  u32,
-   features:                      [(); 0],
-   preferred_locale:              &'static str,
-}
-
-#[derive(Serialize)]
-struct Whole<'discord> {
-   #[serde(flatten)]
-   itself:       Properties<'discord>,
-   properties:   Properties<'discord>,
-   roles:        [Role; 1],
-   channels:     Vec<Room>,
-   threads:      [(); 0],
-   emojis:       [(); 0],
-   stickers:     [(); 0],
-   member_count: usize,
-   joined_at:    &'static str,
-   large:        bool,
-   lazy:         bool,
-   data_mode:    &'static str,
-   version:      u32,
-}
-
-#[derive(Default, Serialize)]
-struct Versioned {
-   entries: [(); 0],
-   partial: bool,
-   version: u32,
-}
-
-#[derive(Serialize)]
-struct Ready<'discord> {
-   v:                       u32,
-   user:                    Myself<'discord>,
-   session_id:              &'static str,
-   resume_gateway_url:      &'static str,
-   guilds:                  Vec<Whole<'discord>>,
-   users:                   Vec<Person<'discord>>,
-   merged_members:          Vec<Vec<Membership<'discord>>>,
-   private_channels:        [(); 0],
-   relationships:           [(); 0],
-   presences:               [(); 0],
-   sessions:                [(); 0],
-   read_state:              Versioned,
-   user_guild_settings:     Versioned,
-   session_type:            &'static str,
-   country_code:            &'static str,
-   auth_session_id_hash:    &'static str,
-   analytics_token:         &'static str,
-   experiments:             [(); 0],
-   guild_experiments:       [(); 0],
-   connected_accounts:      [(); 0],
-   guild_join_requests:     [(); 0],
-   geo_ordered_rtc_regions: [(); 0],
-   friend_suggestion_count: u32,
-   api_code_version:        u32,
-   tutorial:                Option<&'static str>,
-   consents:                Consents,
-   notes:                   Nothing,
-}
-
-#[derive(Default, Serialize)]
-struct Nothing {}
-
-#[derive(Default, Serialize)]
-struct Consent {
-   consented: bool,
-}
-
-#[derive(Default, Serialize)]
-struct Consents {
-   personalization: Consent,
-}
-
-#[derive(Serialize)]
-struct Shown<'discord> {
-   id:               String,
-   channel_id:       String,
-   author:           Person<'discord>,
-   content:          &'discord str,
-   timestamp:        &'static str,
-   edited_timestamp: Option<&'static str>,
-   tts:              bool,
-   mention_everyone: bool,
-   mentions:         [(); 0],
-   mention_roles:    [(); 0],
-   attachments:      [(); 0],
-   embeds:           [(); 0],
-   pinned:           bool,
-   r#type:           u32,
-   flags:            u32,
-}
-
-#[derive(Serialize)]
-struct Created<'discord> {
-   #[serde(flatten)]
-   shown:    Shown<'discord>,
-   guild_id: Option<String>,
-}
-
-/// Who the fake's `/harness/<change>` routes act as, and where.
-pub struct Cast {
-   pub channel:  u64,
-   /// Says, edits and deletes.
-   pub friend:   u64,
-   /// Gets blocked, and says what a blocked user says.
-   pub stranger: u64,
-}
-
-/// The account's block of a user, as the API lists it and the gateway
-/// announces it.
-#[derive(Serialize)]
-struct Blocking<'discord> {
-   id:           String,
-   r#type:       u8,
-   nickname:     Option<&'static str>,
-   user:         Person<'discord>,
-   user_ignored: bool,
-}
-
-#[derive(Serialize)]
-struct Deleted {
-   id:         String,
-   channel_id: String,
-   guild_id:   Option<String>,
-}
-
-impl Discord {
-   /// `author` says `content` in `channel`.
-   pub fn say(&mut self, channel: u64, author: u64, content: &str) -> u64 {
-      // A deleted message's id is never used again.
-      let id = self.last_said.max(FIRST_SAID - 1) + 1;
-      self.last_said = id;
-      self.said.push(Said {
-         id,
-         channel,
-         author,
-         content: content.to_owned(),
-         edited: false,
-      });
-      id
-   }
-
-   /// The newest message now says `content`. Its id, when there is one.
-   pub fn edit(&mut self, content: &str) -> Option<u64> {
-      let said = self.said.last_mut()?;
-      content.clone_into(&mut said.content);
-      said.edited = true;
-      Some(said.id)
-   }
-
-   /// Takes the newest message away, and gives its id and the
-   /// `MESSAGE_DELETE` the gateway sends for it.
-   pub fn unsay(&mut self) -> Option<(u64, String)> {
-      let said = self.said.pop()?;
-      let event = serde_json::to_string(&Deleted {
-         id:         said.id.to_string(),
-         channel_id: said.channel.to_string(),
-         guild_id:   self.guild_of(said.channel),
-      })
-      .ok()?;
-      Some((said.id, event))
-   }
-
-   /// Does what the fake's `/harness/<change>` asks, and gives the message
-   /// changed and the event the gateway sends for it.
-   pub fn told(
-      &mut self,
-      change: &str,
-      cast: &Cast,
-      content: &str,
-   ) -> Option<(u64, &'static str, String)> {
-      match change {
-         "say" => {
-            let id = self.say(cast.channel, cast.friend, content);
-            Some((id, "MESSAGE_CREATE", self.created(id)?))
-         },
-         "intrude" => {
-            let id = self.say(cast.channel, cast.stranger, content);
-            Some((id, "MESSAGE_CREATE", self.created(id)?))
-         },
-         "block" => {
-            self.blocked.push(cast.stranger);
-            let event = serde_json::to_string(&self.blocking(cast.stranger)).ok()?;
-            Some((cast.stranger, "RELATIONSHIP_ADD", event))
-         },
-         "edit" => {
-            let id = self.edit(content)?;
-            Some((id, "MESSAGE_UPDATE", self.created(id)?))
-         },
-         "delete" => {
-            let (id, event) = self.unsay()?;
-            Some((id, "MESSAGE_DELETE", event))
-         },
-         _ => None,
-      }
-   }
-
-   fn blocking(&self, user: u64) -> Blocking<'_> {
-      Blocking {
-         id: user.to_string(),
-         r#type: 2,
-         nickname: None,
-         user: self.person(user),
-         user_ignored: false,
-      }
-   }
-
-   /// What `GET /users/@me/relationships` answers.
-   #[must_use]
-   pub fn relationships_reply(&self) -> Vec<u8> {
-      let blocked = self
-         .blocked
-         .iter()
-         .map(|user| self.blocking(*user))
-         .collect::<Vec<Blocking<'_>>>();
-      serde_json::to_vec(&blocked).unwrap_or_default()
-   }
-
-   fn guild_of(&self, channel: u64) -> Option<String> {
-      self
-         .servers
-         .iter()
-         .find(|(_, server)| server.channels.contains(&channel))
-         .map(|(id, _)| id.to_string())
-   }
-
-   fn shown<'discord>(&'discord self, said: &'discord Said) -> Shown<'discord> {
-      Shown {
-         id:               said.id.to_string(),
-         channel_id:       said.channel.to_string(),
-         author:           self.person(said.author),
-         content:          &said.content,
-         timestamp:        STAMP,
-         edited_timestamp: said.edited.then_some(STAMP),
-         tts:              false,
-         mention_everyone: false,
-         mentions:         [],
-         mention_roles:    [],
-         attachments:      [],
-         embeds:           [],
-         pinned:           false,
-         r#type:           0,
-         flags:            0,
-      }
-   }
-
-   /// The `MESSAGE_CREATE` or `MESSAGE_UPDATE` the gateway sends for message
-   /// `id`, which carry the same fields.
-   #[must_use]
-   pub fn created(&self, id: u64) -> Option<String> {
-      let said = self.said.iter().find(|said| said.id == id)?;
-      serde_json::to_string(&Created {
-         shown:    self.shown(said),
-         guild_id: self.guild_of(said.channel),
-      })
-      .ok()
-   }
-
-   fn person(&self, user: u64) -> Person<'_> {
-      let shown = self.shown_as.iter().rev().find(|(known, _)| *known == user);
-      Person {
-         id:            user.to_string(),
-         username:      username(user),
-         discriminator: "0",
-         global_name:   shown.map(|(_, name)| name.as_str()),
-         avatar:        None,
-         bot:           false,
-         flags:         0,
-         public_flags:  0,
-         premium_type:  0,
-      }
-   }
-
-   fn myself(&self) -> Myself<'_> {
-      Myself {
-         person:      self.person(ACCOUNT),
-         email:       "account@harness.invalid",
-         verified:    true,
-         mfa_enabled: false,
-      }
-   }
-
-   /// The body of `GET /users/@me`.
-   pub fn me_reply(&self) -> Vec<u8> {
-      serde_json::to_vec(&self.myself()).unwrap_or_default()
-   }
-
-   /// The body of `GET /channels/<channel>/messages`, newest first as Discord
-   /// sends them.
-   pub fn messages_reply(&self, channel: u64) -> Vec<u8> {
-      let shown = self
-         .said
-         .iter()
-         .rev()
-         .filter(|said| said.channel == channel)
-         .map(|said| self.shown(said))
-         .collect::<Vec<Shown<'_>>>();
-      serde_json::to_vec(&shown).unwrap_or_default()
-   }
-
-   /// `server` as `READY` holds it, with its channels.
-   fn whole<'discord>(&'discord self, id: u64, server: &'discord Server) -> Whole<'discord> {
-      let itself = Properties {
-         id:                            id.to_string(),
-         name:                          &server.name,
-         icon:                          None,
-         owner_id:                      ACCOUNT.to_string(),
-         afk_timeout:                   300,
-         system_channel_flags:          0,
-         verification_level:            0,
-         default_message_notifications: 0,
-         explicit_content_filter:       0,
-         mfa_level:                     0,
-         nsfw_level:                    0,
-         premium_tier:                  0,
-         features:                      [],
-         preferred_locale:              "en-US",
-      };
-      let channels = server
-         .channels
-         .iter()
-         .enumerate()
-         .map(|(position, channel)| {
-            let last = self.said.iter().rev().find(|said| said.channel == *channel);
-            Room {
-               id: channel.to_string(),
-               guild_id: id.to_string(),
-               r#type: 0,
-               name: format!("channel-{}", position + 1),
-               position,
-               permission_overwrites: [],
-               parent_id: None,
-               topic: None,
-               nsfw: false,
-               last_message_id: last.map(|said| said.id.to_string()),
-               rate_limit_per_user: 0,
-               flags: 0,
-            }
-         })
-         .collect();
-      Whole {
-         properties: itself.clone(),
-         itself,
-         roles: [Role {
-            id:          id.to_string(),
-            name:        "@everyone",
-            permissions: "2248473465835073",
-            position:    0,
-            color:       0,
-            hoist:       false,
-            managed:     false,
-            mentionable: false,
-            flags:       0,
-         }],
-         channels,
-         threads: [],
-         emojis: [],
-         stickers: [],
-         member_count: server.members.len() + 1,
-         joined_at: STAMP,
-         large: false,
-         lazy: true,
-         data_mode: "full",
-         version: 1,
-      }
-   }
-
-   /// The `d` of the gateway's `READY`: the account, its servers with their
-   /// channels, and everyone in them.
-   pub fn ready(&self) -> Option<String> {
-      let guilds = self
-         .servers
-         .iter()
-         .map(|(id, server)| self.whole(*id, server))
-         .collect();
-      let merged_members = self
-         .servers
-         .iter()
-         .map(|(_, server)| {
-            iter::once(joined(ACCOUNT, None))
-               .chain(
-                  server
-                     .members
-                     .iter()
-                     .filter(|(user, _)| *user != ACCOUNT)
-                     .map(|(user, member)| joined(*user, Some(member))),
-               )
-               .collect()
-         })
-         .collect();
-      serde_json::to_string(&Ready {
-         v: 9,
-         user: self.myself(),
-         session_id: "harness",
-         resume_gateway_url: "wss://gateway.discord.gg",
-         guilds,
-         users: self.users.iter().map(|user| self.person(*user)).collect(),
-         merged_members,
-         private_channels: [],
-         relationships: [],
-         presences: [],
-         sessions: [],
-         read_state: Versioned::default(),
-         user_guild_settings: Versioned::default(),
-         session_type: "normal",
-         country_code: "US",
-         auth_session_id_hash: "harness",
-         analytics_token: "harness",
-         experiments: [],
-         guild_experiments: [],
-         connected_accounts: [],
-         guild_join_requests: [],
-         geo_ordered_rtc_regions: [],
-         friend_suggestion_count: 0,
-         api_code_version: 1,
-         tutorial: None,
-         consents: Consents::default(),
-         notes: Nothing {},
-      })
-      .ok()
-   }
-}
-
-fn joined(user: u64, member: Option<&Member>) -> Membership<'_> {
-   Membership {
-      user_id:   user.to_string(),
-      roles:     [],
-      joined_at: STAMP,
-      nick:      member.and_then(|member| member.nick.as_deref()),
-      flags:     0,
-      deaf:      false,
-      mute:      false,
-      pending:   false,
-   }
-}

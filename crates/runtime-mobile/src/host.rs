@@ -156,11 +156,13 @@ fn keep(names: &[&str], numbers: Vec<Option<u16>>) {
 }
 
 /// The path of the APK the app runs from, found through the mapping that
-/// holds this library's code (or under the folder an extracted copy sits in),
+/// holds the host library's code (or this library's before startup finishes),
 /// since Play services' `base.apk` can be mapped ahead of it.
 #[cfg(target_os = "android")]
 pub fn base_apk() -> Result<String, LoadError> {
-   let here = base_apk as *const () as usize;
+   let here = phoenix_runtime::state()
+      .and_then(|state| state.image.segments.first())
+      .map_or(base_apk as *const () as usize, |segment| segment.addr);
    let maps = std::fs::read_to_string("/proc/self/maps").map_err(|source| {
       LoadError::Io {
          path: "/proc/self/maps".to_owned(),

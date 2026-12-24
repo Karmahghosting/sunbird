@@ -24,6 +24,7 @@ use crate::patches::{
    Slot,
    SlotKind,
    targets,
+   wasm::Subject,
    worker::{
       Job,
       WORKER_THREAD,
@@ -42,8 +43,8 @@ pub struct MenuItem {
 pub enum Answer {
    /// A thread waiting in [`show`].
    Wait(Sender<i32>),
-   /// Wasm action `action`, pressed on `message`, whose child row is chosen.
-   Submenu { action: u64, message: String },
+   /// Wasm action `action`, pressed on `on`, whose child row is chosen.
+   Submenu { action: u64, on: Subject },
 }
 
 impl Answer {
@@ -53,13 +54,9 @@ impl Answer {
          Self::Wait(sender) => {
             let _ = sender.send(index);
          },
-         Self::Submenu { action, message } => {
+         Self::Submenu { action, on } => {
             if let Ok(child) = u32::try_from(index) {
-               queue(Job::ActionChild {
-                  action,
-                  child,
-                  message,
-               });
+               queue(Job::ActionChild { action, child, on });
             }
          },
       }

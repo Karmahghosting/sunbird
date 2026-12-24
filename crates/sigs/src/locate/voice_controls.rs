@@ -4,15 +4,19 @@
 //! Each starts its op a few single-caller steps below the buttons. Walking up
 //! from the op's type name, mute and deafen end at the first function not
 //! called from exactly one place: click listeners call it, or on Windows only
-//! a table of function pointers holds it. Leaving ends below the small
-//! function passing the `"leave voice"` label, its only caller. Mute and deafen
-//! take `(source: u8, cx: &mut App)`, leaving `(cx, label: *const u8, len)`.
+//! a table of function pointers holds it. Leaving ends below the callers
+//! passing the `"leave voice"` label. Mute and deafen take
+//! `(source: u8, cx: &mut App)`, leaving `(cx, label: *const u8, len)`.
 
 use crate::{
    Found,
    index::{
       Func,
       Index,
+      flow::{
+         self,
+         Val,
+      },
    },
    locate::abi::{
       Abi,
@@ -73,21 +77,38 @@ fn toggle(ix: &Index<'_>, op: &[u8]) -> Found<usize> {
    }
 }
 
-/// The leave entry, whose only caller passes the `"leave voice"` label.
 fn leave(ix: &Index<'_>) -> Found<usize> {
    let labelled = ix.literal(LEAVE_LABEL.as_bytes());
    let is_label = |func: &Func<'_>| labelled.iter().any(|label| label.start == func.start);
    let func = walk(ix, LEAVE_OP, is_label)?;
-   if func
-      .callers()
-      .one("the leave-voice entry's caller")
-      .is_ok_and(|caller| is_label(&caller))
-   {
-      Ok(func.start)
+   check_label(ix, func.start)?;
+   Ok(func.start)
+}
+
+/// The label wrapper can be inlined into several listeners. Check the string
+/// and length at every call, including tail jumps.
+fn check_label(ix: &Index<'_>, entry: usize) -> Found<()> {
+   let label = ix.isa.arg(1).ok_or("no voice label register")?;
+   let len = ix.isa.arg(2).ok_or("no voice label length register")?;
+   let sites = ix.call_sites(entry);
+   let mut matched = 0;
+   for caller in ix.funcs(sites.iter().copied()) {
+      flow::walk(ix.isa, &caller.steps(), |_, step, regs| {
+         if sites.contains(&step.at)
+            && let Val::Addr(at) = regs[usize::from(label)]
+            && regs[usize::from(len)] == Val::Imm(LEAVE_LABEL.len() as u64)
+            && ix.image.read(at, LEAVE_LABEL.len()) == Some(LEAVE_LABEL.as_bytes())
+         {
+            matched += 1;
+         }
+      });
+   }
+   if matched != 0 && matched == sites.len() {
+      Ok(())
    } else {
       Err(format!(
-         "leave voice {:#x} is not called only by the label's function",
-         func.start
+         "leave voice {entry:#x}: {matched} of {} calls pass the label",
+         sites.len()
       ))
    }
 }
@@ -103,4 +124,26 @@ fn walk<'ix>(ix: &'ix Index<'ix>, op: &[u8], stop: impl Fn(&Func<'_>) -> bool) -
       }
    }
    Err(format!("no voice entry above the op at {:#x}", func.start))
+}
+
+#[test]
+fn every_leave_call_must_pass_the_label() {
+   use crate::index::test_image::{BASE, arm64};
+
+   // adr x1, label; mov w2, #11; bl entry. Repeat as a tail call.
+   let mut words = [
+      0x1000_00C1,
+      0x5280_0162,
+      0x9400_000E,
+      0x1000_0061,
+      0x5280_0162,
+      0x1400_000B,
+      u32::from_le_bytes(*b"leav"),
+      u32::from_le_bytes(*b"e vo"),
+      u32::from_le_bytes(*b"ice\0"),
+   ];
+   let check = |words: &[u32]| arm64(words, |ix| check_label(ix, BASE + 64));
+   assert_eq!(check(&words), Ok(()));
+   words[4] = 0x5280_0142; // mov w2, #10
+   assert!(check(&words).is_err());
 }

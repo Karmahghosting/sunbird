@@ -1,0 +1,23 @@
+roles = ["api", "gateway", "cdn"]
+
+[api]
+single_port = true
+public_url = "https://discord.com"
+
+[gateway]
+public_url = "wss://gateway.discord.gg"
+
+[cdn]
+public_url = "https://cdn.discordapp.com"
+
+[limits]
+message_length = 4000
+
+[rate_limits]
+enabled = false
+
+[embeds]
+enabled = false
+
+[mail]
+verify_on_register = false

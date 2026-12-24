@@ -6,13 +6,14 @@
 #
 # Each flag names a Discord binary of that client, whose gateway events the tests run with, and the
 # tests run once as every client given. The rest is passed to the test binary, so a module name runs
-# one plugin's tests.
+# one plugin's tests. Tests of sunbird-tools/plugins' plugins need its checkout in --plugins-repo.
 def main [
    --android: path # libapp.so, or liblibdiscord_wasm_host.so before 358207
    --ios: path # PhoenixFatClient
    --linux: path # discord-phoenix
    --macos: path # Discord
    --windows: path # Discord.exe
+   --plugins-repo: path # a sunbird-tools/plugins checkout
    ...filter: string
 ] {
    let root = $env.FILE_PWD | path dirname
@@ -41,8 +42,18 @@ def main [
       | get stem
       | where $it != main
       | each {|name| $"plugins/($name | str replace --all _ -)" }
-   ^($target | path join release plugin-pack) --dev ...$tested --out $"($out | path join plugins)/"
-      | ignore
+      | group-by {|dir| if ($dir | path exists) { "here" } else { "repo" } }
+   let repo = $tested.repo? | default [] | each {|dir|
+      if $plugins_repo == null {
+         error make { msg: $"($dir) is not in this checkout, so pass --plugins-repo" }
+      }
+      $plugins_repo | path join ($dir | path basename)
+   }
+   # A workspace per call, since the plugins repo builds against its own pinned SDK.
+   for dirs in ([($tested.here? | default []) $repo] | where ($it | is-not-empty)) {
+      ^($target | path join release plugin-pack) --dev ...$dirs --out $"($out | path join plugins)/"
+         | ignore
+   }
 
    with-env {
       SUNBIRD_STAND_IN: ($target | path join release libstand_in.so)

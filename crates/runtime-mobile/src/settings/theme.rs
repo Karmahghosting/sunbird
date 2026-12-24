@@ -185,8 +185,26 @@ pub enum Color {
 }
 
 impl Color {
+   /// The slot of Phoenix's color tables this reads under a custom theme.
+   const fn slot(self) -> &'static str {
+      match self {
+         Self::Text => "text_default",
+         Self::Muted => "text_muted",
+         Self::Warn => "status_warning",
+         Self::Error => "status_danger",
+         Self::Accent | Self::Number => "text_brand",
+         Self::Tag => "text_code_type",
+         Self::String => "text_code_addition",
+         Self::Keyword => "text_code_deletion",
+         Self::Comment => "text_code_comment",
+      }
+   }
+
    /// ARGB for the theme Phoenix shows now.
    pub fn argb(self) -> i64 {
+      if let Some(color) = crate::themes::painted(self.slot()) {
+         return i64::from(color);
+      }
       let from_palette = palette().and_then(|palette| {
          match self {
             Self::Text => palette.text_default,
@@ -213,9 +231,53 @@ impl Color {
    }
 }
 
+/// A color role of Sunbird's own UI, read from Phoenix's slots.
+#[derive(Clone, Copy)]
+pub enum Role {
+   Brand,
+   BrandActive,
+   OnBrand,
+   Danger,
+   DangerActive,
+   OnDanger,
+   Positive,
+}
+
+impl Role {
+   pub fn argb(self) -> i64 {
+      let (name, stock) = match self {
+         Self::Brand => ("control_primary_background_default", 0xFF58_65F2),
+         Self::BrandActive => ("control_primary_background_active", 0xFF3A_48A3),
+         Self::OnBrand => ("control_primary_text_default", 0xFFFF_FFFF),
+         Self::Danger => ("control_critical_primary_background_default", 0xFFD2_2D39),
+         Self::DangerActive => ("control_critical_primary_background_active", 0xFF97_1D28),
+         Self::OnDanger => ("control_critical_primary_text_default", 0xFFFF_FFFF),
+         Self::Positive => ("status_positive", 0xFF23_A55A),
+      };
+      i64::from(crate::themes::painted(name).unwrap_or(stock))
+   }
+}
+
+/// The slot a captured layout color stands for.
+const fn template_slot(color: u32) -> Option<&'static str> {
+   Some(match color {
+      0xFF24_2429 => "background_surface_high",
+      0x1497_979F => "interactive_background_default",
+      0x1F97_979F => "interactive_background_hover",
+      0x3397_979F => "interactive_background_selected",
+      0xFF8F_9097 | 0xFF96_979E | 0xFFAB_ACB2 => "text_muted",
+      0xFFEF_EFF1 => "text_default",
+      0xFFFB_FBFB => "text_strong",
+      _ => return None,
+   })
+}
+
 /// Maps a captured layout color, taken in the Dark theme, onto the palette,
 /// or onto the light colors on a light screen without one.
 pub fn template_color(color: i64) -> i64 {
+   if let Some(themed) = template_slot(argb_bits(color)).and_then(crate::themes::painted) {
+      return i64::from(themed);
+   }
    let role = palette().and_then(|palette| {
       match argb_bits(color) {
          0xFF24_2429 => palette.surface,

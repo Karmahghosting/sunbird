@@ -58,9 +58,7 @@ pub struct Modal {
    /// How many arguments the overlay render takes, the window and its
    /// context last: five, four from build 2383.
    pub overlay_args:        usize,
-   /// Set when the hooked render is the overlay list itself, which other
-   /// windows call too, and only calls with this scope are the main window's.
-   pub overlay_scope:       Option<Scope>,
+   pub overlay_hook:        OverlayHook,
    pub vec_push_any:        VecPush,
    pub modal_new:           usize,
    pub modal_into_any:      usize,
@@ -84,6 +82,14 @@ pub struct ModalLayout {
    pub on_close: usize,
    /// The `ModalSize` byte.
    pub scale:    usize,
+}
+
+/// Where the workspace reaches the overlay renderer.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub enum OverlayHook {
+   Entry,
+   Call(usize),
+   Scoped(Scope),
 }
 
 /// The scope argument the main window's overlay thunk passes the overlay list.
@@ -160,7 +166,7 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
       .filter_map(|setter| ix.func(setter).ok())
       .filter(|func| func.size() <= 0x180 && copies(ix.isa, &func.flat_steps(), size))
       .collect::<Vec<_>>();
-   let (overlay, overlay_args, overlay_scope) = overlay_render(ix)?;
+   let (overlay, overlay_args, overlay_hook) = overlay_render(ix)?;
    if !OVERLAY_ARGS.contains(&overlay_args) {
       return Err(format!(
          "Workspace::render_overlays takes {overlay_args} arguments"
@@ -175,7 +181,7 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
    Ok(Modal {
       overlay_render: overlay.start,
       overlay_args,
-      overlay_scope,
+      overlay_hook,
       vec_push_any,
       modal_new,
       modal_into_any,
@@ -302,15 +308,12 @@ fn interactivity_dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Option<Dismis
 /// detour forwards.
 const OVERLAY_ARGS: std::ops::RangeInclusive<usize> = 4..=12;
 
-/// The overlay render that runs every frame, how many arguments it takes, and
-/// the scope that picks out the main window's calls when that render is shared.
-/// Before 2383 that is [`overlay_draw`], which drew every overlay. From 2383 a
-/// list render calls it per open overlay that is not a profile and returns the
-/// `Vec<AnyElement>`, and the main window reaches the list through a thunk that
-/// sets the scope argument, so the thunk takes one argument fewer. From 101321
-/// the arm64 thunk is a 16-byte tail call too short for sunhook's jump, so the
-/// list is hooked and told the main window's calls by the scope the thunk sets.
-fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, Option<Scope>)> {
+/// The overlay render that runs every frame, its argument count and hook.
+///
+/// A workspace can call the shared overlay list directly while a call popout
+/// still uses the short thunk with the same scope. Only hooking the thunk
+/// misses the workspace. On arm64 the hook backend only supports entries.
+fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, OverlayHook)> {
    const THUNK: usize = 0x40;
    let draw = overlay_draw(ix)?;
    let arity = |func: &Func<'_>| stack_arity(ix, func).unwrap_or(5);
@@ -319,22 +322,60 @@ fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, Option<S
       .callers()
       .filter(|caller| caller.loads().iter().any(|target| dialogs.contains(target)));
    if lists.is_empty() {
-      return Ok((draw, arity(&draw), None));
+      return Ok((draw, arity(&draw), OverlayHook::Entry));
    }
    let list = lists.one("overlay list render")?;
    let thunk = list
       .callers()
       .filter(|caller| caller.size() <= THUNK)
-      .one("main window overlay render")?;
+      .one("overlay scope thunk")?;
    let args = stack_arity(ix, &list)
       .map_or_else(|| shifted_args(ix, &thunk), |arity| arity.checked_sub(1))
       .ok_or("overlay list render's arguments did not decode")?;
-   if entry_hookable(ix, thunk.start).is_ok() {
-      return Ok((thunk, args, None));
+   let scope = thunk_scope(ix, &thunk);
+   if matches!(ix.isa, Isa::X86_64 { .. })
+      && let Some(scope) = scope
+      && let Some(site) = workspace_call(ix, &list, scope)?
+   {
+      return Ok((list, args + 1, OverlayHook::Call(site)));
    }
-   let scope = thunk_scope(ix, &thunk).ok_or("the main window overlay thunk sets no scope")?;
+   if entry_hookable(ix, thunk.start).is_ok() {
+      return Ok((thunk, args, OverlayHook::Entry));
+   }
+   let scope = scope.ok_or("the overlay thunk sets no scope")?;
    entry_hookable(ix, list.start)?;
-   Ok((list, args + 1, Some(scope)))
+   Ok((list, args + 1, OverlayHook::Scoped(scope)))
+}
+
+/// The workspace swaps in its overlay state, renders the list, then restores
+/// the previous state with the same helper. The root's fallback render and
+/// the call popout also pass this scope but do not bracket the call.
+fn workspace_call(ix: &Index<'_>, list: &Func<'_>, scope: Scope) -> Found<Option<usize>> {
+   let arg = ix
+      .isa
+      .arg(scope.arg)
+      .ok_or("overlay scope is not in a register")?;
+   let mut sites = Vec::new();
+   for caller in list.callers() {
+      for &[(_, save), (site, render), (_, restore)] in caller.calls_at().array_windows() {
+         if render != list.start || save != restore || save == render {
+            continue;
+         }
+         walk(ix.isa, &caller.steps(), |_, step, regs| {
+            if step.at == site
+               && regs[usize::from(arg)] == Val::Imm(u64::from(scope.value))
+               && super::rows::hookable(ix, step)
+            {
+               sites.push(site);
+            }
+         });
+      }
+   }
+   match sites.as_slice() {
+      [] => Ok(None),
+      [site] => Ok(Some(*site)),
+      _ => Err("ambiguous workspace overlay call".to_owned()),
+   }
 }
 
 /// The constant a thunk passes in an argument register before it tails into
@@ -960,25 +1001,28 @@ fn boxed_listener(
 /// `on_next_frame_notify` (which boxes a 12-byte closure) reached from the
 /// `modal-layer-scrim` calls.
 pub fn animation_frame(ix: &Index<'_>) -> Found<usize> {
-   const ROOT_STEPS: usize = 56;
    const DEPTH: usize = 4;
-   const VISITS: usize = 96;
+   const VISITS: usize = 256;
    let scrim = one("modal-layer-scrim", &ix.text(b"modal-layer-scrim"))?;
    let roots = ix
       .loads_of(scrim..scrim + 1)
       .into_iter()
       .filter_map(|(site, _)| Some((ix.function(site)?.steps(), site)))
       .flat_map(|(steps, site)| {
-         let after = steps
+         // Older arm64 builds call helpers for the element ID hash, newer
+         // ones inline it. Count calls to cover both layouts.
+         steps
             .into_iter()
             .skip_while(move |step| step.at != site)
-            .skip(1);
-         after.take(ROOT_STEPS).filter_map(|step| {
-            match step.op {
-               Op::Call(callee) => Some(callee),
-               _ => None,
-            }
-         })
+            .skip(1)
+            .take_while(|step| step.op != Op::Ret)
+            .filter_map(|step| {
+               match step.op {
+                  Op::Call(callee) => Some(callee),
+                  _ => None,
+               }
+            })
+            .take(5)
       })
       .filter(|&callee| ix.func(callee).is_ok())
       .collect::<BTreeSet<usize>>();
@@ -1089,4 +1133,30 @@ pub(super) fn notifies(ix: &Index<'_>, start: usize) -> bool {
       }
    };
    boxes && steps.iter().any(indirect)
+}
+
+#[test]
+fn only_the_workspace_brackets_the_scoped_overlay_call() {
+   use crate::index::test_image::{BASE, macho};
+
+   let find = |scope, restore| {
+      // render at +0, swap at +1 and a decoy at +2. A popout calls render
+      // with the same scope but does not swap the workspace state.
+      let code = vec![
+         0xC3, 0xC3, 0xC3, 0xB9, 0xFF, 0, 0, 0, // mov ecx, 255
+         0xE8, 0xF3, 0xFF, 0xFF, 0xFF, // call render
+         0xC3, 0xE8, 0xEE, 0xFF, 0xFF, 0xFF, // call swap
+         0xB9, scope, 0, 0, 0, 0xE8, 0xE3, 0xFF, 0xFF, 0xFF, // call render
+         0xE8, restore, 0xFF, 0xFF, 0xFF, 0xC3,
+      ];
+      let image = macho(code, &[1, 1, 1, 1, 11]);
+      let ix = Index::new(&image, Isa::X86_64 { win64: false });
+      workspace_call(&ix, &ix.func(BASE).unwrap(), Scope {
+         arg:   3,
+         value: 255,
+      })
+   };
+   assert_eq!(find(255, 0xDF), Ok(Some(BASE + 24)));
+   assert_eq!(find(2, 0xDF), Ok(None));
+   assert_eq!(find(255, 0xE0), Ok(None));
 }

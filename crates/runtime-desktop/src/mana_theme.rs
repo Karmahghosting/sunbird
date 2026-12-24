@@ -39,9 +39,13 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::mana_theme::ManaThemeLayout;
+use phoenix_sigs::locate::mana_theme::{
+   GradientLayout,
+   ManaThemeLayout,
+};
 use phoenix_themes::{
    Color,
+   Param,
    Picked,
    ResolvedPalette,
    ThemeConfig,
@@ -57,6 +61,7 @@ use phoenix_themes::{
    valid_theme_file,
 };
 use serde::Serialize;
+use serde_json::Value;
 
 /// Number of rotating owned `SemanticColors` buffers kept alive for tag-0
 /// publication. Consecutive `set_global` calls always receive distinct
@@ -80,6 +85,7 @@ struct Hooks {
    size:            usize,
    colors_size:     usize,
    layout:          ManaThemeLayout,
+   gradient:        Option<GradientLayout>,
    /// Harmless static placeholder installed into `BaseSnapshot`'s tag-0 slot
    /// so snapshotting never allocates or leaks a color table on Discord theme
    /// switches.
@@ -99,6 +105,12 @@ static HOOKS: OnceLock<Hooks> = OnceLock::new();
 /// `pool_set`'s trampoline, published like [`ORIG_SET_GLOBAL`].
 static ORIG_POOL_SET: AtomicUsize = AtomicUsize::new(0);
 static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
+/// The color Discord's own gradient shows where the user area floats, packed
+/// as `0xRRGGBBAA << 32 | share`, `0` for none. A Sunbird theme clears the
+/// gradient, so [`SUNBIRD_THEMED`] turns it off.
+static GRADIENT_TINT: AtomicU64 = AtomicU64::new(0);
+/// Lock-free mirror of `ThemeState::patched_installed` for render passes.
+static SUNBIRD_THEMED: AtomicBool = AtomicBool::new(false);
 /// Lock-free active `--radius-scale` factor (`f32::NAN` bits = unset), synced
 /// from the resolved active mode's palette.
 static RADIUS_SCALE: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
@@ -106,7 +118,7 @@ static RADIUS_SCALE: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
 /// Lock-free cached `SunbirdPalette` RGBA words, refreshed once whenever
 /// `active_colors` changes so GPUI render passes never lock `STATE` or call
 /// `SemanticColors::get_mut`.
-static PALETTE_CACHE: [AtomicU32; 9] = {
+static PALETTE_CACHE: [AtomicU32; 10] = {
    let d = SunbirdPalette::DEFAULT.to_rgba_words();
    [
       AtomicU32::new(d[0]),
@@ -118,6 +130,7 @@ static PALETTE_CACHE: [AtomicU32; 9] = {
       AtomicU32::new(d[6]),
       AtomicU32::new(d[7]),
       AtomicU32::new(d[8]),
+      AtomicU32::new(d[9]),
    ]
 };
 
@@ -449,6 +462,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       size: found.size,
       colors_size: found.colors_size,
       layout: found.layout,
+      gradient: found.gradient,
       dummy_colors,
    });
    match found.pool_set {
@@ -1024,6 +1038,57 @@ pub fn set_theme_settings(file: &str, picked: Picked) -> Result<(), String> {
    shown
 }
 
+/// One of a theme's `@param`s with what is picked for it, as
+/// `phoenix.themes.params` gives it.
+#[derive(Serialize)]
+pub struct ThemeParam {
+   #[serde(flatten)]
+   param: Param,
+   value: Value,
+}
+
+/// `file`'s `@param`s, read from the file now, each with what `themes.json`
+/// keeps picked for it or its default.
+pub fn theme_params(themes_dir: &Path, file: &str) -> Result<Vec<ThemeParam>, String> {
+   let (spec, _) = read_theme_file_stamped(themes_dir, file)?;
+   let picked = theme_settings(file);
+   Ok(spec
+      .meta
+      .params
+      .into_iter()
+      .map(|param| {
+         ThemeParam {
+            value: param.value(&picked),
+            param,
+         }
+      })
+      .collect())
+}
+
+/// Picks `value` for `file`'s `@param` `name` and saves it as
+/// [`set_theme_settings`] does, keeping what is picked for its others.
+/// Fails when the theme has no such `@param` or it doesn't take `value`.
+pub fn pick_theme_param(
+   themes_dir: &Path,
+   file: &str,
+   name: &str,
+   value: &Value,
+) -> Result<(), String> {
+   let (spec, _) = read_theme_file_stamped(themes_dir, file)?;
+   let param = spec
+      .meta
+      .params
+      .iter()
+      .find(|param| param.name == name)
+      .ok_or_else(|| format!("theme {file} has no @param {name}"))?;
+   let value = param
+      .accept(value)
+      .ok_or_else(|| format!("@param {name} of {file} doesn't take {value}"))?;
+   let mut picked = theme_settings(file);
+   picked.insert(name.to_owned(), value);
+   set_theme_settings(file, picked)
+}
+
 /// Resolves the active theme again with the settings and quick CSS `STATE`
 /// holds, again when either changes meanwhile, unless another theme came,
 /// a plugin's colors show, or saved themes stopped showing. A theme that
@@ -1207,11 +1272,13 @@ pub struct SunbirdPalette {
    pub positive:   Color,
    /// Discord's own interactive icons, like the chat bar's.
    pub icon:       Color,
+   pub bg_toast:   Color,
 }
 
 impl SunbirdPalette {
+   const SURFACE: Color = Color::rgb(0x2B, 0x2D, 0x31);
    const DEFAULT: Self = Self {
-      bg_surface: Color::rgb(0x2B, 0x2D, 0x31),
+      bg_surface: Self::SURFACE,
       bg_code:    Color::rgb(0x12, 0x14, 0x1A),
       border:     Color::rgb(0x3F, 0x41, 0x47),
       text:       Color::rgb(0xF2, 0xF3, 0xF5),
@@ -1220,9 +1287,10 @@ impl SunbirdPalette {
       danger:     Color::rgb(0xFF, 0x7B, 0x72),
       positive:   Color::rgb(0x7E, 0xE7, 0x87),
       icon:       Color::rgb(0xB5, 0xBA, 0xC1),
+      bg_toast:   Self::SURFACE,
    };
 
-   const fn to_rgba_words(self) -> [u32; 9] {
+   const fn to_rgba_words(self) -> [u32; 10] {
       [
          self.bg_surface.to_rgba_u32(),
          self.bg_code.to_rgba_u32(),
@@ -1233,6 +1301,7 @@ impl SunbirdPalette {
          self.danger.to_rgba_u32(),
          self.positive.to_rgba_u32(),
          self.icon.to_rgba_u32(),
+         self.bg_toast.to_rgba_u32(),
       ]
    }
 }
@@ -1274,7 +1343,92 @@ pub fn sunbird_palette() -> SunbirdPalette {
       danger:     Color::from_rgba_u32(PALETTE_CACHE[6].load(Ordering::Relaxed)),
       positive:   Color::from_rgba_u32(PALETTE_CACHE[7].load(Ordering::Relaxed)),
       icon:       Color::from_rgba_u32(PALETTE_CACHE[8].load(Ordering::Relaxed)),
+      bg_toast:   Color::from_rgba_u32(PALETTE_CACHE[9].load(Ordering::Relaxed)),
    }
+}
+
+/// `color` with Discord's gradient mixed in the way its own surfaces show it,
+/// or `color` itself while there is no gradient or a Sunbird theme is on.
+#[must_use]
+pub fn gradient_tinted(color: Color) -> Color {
+   let packed = GRADIENT_TINT.load(Ordering::Relaxed);
+   if packed == 0 || SUNBIRD_THEMED.load(Ordering::Relaxed) {
+      return color;
+   }
+   #[expect(clippy::cast_possible_truncation, reason = "unpacks two u32 halves")]
+   let (tint, share) = (
+      Color::from_rgba_u32((packed >> 32) as u32),
+      f32::from_bits(packed as u32),
+   );
+   color.mix(tint, share)
+}
+
+/// What the gradient in `theme` (a `ManaTheme` whose gradient tag is `tag`)
+/// shows at the window's bottom left, where the user area floats, and the
+/// share of it Discord's surfaces let through. Discord lays an overlay of
+/// opacity `SURFACE` times the gradient's own factor over it, which for a
+/// custom gradient is `0.6 + 0.4 * (0.3 + 0.7 * (1 - mix / 100))` rounded to
+/// hundredths and for a preset its strength. `SURFACE` is the sidebar's 0.85
+/// on 2.0.101321. The window is taken as 16:10, close enough for where a
+/// corner falls.
+fn gradient_tint(hooks: &Hooks, theme: &[u8], tag: u8) -> Option<(Color, f32)> {
+   const ASPECT: f32 = 1.6;
+   const SURFACE: f32 = 0.85;
+
+   let layout = hooks.gradient?;
+   if tag == hooks.layout.gradient_none {
+      return None;
+   }
+   let byte = |offset: usize| theme.get(layout.at.checked_add(offset)?).copied();
+   let word = |offset: usize| -> Option<u32> {
+      let at = layout.at.checked_add(offset)?;
+      Some(u32::from_le_bytes(
+         theme.get(at..at.checked_add(4)?)?.try_into().ok()?,
+      ))
+   };
+   let float = |offset: usize| word(offset).map(f32::from_bits);
+   let count = usize::from(byte(layout.count)?).min(layout.capacity);
+   let stops = (0..count)
+      .map(|stop| {
+         let at = layout.stops + stop * 8;
+         Some((Color::from_rgba_u32(word(at)?), float(at + 4)?))
+      })
+      .collect::<Option<Vec<_>>>()?;
+   let angle = float(layout.angle)?.to_radians();
+   let factor = if byte(layout.custom)? == 1 {
+      let mix = f32::from(byte(layout.mix)?.min(100));
+      let base = (0.7f32.mul_add(1.0 - mix / 100.0, 0.3) * 100.0).round() / 100.0;
+      0.4f32.mul_add(base, 0.6)
+   } else {
+      float(layout.strength)?
+   };
+   if stops.is_empty() || !angle.is_finite() || !factor.is_finite() {
+      return None;
+   }
+   // CSS angles point up at 0 and turn clockwise, so the gradient runs along
+   // `(sin, -cos)` with y down, and the bottom left corner sits at
+   // `(-ASPECT, 1) / 2` from the middle.
+   let (sin, cos) = angle.sin_cos();
+   let along = (-ASPECT).mul_add(sin, -cos) / 2.0;
+   let length = (ASPECT * sin).abs() + cos.abs();
+   let at = (0.5 + along / length) * 100.0;
+   let color = match stops.iter().position(|&(_, position)| position >= at) {
+      None => stops[stops.len() - 1].0,
+      Some(0) => stops[0].0,
+      Some(next) => {
+         let (from, start) = stops[next - 1];
+         let (to, end) = stops[next];
+         from.mix(
+            to,
+            if end > start {
+               (at - start) / (end - start)
+            } else {
+               0.0
+            },
+         )
+      },
+   };
+   Some((color, SURFACE.mul_add(-factor, 1.0).clamp(0.0, 1.0)))
 }
 
 fn store_palette_cache(pal: SunbirdPalette) {
@@ -1295,11 +1449,13 @@ fn refresh_palette_cache(hooks: &Hooks, colors: &AlignedBuf) {
       }
       default
    };
+   let bg_surface = pick(
+      &["background-surface-high", "background-base-lower"],
+      fallback.bg_surface,
+   );
    store_palette_cache(SunbirdPalette {
-      bg_surface: pick(
-         &["background-surface-high", "background-base-lower"],
-         fallback.bg_surface,
-      ),
+      bg_surface,
+      bg_toast: pick(&["background-surface-highest"], bg_surface),
       bg_code:    pick(
          &["background-base-lowest", "background-base-lower"],
          fallback.bg_code,
@@ -1404,6 +1560,14 @@ pub fn debug_tokens(requested: Option<&[String]>) -> DebugTokens {
    }
 }
 
+/// Draws every view again, the ones Discord keeps from their last layout too,
+/// which a redraw request leaves as they are.
+#[cfg(x86_desktop)]
+pub fn repaint() {
+   STATE.lock().unwrap_or_else(PoisonError::into_inner).repaint = true;
+   request_apply();
+}
+
 pub(crate) fn request_apply() {
    if HOOKS.get().is_some() {
       PENDING_APPLY.store(true, Ordering::Release);
@@ -1493,6 +1657,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
          state.flushed_radius_bits = radius_bits;
          state.repaint = false;
          state.patched_installed = true;
+         SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
          drop(state);
          PENDING_APPLY.store(true, Ordering::Release);
          return install_theme(hooks, app, theme);
@@ -1509,6 +1674,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
       state.active_colors = Some(colors);
       state.active_mode = mode;
       state.patched_installed = hits > 0;
+      SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
       drop(state);
       patched
    };
@@ -1679,7 +1845,9 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       let old_base = {
          let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
          state.active_colors = None;
+         GRADIENT_TINT.store(0, Ordering::Relaxed);
          state.patched_installed = false;
+         SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
          store_palette_cache(SunbirdPalette::default());
          sync_radius_scale(None);
          state.base.take()
@@ -1740,6 +1908,12 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       let base_raw = base.raw.clone();
       let orig_grad = base.orig_gradient_tag;
       let orig_static = base.orig_static_colors_ptr;
+      GRADIENT_TINT.store(
+         gradient_tint(hooks, base_raw.as_bytes(), orig_grad).map_or(0, |(color, share)| {
+            u64::from(color.to_rgba_u32()) << 32 | u64::from(share.to_bits())
+         }),
+         Ordering::Relaxed,
+      );
       let (colors, mode, hits, radius) =
          build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
       sync_radius_scale(radius);
@@ -1762,6 +1936,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       state.active_colors = Some(colors);
       state.active_mode = if hits > 0 { mode } else { base_mode };
       state.patched_installed = hits > 0;
+      SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
       PENDING_APPLY.store(false, Ordering::Release);
       // When Discord switches themes while running, as READY's settings sync
       // does on a build's first start, the table installed here leaves
@@ -2036,6 +2211,7 @@ pub(crate) mod tests {
       layout_within_bounds,
       load_persisted,
       patch_window_theme,
+      pick_theme_param,
       poll_watched_once,
       publish_watch,
       quick_css,
@@ -2048,6 +2224,7 @@ pub(crate) mod tests {
       set_theme_settings,
       show_saved,
       sync_radius_scale,
+      theme_params,
    };
 
    pub static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -2088,7 +2265,7 @@ pub(crate) mod tests {
       unsafe extern "C" fn get_mut(table: *mut u8, name: *const u8, len: usize) -> *mut u32 {
          // SAFETY: a token's name, as `lookup_token_mut` passes it.
          match unsafe { std::slice::from_raw_parts(name, len) } {
-            b"background-base-low" => table.cast(),
+            b"background-base-low" | b"background-surface-highest" => table.cast(),
             b"text-default" => table.wrapping_add(4).cast(),
             _ => std::ptr::null_mut(),
          }
@@ -2113,6 +2290,7 @@ pub(crate) mod tests {
             gradient_tag:     49,
             gradient_none:    0,
          },
+         gradient: None,
          dummy_colors: Box::new([0; COLORS / 8]),
       };
       let tables = [[0xFF00_0000_u32, 0xFFFF_FFFF, 0, 0], [0xFFFF_FFFF, 0xFF00_0000, 0, 0]];
@@ -2133,8 +2311,10 @@ pub(crate) mod tests {
       };
       set_css("#a { gap: 1px; }\n.theme-light { #b { gap: 2px; } }");
       handle_set_global(&hooks, app, dark.as_mut_ptr(), &mut false);
+      assert_eq!(super::sunbird_palette().bg_toast.to_rgba_u32(), tables[0][0]);
       assert!(!repaints(), "nothing is drawn before the first theme");
       handle_set_global(&hooks, app, light.as_mut_ptr(), &mut false);
+      assert_eq!(super::sunbird_palette().bg_toast.to_rgba_u32(), tables[1][0]);
       assert!(!crate::elements::flush(ThemeMode::Light), "already in effect");
       assert!(repaints(), "a switch");
       assert!(!repaints(), "once");
@@ -2167,7 +2347,7 @@ pub(crate) mod tests {
       unsafe extern "C" fn get_mut(table: *mut u8, name: *const u8, len: usize) -> *mut u32 {
          // SAFETY: a token's name, as `lookup_token_mut` passes it.
          match unsafe { std::slice::from_raw_parts(name, len) } {
-            b"background-base-low" => table.cast(),
+            b"background-base-low" | b"background-surface-high" => table.cast(),
             b"text-default" => table.wrapping_add(4).cast(),
             _ => std::ptr::null_mut(),
          }
@@ -2194,6 +2374,7 @@ pub(crate) mod tests {
          size: 56,
          colors_size: COLORS,
          layout,
+         gradient: None,
          dummy_colors: Box::new([0; COLORS.div_ceil(8)]),
       };
       let mut table = [0_u32; COLORS / 4];
@@ -2209,6 +2390,8 @@ pub(crate) mod tests {
       };
       set_css(":root { --text-default: #ff0000; }");
       handle_set_global(&hooks, std::ptr::null_mut(), theme.as_mut_ptr(), &mut false);
+      let palette = super::sunbird_palette();
+      assert_eq!(palette.bg_toast, palette.bg_surface);
       let installed = INSTALLED.load(Ordering::Acquire) as *const u32;
       assert_ne!(installed, table.as_ptr(), "a themed table is installed");
       // SAFETY: a ring slot of at least `COLORS` bytes, which `STATE` keeps.
@@ -2332,14 +2515,10 @@ pub(crate) mod tests {
          ":root { --bg-primary: #10141e; --radius-scale: 1.2; }",
       )
       .expect("write base css");
-      save_config(
-         &tmp.join("themes.json"),
-         &ThemeConfig {
-            active:    Some("base.theme.css".to_owned()),
-            quick_css: String::new(),
-            settings:  std::collections::BTreeMap::new(),
-         },
-      )
+      save_config(&tmp.join("themes.json"), &ThemeConfig {
+         active: Some("base.theme.css".to_owned()),
+         ..ThemeConfig::default()
+      })
       .expect("save initial config");
 
       load_persisted(&tmp);
@@ -2497,9 +2676,8 @@ pub(crate) mod tests {
       )
       .expect("write base css");
       let config = ThemeConfig {
-         active:    Some("base.theme.css".to_owned()),
-         quick_css: String::new(),
-         settings:  std::collections::BTreeMap::new(),
+         active: Some("base.theme.css".to_owned()),
+         ..ThemeConfig::default()
       };
       save_config(&tmp.join("themes.json"), &config).expect("save config");
 
@@ -2524,6 +2702,58 @@ pub(crate) mod tests {
          load_config(&tmp.join("themes.json")).active.as_deref(),
          Some("base.theme.css")
       );
+
+      reset_for_test();
+      let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   #[test]
+   fn a_picked_param_shows_and_stays_in_themes_json() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-param-test-{}", std::process::id()));
+      let themes_dir = tmp.join("themes");
+      let _ = std::fs::remove_dir_all(&tmp);
+      std::fs::create_dir_all(&themes_dir).expect("create temp themes dir");
+      std::fs::write(
+         themes_dir.join("base.theme.css"),
+         "/*\n * @param round number 1.2 0..2 Corners\n * @param glow switch off\n */\n:root { \
+          --radius-scale: var(--param-round); }",
+      )
+      .expect("write base css");
+      load_persisted(&tmp);
+      assert!(apply_file(&themes_dir, "base.theme.css").expect("apply"));
+      assert_eq!(radius_scale(), Some(1.2));
+
+      let glow = serde_json::json!(true);
+      pick_theme_param(&themes_dir, "base.theme.css", "glow", &glow).expect("pick glow");
+      // A number stays in its range, and the other pick stays with it.
+      let round = serde_json::json!(5);
+      pick_theme_param(&themes_dir, "base.theme.css", "round", &round).expect("pick round");
+      assert_eq!(radius_scale(), Some(2.0));
+      assert_eq!(
+         load_config(&tmp.join("themes.json")).picked("base.theme.css"),
+         Picked::from([
+            ("glow".to_owned(), glow),
+            ("round".to_owned(), serde_json::json!(2.0)),
+         ])
+      );
+      assert_eq!(
+         serde_json::to_value(theme_params(&themes_dir, "base.theme.css").expect("params"))
+            .expect("json"),
+         serde_json::json!([
+            {
+               "name": "round", "label": "Corners", "kind": "number",
+               "default": 1.2, "min": 0.0, "max": 2.0, "value": 2.0,
+            },
+            { "name": "glow", "label": "glow", "kind": "switch", "default": false, "value": true },
+         ])
+      );
+
+      for (name, value) in [("speed", &round), ("glow", &round)] {
+         assert!(pick_theme_param(&themes_dir, "base.theme.css", name, value).is_err());
+      }
+      assert_eq!(radius_scale(), Some(2.0));
 
       reset_for_test();
       let _ = std::fs::remove_dir_all(&tmp);

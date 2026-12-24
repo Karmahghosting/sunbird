@@ -29,8 +29,6 @@ use crate::{
       channel,
       gpui,
       gpui_layout,
-      hosted::radio::IdLayout,
-      scale_fade,
    },
 };
 
@@ -68,9 +66,8 @@ pub struct Clickable {
 pub enum IdArg {
    /// `new(out, id: *const u8, id_len, label)`, naming the id itself.
    Str,
-   /// `new(out, id: &mut ElementId, label)`, moving in an id the caller built.
-   /// 101321 on arm64 takes it this way.
-   Element(IdLayout),
+   /// `new(out, &(&str, u64), label)` builds a named integer ID itself.
+   NamedInteger,
 }
 
 const TYPE_NAME: &[u8] = b"mana_gpui::components::clickable::Clickable";
@@ -110,7 +107,7 @@ pub fn clickable(ix: &Index<'_>) -> Found<Clickable> {
    let id = id_arg(ix, &new_func)?;
    let args: &[Arg] = match id {
       IdArg::Str => &[Arg::Ptr, Arg::Scalar, Arg::Ptr],
-      IdArg::Element(_) => &[Arg::Ptr, Arg::Ptr],
+      IdArg::NamedInteger => &[Arg::Ptr, Arg::Ptr],
    };
    Abi::sret(args).check(ix, "Clickable::new", new)?;
    INTO_ANY.check(ix, "Clickable::into_any", into_any)?;
@@ -127,8 +124,7 @@ pub fn clickable(ix: &Index<'_>) -> Found<Clickable> {
 
 /// Whether `new` still reads a label after an id's data and length, or reads
 /// its label right after an id it loads through, from what its opening does
-/// with each argument before writing it or calling out. The second takes the
-/// named `ElementId` `ScaleFade` decodes, a `u64` key beside its name.
+/// with each argument before writing it or calling out.
 fn id_arg(ix: &Index<'_>, new: &Func<'_>) -> Found<IdArg> {
    let first = usize::from(ix.isa.arg(0) == Some(ix.isa.sret()));
    let steps = new.flat_steps();
@@ -164,18 +160,29 @@ fn id_arg(ix: &Index<'_>, new: &Func<'_>) -> Found<IdArg> {
    match (read(first), read(first + 1), read(first + 2)) {
       (Some(false), Some(_), Some(_)) => Ok(IdArg::Str),
       (Some(true), Some(_), None) => {
-         let fade = scale_fade::scale_fade(ix)?.layout;
-         Ok(IdArg::Element(IdLayout {
-            tag_at: fade.element_id_tag_off,
-            tag:    fade.element_id_tag,
-            key:    fade.element_id_key,
-            name:   fade.element_id_str,
-         }))
+         // On arm64 the caller passes the string pair followed by the key.
+         // The constructor supplies the SharedString and ElementId tags.
+         let id = ix.isa.arg(first).ok_or("missing Clickable id argument")?;
+         let mut name = false;
+         for step in &steps {
+            match step.op {
+               Op::LoadPair { base, offset: 0, size: 8, .. } if base == id => name = true,
+               Op::Load { base, offset: 16, size: 8, .. } if base == id && name => {
+                  return Ok(IdArg::NamedInteger);
+               },
+               Op::Call(_) => break,
+               _ => {},
+            }
+            if step.writes & (1 << id) != 0 {
+               break;
+            }
+         }
+         Err("Clickable::new takes an unknown id layout".to_owned())
       },
       reads => {
          Err(format!(
-            "Clickable::new {:#x} reads its arguments as {reads:?}, neither an id string nor an \
-             ElementId",
+            "Clickable::new {:#x} reads its arguments as {reads:?}, neither an id string nor a \
+             named integer",
             new.start
          ))
       },
@@ -326,11 +333,21 @@ fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Found<usize> {
          *placements.entry(tooltip).or_default() |= matches!(value, Value::Imm(_));
       }
    }
+   // Windows 2.0.101321 callers store the placement into the value right
+   // after `new` returns, before copying all of it.
+   let targets = [&[new.start][..], &stubs].concat();
+   for caller in new.flat_callers().iter() {
+      for field in stored_after(ix.isa, caller, &targets, &unset) {
+         placements.insert(field, true);
+      }
+   }
    if placements.is_empty() {
       placements = setter_placements(ix, new, &unset);
    }
-   // arm64 callers also set the byte before the placement this way, from a
-   // flag they computed. Only the placement is ever set to a constant side.
+   // Callers also set the byte before the placement this way, from a flag
+   // they computed. Only the placement is ever set to a constant, and where
+   // no caller does that in a way seen here, it is the unset byte after the
+   // flag (101321 on Windows and arm64).
    let constant = placements
       .iter()
       .filter_map(|(&tooltip, &constant)| constant.then_some(tooltip))
@@ -339,8 +356,9 @@ fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Found<usize> {
       placements.keys().collect::<Vec<_>>().as_slice(),
       constant.as_slice(),
    ) {
-      ([tooltip], _) => Ok(**tooltip),
       (_, [tooltip]) => Ok(*tooltip),
+      ([flag], []) if unset.contains(&(**flag + 1)) => Ok(**flag + 1),
+      ([tooltip], _) => Ok(**tooltip),
       _ => {
          Err(format!(
             "Clickable::new {:#x} callers' tooltip placements: {placements:x?}",
@@ -348,6 +366,35 @@ fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Found<usize> {
          ))
       },
    }
+}
+
+/// The unset bytes `func` stores a constant to within a few steps after
+/// calling one of `targets`.
+fn stored_after(isa: Isa, func: &Func<'_>, targets: &[usize], unset: &[usize]) -> Vec<usize> {
+   const REACH: usize = 4;
+   let steps = func.steps();
+   let mut fields = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      if !matches!(step.op, Op::Call(callee) if targets.contains(&callee)) {
+         continue;
+      }
+      fields.extend(steps[at + 1..].iter().take(REACH).filter_map(|step| {
+         match step.op {
+            Op::Store {
+               value,
+               offset,
+               size: 1,
+               ..
+            } if matches!(value, Value::Imm(_)) || isa.is_zero(value) => {
+               usize::try_from(offset)
+                  .ok()
+                  .filter(|field| unset.contains(field))
+            },
+            _ => None,
+         }
+      }));
+   }
+   fields
 }
 
 /// The placements `new`'s callers set through byte setters, which macOS x64

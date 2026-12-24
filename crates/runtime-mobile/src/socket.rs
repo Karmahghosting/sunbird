@@ -1,6 +1,6 @@
 //! `READY`, which Phoenix's gateway session applies itself and never passes
-//! through the registry. It is read off the host's `@ws` events, where Java
-//! hands Rust each inflated gateway message.
+//! through the registry, and `READY_SUPPLEMENTAL`. Both are read off the
+//! host's `@ws` events, where Java hands Rust each inflated gateway message.
 
 use std::sync::OnceLock;
 
@@ -30,9 +30,10 @@ use crate::{
    host::Event,
 };
 
-/// Discord's gateway JSON is compact, so a READY message holds these bytes
-/// and every other frame is skipped with one scan.
-const READY_TAG: &[u8] = br#""t":"READY""#;
+/// Discord's gateway JSON is compact, so `READY` and `READY_SUPPLEMENTAL` hold
+/// this prefix and other frames are skipped with one scan.
+const READY_PREFIX: &[u8] = br#""t":"READY"#;
+const SUPPLEMENTAL_TAG: &[u8] = br#""t":"READY_SUPPLEMENTAL""#;
 
 #[derive(Deserialize)]
 struct Message<'a> {
@@ -80,13 +81,15 @@ impl Sink for Socket {
 
    fn dispatch(&self, frame: &[u8]) -> Action {
       static READY: OnceLock<Option<EventId>> = OnceLock::new();
+      static READY_SUPPLEMENTAL: OnceLock<Option<EventId>> = OnceLock::new();
 
-      let Some(ready) = *READY.get_or_init(|| gateway::event("READY")) else {
-         return Action::Pass;
-      };
+      let ready = *READY.get_or_init(|| gateway::event("READY"));
+      let supplemental = *READY_SUPPLEMENTAL.get_or_init(|| gateway::event("READY_SUPPLEMENTAL"));
       // iOS has no native staff hook, so the flag rides in on READY instead.
       let staff = cfg!(target_os = "ios") && phoenix_runtime::staff_enabled();
-      if !(staff || gateway::listened(ready)) || memmem::find(frame, READY_TAG).is_none() {
+      let want_ready = staff || ready.is_some_and(gateway::listened);
+      let want_supplemental = supplemental.is_some_and(gateway::listened);
+      if !(want_ready || want_supplemental) || memmem::find(frame, READY_PREFIX).is_none() {
          return Action::Pass;
       }
       let Ok(items) = decode_dispatch(frame) else {
@@ -103,10 +106,25 @@ impl Sink for Socket {
             if ws.is_some_and(|number| event != number) {
                return None;
             }
+            // Either one runs to megabytes, so only the one wanted is parsed.
+            let is_supplemental = memmem::find(body, SUPPLEMENTAL_TAG).is_some();
+            let wanted = if is_supplemental {
+               want_supplemental
+            } else {
+               want_ready
+            };
+            if !wanted {
+               return None;
+            }
             let message = serde_json::from_slice::<Message<'_>>(body).ok()?;
-            let data = message.d.filter(|_| message.t == Some("READY"))?.get();
-            let intercepted = gateway::intercept(ready, data);
-            let marked = staff
+            let (event, is_ready) = match message.t {
+               Some("READY") => (ready?, true),
+               Some("READY_SUPPLEMENTAL") => (supplemental?, false),
+               _ => return None,
+            };
+            let data = message.d?.get();
+            let intercepted = gateway::intercept_ahead(event, data);
+            let marked = (is_ready && staff)
                .then(|| with_staff(intercepted.as_deref().unwrap_or(data)))
                .flatten();
             let json = marked.or(intercepted)?;

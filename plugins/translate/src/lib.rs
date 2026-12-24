@@ -1,5 +1,8 @@
 use std::{
-   cell::RefCell,
+   cell::{
+      Cell,
+      RefCell,
+   },
    collections::HashMap,
 };
 
@@ -19,15 +22,21 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   settings,
    ui::{
       Action,
       Choice as UiChoice,
       Decorator,
+      MenuAction,
+      MenuTarget,
       MessageAction,
       Piece,
       Rendered,
+      UiError,
+      add_menu_action,
       add_message_action,
       decorate,
+      toast,
    },
 };
 use sunbird_sdk::{
@@ -53,10 +62,20 @@ struct Options {
    #[setting(
       key = "channels",
       title = "Channels",
-      description = "Channel IDs to translate, separated by commas",
+      description = "Channel IDs whose new messages are translated, separated by commas. On \
+                     desktop, Translate new messages in a channel's menu adds it here",
       default = ""
    )]
    channels:   String,
+   #[setting(
+      key = "servers",
+      title = "Servers",
+      description = "Server IDs whose new messages are translated in every channel, separated by \
+                     commas. On desktop, Translate new messages in a server's menu adds it here. \
+                     A few are translated at a time, and the rest of a busy server's are skipped",
+      default = ""
+   )]
+   servers:    String,
    #[setting(
       key = "target",
       title = "Target language",
@@ -64,7 +83,13 @@ struct Options {
       default = "en"
    )]
    target:     String,
-   #[setting(key = "service", title = "Service", default = Service::Google)]
+   #[setting(
+      key = "service",
+      title = "Service",
+      description = "New messages go only to this service. Translate in the message menu uses \
+                     Google when Kagi has no token or runs out of quota",
+      default = Service::Google
+   )]
    service:    Service,
    #[setting(
       key = "kagiToken",
@@ -78,6 +103,10 @@ struct Options {
 
 const GOOGLE_KEY: &str = "AIzaSyDLEeFI5OtFBwYBIoK_jj5m32rZK5CkCXA";
 const MAX_NOTES: usize = 512;
+/// New messages from listed servers outside the listed channels translated at
+/// once. The rest are skipped, so a busy server never holds the callbacks
+/// listed channels need.
+const MAX_UNLISTED: usize = 4;
 
 #[derive(sunbird_sdk::FromJson)]
 struct SupportedLanguages {
@@ -135,6 +164,94 @@ thread_local! {
    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static HOOKS: RefCell<Option<Subscription>> = const { RefCell::new(None) };
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static UNLISTED: Cell<usize> = const { Cell::new(0) };
+   static MENUS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The settings listing the servers and channels whose new messages are
+/// translated. Their menus edit the same lists.
+const SERVERS: &str = "servers";
+const CHANNELS: &str = "channels";
+
+/// The menu rows that add or take off the server or channel they are on.
+const ADD_SERVER: u32 = 10;
+const DROP_SERVER: u32 = 11;
+const ADD_CHANNEL: u32 = 12;
+const DROP_CHANNEL: u32 = 13;
+
+/// The IDs listed in setting `key`.
+fn chosen(key: &str) -> Vec<u64> {
+   let options = Options::load();
+   ids(if key == SERVERS {
+      &options.servers
+   } else {
+      &options.channels
+   })
+}
+
+fn ids(list: &str) -> Vec<u64> {
+   list
+      .split(',')
+      .filter_map(|part| part.trim().parse::<u64>().ok())
+      .collect()
+}
+
+fn keep_chosen(key: &str, ids: &[u64]) {
+   let list = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+   settings::set(key, &settings::Value::Text(list));
+}
+
+/// Adds `id` to setting `key`'s list, or takes it off.
+fn pick(key: &str, id: u64, on: bool) {
+   let mut list = chosen(key);
+   list.retain(|known| *known != id);
+   if on {
+      list.push(id);
+   }
+   keep_chosen(key, &list);
+}
+
+fn menu_row(tag: u32, target: MenuTarget, label: &str) -> Option<Action> {
+   let action = MenuAction {
+      row:         UiChoice {
+         label:  label.to_owned(),
+         icon:   None,
+         danger: false,
+      },
+      priority:    0,
+      conditional: true,
+      children:    vec![],
+   };
+   match add_menu_action(tag, target, &action) {
+      Ok(row) => Some(row),
+      // Phones have no server or channel menu.
+      Err(UiError::NotOnThisPlatform) => None,
+      Err(err) => {
+         write(Level::Warn, &format!("no {label} row: {}", err.name()));
+         None
+      },
+   }
+}
+
+/// A translation of a new message from a listed server outside the listed
+/// channels, counted while it runs.
+struct Unlisted;
+
+impl Unlisted {
+   fn start() -> Option<Self> {
+      UNLISTED.with(|running| {
+         (running.get() < MAX_UNLISTED).then(|| {
+            running.set(running.get() + 1);
+            Self
+         })
+      })
+   }
+}
+
+impl Drop for Unlisted {
+   fn drop(&mut self) {
+      UNLISTED.with(|running| running.set(running.get().saturating_sub(1)));
+   }
 }
 
 fn base_language(code: &str) -> String {
@@ -208,7 +325,14 @@ async fn google(text: &str, target: &str) -> Result<Translation, String> {
    })
 }
 
-async fn kagi(token: &str, best: bool, text: &str, target: &str) -> Result<Translation, String> {
+/// Translates through Kagi. With `fallback`, a spent quota goes to Google.
+async fn kagi(
+   token: &str,
+   best: bool,
+   text: &str,
+   target: &str,
+   fallback: bool,
+) -> Result<Translation, String> {
    let body = KagiBody {
       text:            text.to_owned(),
       source_lang:     "auto".to_owned(),
@@ -233,10 +357,11 @@ async fn kagi(token: &str, best: bool, text: &str, target: &str) -> Result<Trans
    .await?;
    match response.status {
       200 => {},
-      429 => {
+      429 if fallback => {
          write(Level::Warn, "Kagi quota exceeded, using Google");
          return google(text, target).await;
       },
+      429 => return Err("Kagi quota exceeded".to_owned()),
       401 | 403 => return Err("Kagi rejected the session token".to_owned()),
       status => {
          let text = String::from_utf8_lossy(&response.body).into_owned();
@@ -258,37 +383,31 @@ async fn kagi(token: &str, best: bool, text: &str, target: &str) -> Result<Trans
    })
 }
 
+/// Translates through `service`. With `fallback`, Kagi without a token or
+/// quota goes to Google instead.
 async fn translate(
    text: &str,
    target: &str,
    service: Service,
    token: &str,
+   fallback: bool,
 ) -> Result<Translation, String> {
-   match service {
-      Service::Google => google(text, target).await,
-      Service::Kagi => {
-         if token.trim().is_empty() {
-            write(
-               Level::Warn,
-               "Kagi is selected without a session token, using Google",
-            );
-            google(text, target).await
-         } else {
-            kagi(token.trim(), false, text, target).await
-         }
-      },
-      Service::KagiBest => {
-         if token.trim().is_empty() {
-            write(
-               Level::Warn,
-               "Kagi is selected without a session token, using Google",
-            );
-            google(text, target).await
-         } else {
-            kagi(token.trim(), true, text, target).await
-         }
-      },
+   let best = match service {
+      Service::Google => return google(text, target).await,
+      Service::Kagi => false,
+      Service::KagiBest => true,
+   };
+   if !token.trim().is_empty() {
+      return kagi(token.trim(), best, text, target, fallback).await;
    }
+   if !fallback {
+      return Err("Kagi is selected without a session token".to_owned());
+   }
+   write(
+      Level::Warn,
+      "Kagi is selected without a session token, using Google",
+   );
+   google(text, target).await
 }
 
 fn url_encode(value: &str) -> String {
@@ -319,29 +438,39 @@ fn show_under(id: u64, text: String) {
    });
 }
 
-async fn translate_message(id: u64, content: &str, quiet: bool) {
+/// Translates message `id` and draws the result under it. An `automatic`
+/// translation of a new message stays with the selected service and only logs
+/// what went wrong.
+async fn translate_message(id: u64, content: &str, automatic: bool) {
    if content.trim().is_empty() {
       return;
    }
    let options = Options::load();
    let target = options.target.trim();
    let target = if target.is_empty() { "en" } else { target };
-   let translation =
-      match translate(content.trim(), target, options.service, &options.kagi_token).await {
-         Ok(translation) => translation,
-         Err(err) => {
-            if !quiet {
-               show_under(id, format!("Translation failed: {err}"));
-            } else {
-               write(Level::Warn, &format!("translating {id}: {err}"));
-            }
-            return;
-         },
-      };
+   let translation = match translate(
+      content.trim(),
+      target,
+      options.service,
+      &options.kagi_token,
+      !automatic,
+   )
+   .await
+   {
+      Ok(translation) => translation,
+      Err(err) => {
+         if !automatic {
+            show_under(id, format!("Translation failed: {err}"));
+         } else {
+            write(Level::Warn, &format!("translating {id}: {err}"));
+         }
+         return;
+      },
+   };
    if base_language(&translation.from) == base_language(target)
       || translation.text.trim() == content.trim()
    {
-      if !quiet {
+      if !automatic {
          let name = language_name(&base_language(target)).await;
          show_under(id, format!("Already in {name}"));
       }
@@ -355,9 +484,11 @@ struct Translate;
 #[sunbird_sdk::plugin(
    settings: Options,
    grants: [gateway, http],
-   description: "Translates messages from the message menu, or every message in selected channels, using Kagi or Google",
-   version: "0.3.1",
+   description: "Translates messages from the message menu, or every message in selected servers and channels, using Kagi or Google",
+   version: "0.3.2",
    author: "amaanq",
+   // The first loader with settings.set, which the menus write through.
+   min_sunbird: "2026.12.19.1820",
 )]
 impl Plugin for Translate {
    async fn init() -> Result<(), String> {
@@ -380,7 +511,54 @@ impl Plugin for Translate {
       DECORATOR.set(Some(decorator));
       HOOKS.set(Some(subscription));
       ACTION.set(Some(action));
+      MENUS.set(
+         [
+            (ADD_SERVER, MenuTarget::Guild, "Translate new messages"),
+            (
+               DROP_SERVER,
+               MenuTarget::Guild,
+               "Stop translating new messages",
+            ),
+            (ADD_CHANNEL, MenuTarget::Channel, "Translate new messages"),
+            (
+               DROP_CHANNEL,
+               MenuTarget::Channel,
+               "Stop translating new messages",
+            ),
+         ]
+         .into_iter()
+         .filter_map(|(tag, target, label)| menu_row(tag, target, label))
+         .collect(),
+      );
       Ok(())
+   }
+
+   fn menu_action_visible(tag: u32, _target: MenuTarget, id: u64) -> bool {
+      match tag {
+         ADD_SERVER => !chosen(SERVERS).contains(&id),
+         DROP_SERVER => chosen(SERVERS).contains(&id),
+         ADD_CHANNEL => !chosen(CHANNELS).contains(&id),
+         DROP_CHANNEL => chosen(CHANNELS).contains(&id),
+         _ => false,
+      }
+   }
+
+   async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+      let (key, on, done) = match tag {
+         ADD_SERVER => (SERVERS, true, "New messages in this server are translated"),
+         DROP_SERVER => (SERVERS, false, "Stopped translating this server"),
+         ADD_CHANNEL => {
+            (
+               CHANNELS,
+               true,
+               "New messages in this channel are translated",
+            )
+         },
+         DROP_CHANNEL => (CHANNELS, false, "Stopped translating this channel"),
+         _ => return,
+      };
+      pick(key, id, on);
+      toast(done);
    }
 
    async fn gateway_event(_tag: u32, payload: &Payload) {
@@ -393,17 +571,29 @@ impl Plugin for Translate {
       let Some(channel) = message.channel() else {
          return;
       };
-      let options = Options::load();
-      let enabled = options
-         .channels
-         .split(',')
-         .filter_map(|part| part.trim().parse::<u64>().ok())
-         .any(|id| id == channel);
-      if !enabled {
+      let listed = chosen(CHANNELS).contains(&channel);
+      if !listed
+         && !message
+            .guild()
+            .is_some_and(|guild| chosen(SERVERS).contains(&guild))
+      {
          return;
       }
+      let running = if listed {
+         None
+      } else {
+         let Some(running) = Unlisted::start() else {
+            write(
+               Level::Warn,
+               &format!("skipped {id}: {MAX_UNLISTED} server messages are already translating"),
+            );
+            return;
+         };
+         Some(running)
+      };
       let content = message.content().unwrap_or_default();
       translate_message(id, &content, true).await;
+      drop(running);
    }
 
    fn action_visible(_tag: u32, message: &sunbird::plugin::entities::Message) -> bool {

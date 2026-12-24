@@ -56,6 +56,9 @@ let
     version = (lib.importTOML ../Cargo.toml).workspace.package.version;
     strictDeps = true;
     requiredSystemFeatures = [ "xcode" ];
+    # Panic locations carry each crate's source path, so the dylibs kept the vendor dir as a
+    # runtime reference that the cache refuses to sign.
+    RUSTFLAGS = "--remap-path-prefix=${cargoVendorDir}=/vendor";
     # /usr/bin's cc, ld and xcrun are shims that follow DEVELOPER_DIR into the store's Xcode and
     # pick each target's SDK, which Xcode's own clang leaves to the caller.
     __noChroot = true;

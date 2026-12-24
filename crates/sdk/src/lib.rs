@@ -147,10 +147,16 @@ names! {
       FolderColumn = "folder-column",
       /// Animate the folder column while held together with FolderColumn. Desktop only.
       FolderColumnAnimation = "folder-column-animation",
+      /// The server rail runs across the top of the window, with the channels and the chat
+      /// below it. [`horizontal_servers`] names the other looks. Desktop only.
+      HorizontalServers = "horizontal-servers",
       /// Profile popouts draw every role in their list, not just the ones that fit.
       ExpandProfileRoles = "expand-profile-roles",
       /// Forwarding to one destination keeps the current channel open.
       StayAfterForward = "stay-after-forward",
+      /// Discord's own Delete on a message deletes it without asking, as it does on Desktop
+      /// with Shift held. Requires the `discord_write` grant.
+      NoDeleteConfirm = "no-delete-confirm",
       /// Stops F1 from opening Discord's help page.
       NoF1 = "no-f1",
       /// A clicked mention of someone Discord has not loaded fetches their
@@ -163,17 +169,36 @@ names! {
       NoHaptics = "no-haptics",
       SpotifyKeepPlayingInVoice = "spotify-keep-playing-in-voice",
       SpotifyKeepActivityWhenIdle = "spotify-keep-activity-when-idle",
+      /// Discord offers Listen Along on a free Spotify account, from its next
+      /// start. Desktop only.
+      SpotifyFreeListenAlong = "spotify-free-listen-along",
       /// Go Live offers its Nitro and boost tiers (1080p, 1440p, Source, 60 FPS).
       UnlockStreamQuality = "unlock-stream-quality",
       /// Wheel scrolling in the message and DM lists goes as far per line as in Settings,
       /// following Discord's zoom. Linux only.
       WheelLineHeight = "wheel-line-height",
+      /// A middle click scrolls the box under it toward the pointer, faster the further the
+      /// pointer goes, until the next click, or until the button is let go after a drag.
+      /// x86-64 and macOS.
+      MiddleClickAutoscroll = "middle-click-autoscroll",
       /// The compositor draws the window's titlebar and frame, and Discord drops its own window
       /// buttons. Applies to windows opened after it is taken, so from the next start. Linux only.
       NativeTitlebar = "native-titlebar",
       /// New and deleted messages appear and disappear without fading.
       /// x86-64 only.
       NoAnimationMessageFade = "no-animation-message-fade",
+      /// User mentions in messages take the member's role color, text and pill, as
+      /// Discord's own mentions of a role do. x86-64 desktop.
+      RoleColorMentions = "role-color-mentions",
+      /// Role headers in the member list take their role's color. x86-64 desktop.
+      RoleColorMemberList = "role-color-member-list",
+      /// People in a server's voice channels take their role color in the channel list. x86-64
+      /// desktop.
+      RoleColorVoiceUsers = "role-color-voice-users",
+      /// People in the dialog of who reacted take their role color. x86-64 desktop.
+      RoleColorReactors = "role-color-reactors",
+      /// People in the dialog of who voted in a poll take their role color. x86-64 desktop.
+      RoleColorPollVoters = "role-color-poll-voters",
       /// In a message box Enter starts a new line and Ctrl+Enter (Command+Enter on macOS)
       /// sends. x86-64 and macOS.
       CtrlEnterSend = "ctrl-enter-send",
@@ -199,6 +224,36 @@ names! {
    }
 }
 
+/// Where the servers of the row of [`horizontal_servers`] sit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowAlign {
+   /// Where the row begins: its left end, or its right one when reversed.
+   #[default]
+   Start,
+   Center,
+   End,
+}
+
+/// The `tweaks.take` name of [`Tweak::HorizontalServers`] at the window's
+/// `bottom` or top, its servers placed by `align`, Home first from the left or
+/// from the right with `reverse`. The last one taken wins.
+#[must_use]
+pub fn horizontal_servers(bottom: bool, align: RowAlign, reverse: bool) -> String {
+   let mut name = Tweak::HorizontalServers.name().to_owned();
+   if bottom {
+      name.push_str(":bottom");
+   }
+   match align {
+      RowAlign::Start => {},
+      RowAlign::Center => name.push_str(":center"),
+      RowAlign::End => name.push_str(":end"),
+   }
+   if reverse {
+      name.push_str(":reverse");
+   }
+   name
+}
+
 /// The `tweaks.take` name that shows `count` quick reactions (1 to 20) in
 /// Desktop's message hover bar in place of 3.
 #[must_use]
@@ -218,6 +273,16 @@ pub fn sound_volume(percent: u8) -> String {
 #[must_use]
 pub fn stream_codecs(video: &str, fallback: &str, audio: &str, force: bool) -> String {
    format!("stream-codecs:{video}:{fallback}:{audio}:{force}")
+}
+
+/// The `tweaks.take` name that sets Discord's go-idle timeout on Windows.
+///
+/// Discord goes idle after `minutes` without input, or never for 0. It goes
+/// idle after 10 minutes on its own and this only puts that off, so 1 to 9 are
+/// refused. The longest any plugin holds wins, with 0 longest.
+#[must_use]
+pub fn idle_timeout(minutes: u16) -> String {
+   format!("idle-timeout-{minutes}")
 }
 
 names! {
@@ -273,6 +338,31 @@ names! {
 }
 
 names! {
+   /// Discord's own rows in its context menus, which `ui.action.place` puts a row next to.
+   MenuRow {
+      /// Whichever row the message menu, or on phones a channel's, starts with. Phones take a row
+      /// only `before` it.
+      First = "first",
+      /// Mark As Read, on people, channels and group DMs.
+      MarkRead = "mark-read",
+      /// Mute or Unmute, on a channel, category, group DM or server.
+      Mute = "mute",
+      /// A server's Privacy Settings.
+      Privacy = "privacy",
+      /// A server member's Roles.
+      Roles = "roles",
+      CloseDm = "close-dm",
+      LeaveGroup = "leave-group",
+      /// A message's Copy Text.
+      CopyText = "copy-text",
+      /// A message's Copy Message Link.
+      CopyLink = "copy-link",
+      /// A message's Delete Message.
+      Delete = "delete",
+   }
+}
+
+names! {
    /// Places `ui.mount` puts a node, by name.
    Slot {
       ComposerActions = "composer-actions",
@@ -297,11 +387,21 @@ names! {
       MessageContentMarkup = "message-content-markup",
       /// After a message's timestamp, on phones. Desktop draws it under the content.
       MessageHeader = "message-header",
+      /// A small mark on a message, like an icon that tells its state. Desktop draws it after
+      /// the author's name, and on a message that shows no name beside its text while the
+      /// pointer is over the message, so it takes no line: three icons fit there, and any past
+      /// them are left out. Where a row cannot tell the pointer is over it, as on arm64, such a
+      /// message's mark takes a line under the content instead.
+      /// Phones draw it after the timestamp, and on a message that shows none beside its text.
+      /// The id is the message's. Hosts from before it refuse it as `not-found-in-this-build`.
+      MessageMark = "message-mark",
       /// A message's body text, on Desktop. The id is the message's. Pieces are not drawn: the
       /// tint mixes into the text's own color with its alpha as the share, and the author's name
-      /// keeps its color.
+      /// keeps its color. Up to two color-only pieces supply further gradient stops, each
+      /// mixed by its own alpha.
       MessageText = "message-text",
-      /// After a name in the member and DM lists. The id is the user's.
+      /// After a name in the member and DM lists, and after the display name on phone
+      /// profiles. The id is the user's.
       MemberName = "member-name",
       /// After the author's name in message headers. The id is the user's.
       AuthorName = "author-name",
@@ -311,6 +411,23 @@ names! {
       ChannelEnd = "channel-end",
       /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
       ServerTooltip = "server-tooltip",
+      /// Above a message's content, on Desktop. The id is the message's, and each piece's text is
+      /// an earlier version, oldest first, drawn dimmed in the message's type with Discord's
+      /// "(edited)" after it. Hosts from before it refuse it as `not-found-in-this-build`.
+      MessageEdits = "message-edits",
+      /// A message's row, on Desktop. The id is the message's. Pieces are not drawn: the tint
+      /// washes the row's background, its alpha the strength. Hosts from before it refuse it as
+      /// `not-found-in-this-build`.
+      MessageRow = "message-row",
+      /// The toolbar over a hovered message, on Desktop. The id is the message's. Pieces are not
+      /// drawn: answering at all hides Discord's own buttons there, like for a message that is
+      /// gone, and leaves those of `ui.add_message_button`. Hosts from before it refuse it as
+      /// `not-found-in-this-build`.
+      MessageToolbar = "message-toolbar",
+      /// A message's pictures, videos, stickers and emoji, on Desktop. The id is the message's.
+      /// Pieces are not drawn: answering at all draws them in gray, each in color while the
+      /// pointer is on it. Hosts from before it refuse it as `not-found-in-this-build`.
+      MessageMedia = "message-media",
       /// The character count under the message box, on Desktop x86-64. The id is
       /// `limit << 32 | length`, in characters. While a plugin decorates it, the count shows
       /// for any text within the limit, and the first piece's text (up to 19 bytes) stands in
@@ -402,11 +519,22 @@ impl<'a> UserSettings<'a> {
    /// `status.show_current_game`, which Discord takes as on when unset.
    #[must_use]
    pub fn shows_current_game(&self) -> Option<bool> {
-      let value = message(self.0, 11).and_then(|status| message(status, 3))?;
+      self.wrapped_bool(11, 3)
+   }
+
+   fn wrapped_bool(&self, section: u64, key: u64) -> Option<bool> {
+      let value = message(message(self.0, section)?, key)?;
       Some(
          fields(value)
             .any(|(number, field)| number == 1 && matches!(field, Field::Varint(on) if on != 0)),
       )
+   }
+
+   /// `voice_and_video.disable_stream_previews`, which Discord takes as off
+   /// when unset.
+   #[must_use]
+   pub fn disables_stream_previews(&self) -> bool {
+      self.wrapped_bool(5, 10).unwrap_or(false)
    }
 }
 

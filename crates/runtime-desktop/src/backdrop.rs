@@ -11,6 +11,10 @@ use std::{
    sync::{
       Mutex,
       PoisonError,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
    },
 };
 
@@ -27,6 +31,9 @@ const SHADER_PLUGIN: &str = "shader-background";
 /// Why no shader draws, each shown once a run.
 static SHOWN: Mutex<BTreeSet<Reason>> = Mutex::new(BTreeSet::new());
 
+/// JS plugins can apply a shader theme before wasm plugins are registered.
+static LOADED: AtomicBool = AtomicBool::new(false);
+
 /// Whether a native library draws behind the window, so translucent
 /// surfaces have something opaque under them.
 pub fn drawn() -> bool {
@@ -37,6 +44,11 @@ pub fn drawn() -> bool {
 /// plugin's native code question.
 pub fn changed() {
    crate::mana_theme::backdrop_changed();
+   check();
+}
+
+pub fn started() {
+   LOADED.store(true, Ordering::Release);
    check();
 }
 
@@ -84,7 +96,7 @@ impl Reason {
 /// Why no shader draws under the theme showing, when one should and a
 /// reason is known. `None` while one draws or is still starting.
 fn reason() -> Option<Reason> {
-   if !crate::mana_theme::background_shader() || drawn() {
+   if !LOADED.load(Ordering::Acquire) || !crate::mana_theme::background_shader() || drawn() {
       return None;
    }
    let plugin = phoenix_runtime::plugins()

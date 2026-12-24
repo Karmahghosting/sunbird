@@ -278,6 +278,8 @@ mod abi {
       // SAFETY: `a1` (`rdx`) is `&Scene`; `_guard` restores radii on exit.
       let _guard = unsafe { super::scale_once(a1) };
       let _draw = super::NativeDraw::enter(a0);
+      #[cfg(x86_desktop)]
+      let _drawn = crate::elements::sharp::Drawn::enter(a1);
       // SAFETY: forwarding Win64 register arguments to `orig`.
       unsafe { orig(a0, a1, a2, a3) }
    }

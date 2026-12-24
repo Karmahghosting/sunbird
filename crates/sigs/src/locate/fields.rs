@@ -116,6 +116,9 @@ pub struct FieldLayout {
    pub app_entities:      usize,
    /// The `Weak` inside a `WeakEntity`, what `weak_drop` takes a pointer to.
    pub weak_ptr:          usize,
+   /// The id of `FieldState`'s editor `Entity`, where it is all `text_get`
+   /// reads of the field, so a stand-in holding an id reads any editor.
+   pub editor_id:         Option<usize>,
 }
 
 /// Where a field's placeholder `Option<SharedString>` lives.
@@ -253,6 +256,7 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
          pending_value: set_value.pending_value,
          app_entities,
          weak_ptr: single.weak_ptr,
+         editor_id: editor_id(ix, text_get, entity_map_get),
       },
    }
    .checked(ix)
@@ -629,6 +633,54 @@ fn pick_text_get(
    })
 }
 
+/// Where `text_get(out, field, app)` reads the two halves of the editor's id,
+/// when it reads nothing else of the field before `EntityMap::get`, the call
+/// that leaves the field's register dead.
+fn editor_id(ix: &Index<'_>, text_get: usize, get: usize) -> Option<usize> {
+   let field = ix.isa.slot_arg(0)?;
+   let steps = ix.func(text_get).ok()?.flat_steps();
+   let mut halves = Vec::new();
+   let first = steps
+      .iter()
+      .position(|step| matches!(step.op, Op::Call(_)))?;
+   if !matches!(steps[first].op, Op::Call(target) if target == get) {
+      return None;
+   }
+   for step in &steps[..first] {
+      match step.op {
+         Op::Load {
+            base,
+            offset,
+            size: 4,
+            ..
+         } if base == field => halves.push(offset),
+         Op::LoadPair {
+            base,
+            offset,
+            size: 4,
+            ..
+         } if base == field => halves.extend([offset, offset + 4]),
+         op if crate::index::flow::base(op) == Some(field) => return None,
+         Op::Offset { base, .. } if base == field => return None,
+         Op::Move { src, .. } if src == field => return None,
+         Op::Store {
+            value: Value::Reg(value),
+            ..
+         } if value == field => return None,
+         Op::StorePair { values, .. } if values.contains(&field) => return None,
+         _ => {},
+      }
+      if step.writes & 1 << field != 0 {
+         break;
+      }
+   }
+   halves.sort_unstable();
+   match halves[..] {
+      [low, high] if high == low + 4 && low % 4 == 0 => usize::try_from(low).ok(),
+      _ => None,
+   }
+}
+
 /// `(entities, EntityMap::get)` when `func` opens like `text_get(out, field,
 /// app)`: it keeps the return slot in a callee-saved register and calls
 /// `EntityMap::get(app + entities, id)` next.
@@ -687,8 +739,14 @@ fn pick_set_value(
    let tail = |func: usize, flat: bool| -> Option<(Vec<Step>, usize)> {
       // An `Arc` decrement through an outline-atomics helper needs a frame,
       // 0x44 bytes.
-      let most = if flat { 0x60 } else { 0x20 };
-      let func = ix.func(func).ok().filter(|func| func.size() <= most)?;
+      let func = ix.func(func).ok().filter(|func| func.size() <= 0x60)?;
+      // Mach-O includes zero padding after the first helper's return.
+      if !flat && func.size() > 0x20 {
+         let code = ix.image.read(func.start, func.size())?;
+         if ix.image.format != Format::MachO || code[0x20..].iter().any(|&byte| byte != 0) {
+            return None;
+         }
+      }
       let steps = if flat { func.flat_steps() } else { func.steps() };
       let target = steps.iter().find_map(|step| {
          match step.op {

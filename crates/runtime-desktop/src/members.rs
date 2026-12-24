@@ -85,9 +85,9 @@ impl Place {
          Self::Members => {
             #[cfg(any(x86_desktop, target_os = "macos"))]
             if redraw::has_target(Target::Members) {
-               redraw::invalidate_or_fallback(&[Target::Members, Target::Dms]);
+               redraw::invalidate_or_fallback(&[Target::Members, Target::Dms, Target::Profiles]);
             } else {
-               let _ = redraw::invalidate(&[Target::Dms]);
+               let _ = redraw::invalidate(&[Target::Dms, Target::Profiles]);
                crate::accessories::invalidate_discord_windows();
             }
             #[cfg(not(any(x86_desktop, target_os = "macos")))]
@@ -118,10 +118,15 @@ impl Place {
          Decoration::MessageContent
          | Decoration::MessageContentMarkup
          | Decoration::MessageHeader
+         | Decoration::MessageMark
          | Decoration::MessageText
          | Decoration::ServerTooltip
-         | Decoration::ComposerCount
-         | Decoration::ProfileSection => None,
+         | Decoration::MessageEdits
+         | Decoration::MessageRow
+         | Decoration::MessageToolbar
+         | Decoration::MessageMedia
+         | Decoration::ProfileSection
+         | Decoration::ComposerCount => None,
       }
    }
 
@@ -509,22 +514,9 @@ fn install_member_capture(image: &Image<'static>, func: usize, window: usize) {
 
 #[cfg(any(x86_desktop, target_os = "macos"))]
 extern "C" fn capture_member(slot: usize, regs: &member_hook::Regs) {
+   // SAFETY: the locator verified this incoming argument slot.
    #[cfg(x86_desktop)]
-   let window = {
-      #[cfg(windows)]
-      let (args, first_stack) = (regs.args(), 0x28);
-      #[cfg(not(windows))]
-      let (args, first_stack) = ([regs.rdi, regs.rsi, regs.rdx, regs.rcx, regs.r8, regs.r9], 8);
-      args.get(slot).copied().unwrap_or_else(|| {
-         let offset = first_stack + (slot - args.len()) * size_of::<u64>();
-         let entry = std::ptr::from_ref(regs)
-            .cast::<u8>()
-            .wrapping_add(std::mem::offset_of!(member_hook::Regs, ret));
-         // SAFETY: the observer saves its registers immediately below the
-         // original stack. The locator verified this incoming argument slot.
-         unsafe { entry.wrapping_add(offset).cast::<u64>().read_unaligned() }
-      })
-   };
+   let window = unsafe { entry_arg(regs, slot) };
    #[cfg(target_arch = "aarch64")]
    let Some(window) = regs.x.get(slot).copied() else { return };
    let Ok(window) = usize::try_from(window) else { return };
@@ -535,9 +527,34 @@ extern "C" fn capture_member(slot: usize, regs: &member_hook::Regs) {
    }
 }
 
+/// Integer argument `slot` of the call an observer sees.
+///
+/// # Safety
+///
+/// `regs` are the observer's own, and the observed function takes `slot`.
+#[cfg(x86_desktop)]
+pub unsafe fn entry_arg(regs: &member_hook::Regs, slot: usize) -> u64 {
+   #[cfg(windows)]
+   let (args, first_stack) = (regs.args(), 0x28);
+   #[cfg(not(windows))]
+   let (args, first_stack) = (
+      [regs.rdi, regs.rsi, regs.rdx, regs.rcx, regs.r8, regs.r9],
+      8,
+   );
+   args.get(slot).copied().unwrap_or_else(|| {
+      let offset = first_stack + (slot - args.len()) * size_of::<u64>();
+      let entry = std::ptr::from_ref(regs)
+         .cast::<u8>()
+         .wrapping_add(std::mem::offset_of!(member_hook::Regs, ret));
+      // SAFETY: the observer saves its registers immediately below the
+      // original stack, which holds the caller's argument.
+      unsafe { entry.wrapping_add(offset).cast::<u64>().read_unaligned() }
+   })
+}
+
 /// The callee of the call at `site`, before it is hooked: `call rel32`, or
 /// through a pointer slot in ELF builds.
-fn callee_at(image: &Image<'_>, site: usize) -> Option<usize> {
+pub fn callee_at(image: &Image<'_>, site: usize) -> Option<usize> {
    let code = image.read(site, 6).or_else(|| image.read(site, 5))?;
    phoenix_hook::x86::call_target(image, code, site).map(|(_, callee)| callee)
 }
@@ -802,7 +819,9 @@ unsafe extern "C" fn node_add_detour(
       return row;
    }
    match std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) {
-      Ok(Some(drawn)) => crate::headers::append_to_node(row, drawn, ICON_SIZE),
+      Ok(Some(drawn)) => {
+         crate::headers::append_to_node(row, drawn, ICON_SIZE, crate::headers::NameRow::Member)
+      },
       _ => row,
    }
 }
@@ -824,7 +843,9 @@ unsafe extern "C" fn add_name_detour<const SITE: usize>(
       return row;
    }
    match std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) {
-      Ok(Some(drawn)) => crate::headers::append_to_node(row, drawn, ICON_SIZE),
+      Ok(Some(drawn)) => {
+         crate::headers::append_to_node(row, drawn, ICON_SIZE, crate::headers::NameRow::Member)
+      },
       _ => row,
    }
 }
@@ -891,12 +912,12 @@ unsafe extern "C" fn name_child_detour(
 
 /// Appends what the member decorations drew for `user_id` to `row`, `lead`
 /// pixels after the name.
-fn decorate(row: *mut c_void, user_id: u64, lead: f32) {
+pub fn decorate(row: *mut c_void, user_id: u64, lead: f32) {
    if user_id < MIN_SNOWFLAKE {
       return;
    }
    if let Some(lines) = lines_for(user_id) {
-      let _ = std::panic::catch_unwind(|| gpui::append_pieces(row, &lines, lead));
+      let _ = std::panic::catch_unwind(|| gpui::append_pieces(row, &lines, Some(lead)));
    }
 }
 

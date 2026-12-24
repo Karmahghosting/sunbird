@@ -7,6 +7,8 @@ pub mod aliases;
 pub mod color;
 pub mod css;
 pub mod elements;
+pub mod icon_packs;
+pub mod icons;
 pub mod import;
 pub mod manifest;
 pub mod mobile;
@@ -24,6 +26,7 @@ pub use css::{
    ThemeMeta,
    ThemeMode,
 };
+pub use icons::icon_name;
 pub use manifest::ThemeManifest;
 pub use params::{
    Param,

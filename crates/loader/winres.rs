@@ -16,6 +16,8 @@ pub enum Kind {
    Dll,
 }
 
+const RT_ICON: u16 = 3;
+const RT_GROUP_ICON: u16 = 14;
 const RT_VERSION: u16 = 16;
 const RT_MANIFEST: u16 = 24;
 
@@ -44,7 +46,20 @@ pub fn embed(kind: Kind, file_name: &str, description: &str, manifest: Option<&s
    ]);
 
    // Sorted by type, as a resource directory must be.
-   let mut resources = vec![(RT_VERSION, info)];
+   let mut resources = Vec::new();
+   if matches!(kind, Kind::App) {
+      const ICON: &str = "../ui-desktop/src/tools.sunbird.Sunbird.png";
+      println!("cargo:rerun-if-changed={ICON}");
+      let png = fs::read(ICON).expect("reading Sunbird's desktop icon");
+      // GRPICONDIR with one 32-bit RGBA PNG, resource ID 1. The PNG's
+      // IHDR stores its width and height as big-endian u32s (256 maps to 0).
+      let mut group = vec![0, 0, 1, 0, 1, 0, png[19], png[23], 0, 0, 1, 0, 32, 0];
+      group.extend(u32::try_from(png.len()).expect("a small icon").to_le_bytes());
+      group.extend(1u16.to_le_bytes());
+      resources.push((RT_ICON, png));
+      resources.push((RT_GROUP_ICON, group));
+   }
+   resources.push((RT_VERSION, info));
    if let Some(manifest) = manifest {
       resources.push((RT_MANIFEST, manifest.as_bytes().to_vec()));
    }

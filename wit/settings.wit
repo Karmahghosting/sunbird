@@ -46,6 +46,36 @@ interface settings {
       kind: kind,
    }
 
+   record slider {
+      default: f64,
+      min: f64,
+      max: f64,
+      step: f64,
+   }
+
+   record multiselect {
+      options: list<choice>,
+      default: list<string>,
+   }
+
+   /// Keep kind and value unchanged: existing guests import their exact types.
+   variant field-kind {
+      basic(kind),
+      slider(slider),
+      /// Six hex digits prefixed with #. Reads and writes as value.text.
+      color(string),
+      multiselect(multiselect),
+      /// Read-only, true for a danger notice.
+      notice(bool),
+   }
+
+   record field {
+      key: string,
+      title: string,
+      description: option<string>,
+      kind: field-kind,
+   }
+
    /// Keys held with Ctrl or Alt, as `ui.shortcut` takes them.
    record keys {
       key: string,
@@ -73,7 +103,18 @@ interface settings {
 
    /// Calling it again replaces the page.
    define: func(specs: list<spec>);
+   /// Replaces the page, including fields with richer controls. Slider
+   /// values are clamped on every write. Only the thumb snaps to step.
+   define-page: func(fields: list<field>);
+   /// Multiselects notify on-change with value.none. Read their selected
+   /// values in declaration order here. Other keys return none.
+   get-list: func(key: string) -> option<list<string>>;
+   set-list: func(key: string, values: list<string>) -> bool;
    get: func(key: string) -> value;
+   /// Saves `value` as setting `key`, as a change on the settings page does, and then calls
+   /// `settings-handler.on-change`. `get` has it at once. False, with nothing saved, when there is
+   /// no such setting or it holds another kind of value.
+   set: func(key: string, value: value) -> bool;
    /// Listens for each shortcut while Discord is focused, with the keys the user picked or its
    /// default, and lists it on the plugin's settings page to change. Calling it again replaces
    /// them. Desktop only: phones neither list nor press them.

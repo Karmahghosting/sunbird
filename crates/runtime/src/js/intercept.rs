@@ -50,6 +50,7 @@ impl Engine {
          path:      path.to_owned(),
          body:      body.to_vec(),
          changed:   false,
+         moved:     false,
          verdict:   Arc::clone(verdict),
       };
       self.with(|ctx| run_request_chain(&ctx, chain));
@@ -158,21 +159,44 @@ fn extract_hook_response<'js>(
    Some((status, body))
 }
 
-/// What the rest of a request chain needs. Dropping it settles the body as
-/// the hooks so far left it.
+/// Extracts `{ path: string }` returned by `onRequest`, the API path to send
+/// the request to instead. A path [`discord::rewrite_allowed`] refuses is
+/// logged and ignored.
+fn extract_hook_path(plugin: &str, from: &str, value: &Value<'_>) -> Option<String> {
+   let path = value.as_object()?.get::<_, Option<String>>("path").ok()??;
+   if path == from {
+      return None;
+   }
+   if !discord::rewrite_allowed(from, &path) {
+      log::error!("[{plugin}] onRequest: refused to send {from} to another path");
+      return None;
+   }
+   Some(path)
+}
+
+/// What the rest of a request chain needs. Dropping it settles the path and
+/// body as the hooks so far left them.
 struct RequestChain {
    remaining: Vec<u64>,
    method:    String,
    path:      String,
    body:      Vec<u8>,
    changed:   bool,
+   /// A hook sent the request to another path.
+   moved:     bool,
    verdict:   Arc<discord::Verdict>,
 }
 
 impl Drop for RequestChain {
    fn drop(&mut self) {
-      self.verdict.settle(if self.changed {
-         discord::RequestAction::Replace(std::mem::take(&mut self.body))
+      let body = std::mem::take(&mut self.body);
+      self.verdict.settle(if self.moved {
+         discord::RequestAction::Rewrite {
+            path: std::mem::take(&mut self.path),
+            body,
+         }
+      } else if self.changed {
+         discord::RequestAction::Replace(body)
       } else {
          discord::RequestAction::Pass
       });
@@ -199,13 +223,17 @@ impl RequestChain {
          self.body = body;
          self.changed = true;
       }
+      if let Some(path) = extract_hook_path(plugin, &self.path, result) {
+         self.path = path;
+         self.moved = true;
+      }
       true
    }
 }
 
 /// Chains matching `onRequest` hooks like [`run_response_chain`].
 fn run_request_chain<'js>(ctx: &Ctx<'js>, mut chain: RequestChain) {
-   while !chain.remaining.is_empty() {
+   while !chain.remaining.is_empty() && !chain.verdict.expired() {
       let hook_id = chain.remaining.remove(0);
       let hook = ctx.userdata::<Registry<'js>>().and_then(|registry| {
          let map = registry.request_hooks.borrow();
@@ -240,6 +268,7 @@ fn run_request_chain<'js>(ctx: &Ctx<'js>, mut chain: RequestChain) {
          continue;
       };
 
+      chain.verdict.before_promise(&chain.body);
       let shared = Arc::new(Mutex::new(Some(chain)));
       let ok_shared = Arc::clone(&shared);
       let ok_plugin = plugin.clone();

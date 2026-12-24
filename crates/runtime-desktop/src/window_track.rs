@@ -1,7 +1,8 @@
 //! Discord's window size on Linux, measured from GPUI's mouse-move events: a
 //! native Wayland surface hands out no geometry, X cannot see it, and GPUI
 //! keeps the size in `Window` fields no locator reaches. The listener rides on
-//! the stack floating panels are drawn in, which spans the window.
+//! the stack floating panels are drawn in, which spans the window and is there
+//! without a panel while the app makes room for the server row.
 
 use std::{
    ffi::c_void,
@@ -47,7 +48,7 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
 }
 
 /// The window as the last mouse move over a tracked div measured it. A resize
-/// with no panel shown lands on the next move.
+/// lands on the next move.
 pub fn size() -> Option<(f32, f32)> {
    *WINDOW.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -64,7 +65,7 @@ pub fn track(div: &mut RawDiv) {
    // `listeners` the offset of a `Vec` inside it that `sigs` checked against
    // the struct's size.
    let listeners = unsafe { interactivity.add(moves.listeners) };
-   if !holds_listeners(listeners) {
+   if !crate::gpui::holds_listeners(listeners) {
       static WARNED: AtomicBool = AtomicBool::new(false);
       if !WARNED.swap(true, Ordering::Relaxed) {
          log::warn!("window: the overlay's listeners are not a vector, the window is not tracked");
@@ -86,23 +87,6 @@ pub fn track(div: &mut RawDiv) {
          &raw const WINDOW_VTBL,
       );
    }
-}
-
-/// Whether `vec` reads as the `Vec` of two-word boxes a push extends: no more
-/// items than room, a capacity whose bytes fit an allocation, and a buffer
-/// aligned for them (dangling while it holds none). A push past a capacity it
-/// trusts writes outside the buffer.
-fn holds_listeners(vec: *const u8) -> bool {
-   // SAFETY: `vec` points into the live `Interactivity` the caller read it
-   // from, at a `[cap, ptr, len]` the locator found there.
-   let held = unsafe { vec.cast::<crate::discord::RawVec>().read_unaligned() };
-   held.len <= held.cap
-      && held
-         .cap
-         .checked_mul(2 * size_of::<usize>())
-         .is_some_and(|bytes| isize::try_from(bytes).is_ok())
-      && !held.ptr.is_null()
-      && held.ptr.addr().is_multiple_of(align_of::<usize>())
 }
 
 /// # Safety

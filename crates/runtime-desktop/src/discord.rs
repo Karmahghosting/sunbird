@@ -507,6 +507,11 @@ pub fn hooked() -> bool {
    INSTALLED.get().is_some()
 }
 
+/// Whether responses pass through Sunbird, which response rewrites need.
+pub fn rewrites_responses() -> bool {
+   INSTALLED.get().is_some_and(|installed| installed.poll.is_some())
+}
+
 /// Locates Desktop Phoenix's `ReqwestTransport` and `SendFuture` vtable slots
 /// and installs request/response interception.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -811,19 +816,19 @@ unsafe fn finish(
                }
                return;
             },
-            RequestAction::Replace(new_body) => {
-               if req_ref.body.tag == req_ref.bytes_tag && !req_ref.body.bytes.vtable.is_null() {
-                  let old_vtable = req_ref.body.bytes.vtable;
-                  let old_ptr = req_ref.body.bytes.ptr;
-                  let old_len = req_ref.body.bytes.len;
-                  let old_data = req_ref.body.bytes.data.load(Ordering::Relaxed);
-                  // SAFETY: drops the old `Bytes` via its own vtable.
-                  unsafe { ((*old_vtable).drop)(old_data, old_ptr, old_len) };
-                  req_ref.body.bytes = make_owned_bytes(new_body);
-               } else if req_ref.body.tag == req_ref.empty_tag {
-                  req_ref.body.tag = req_ref.bytes_tag;
-                  req_ref.body.bytes = make_owned_bytes(new_body);
+            RequestAction::Replace(new_body) => replace_body(&mut req_ref, new_body),
+            RequestAction::Rewrite { path, body } => {
+               // SAFETY: reading the live URL of `req`.
+               let target = unsafe { read_str(req_ref.url) }
+                  .and_then(|url| phoenix_runtime::discord::rewritten_url(url, &path));
+               if !target.is_some_and(|target| set_url(&mut req_ref, &target)) {
+                  log::error!("discord onRequest: could not send to another path, dropping");
+                  if !fail_message(&mut req_ref) {
+                     req_ref.url.len = 0;
+                  }
+                  return;
                }
+               replace_body(&mut req_ref, body);
             },
          }
          if installed.poll.is_some() {
@@ -1427,10 +1432,10 @@ fn fail_message(req: &mut HostRequest<'_>) -> bool {
    api_path(url).is_some_and(|path| writes_message(&method, path)) && redirect_to_missing(req)
 }
 
-/// Points an API request at `target`, without its body, so no request reaches
-/// Discord. A URL shorter than `target` moves to a buffer from Discord's
-/// allocator. False when that fails, and the request is left as it was.
-fn redirect_to_url(req: &mut HostRequest<'_>, target: &str) -> bool {
+/// Puts `target` in place of the request's URL. A URL shorter than `target`
+/// moves to a buffer from Discord's allocator. False when that fails, and the
+/// request is left as it was.
+fn set_url(req: &mut HostRequest<'_>, target: &str) -> bool {
    if req.url.ptr.is_null() {
       return false;
    }
@@ -1452,6 +1457,16 @@ fn redirect_to_url(req: &mut HostRequest<'_>, target: &str) -> bool {
       unsafe { ptr::copy_nonoverlapping(target.as_ptr(), req.url.ptr, target.len()) };
       req.url.len = target.len();
    }
+   true
+}
+
+/// Points an API request at `target`, without its body, so no request reaches
+/// Discord. False when the URL can't be replaced, and the request is left as
+/// it was.
+fn redirect_to_url(req: &mut HostRequest<'_>, target: &str) -> bool {
+   if !set_url(req, target) {
+      return false;
+   }
    if req.body.tag == req.bytes_tag && !req.body.bytes.vtable.is_null() {
       let body = &req.body.bytes;
       // SAFETY: drops the body's `Bytes` via its own vtable, once.
@@ -1459,6 +1474,22 @@ fn redirect_to_url(req: &mut HostRequest<'_>, target: &str) -> bool {
       req.body.tag = req.empty_tag;
    }
    true
+}
+
+/// Puts `body` in place of the request's own.
+fn replace_body(req: &mut HostRequest<'_>, body: Vec<u8>) {
+   if req.body.tag == req.bytes_tag && !req.body.bytes.vtable.is_null() {
+      let old_vtable = req.body.bytes.vtable;
+      let old_ptr = req.body.bytes.ptr;
+      let old_len = req.body.bytes.len;
+      let old_data = req.body.bytes.data.load(Ordering::Relaxed);
+      // SAFETY: drops the old `Bytes` via its own vtable.
+      unsafe { ((*old_vtable).drop)(old_data, old_ptr, old_len) };
+      req.body.bytes = make_owned_bytes(body);
+   } else if req.body.tag == req.empty_tag {
+      req.body.tag = req.bytes_tag;
+      req.body.bytes = make_owned_bytes(body);
+   }
 }
 
 /// Points an API request at [`missing`]'s local 404. False when the listener
@@ -1676,8 +1707,8 @@ fn observe(
    let sent = match sent {
       RequestAction::Pass => None,
       RequestAction::Drop => return (Observed::Now(RequestAction::Drop), None),
-      RequestAction::Respond { status, body } => {
-         return (Observed::Now(RequestAction::Respond { status, body }), None);
+      answered @ (RequestAction::Respond { .. } | RequestAction::Rewrite { .. }) => {
+         return (Observed::Now(answered), None);
       },
       RequestAction::Replace(body) => Some(body),
    };

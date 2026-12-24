@@ -39,9 +39,9 @@ use crate::cache::Table;
 pub enum Error {
    #[error("{path}: {source}")]
    Io { path: String, source: io::Error },
-   #[error("{path}: the debug shell answered {status}")]
+   #[error("{path}: the server answered {status}")]
    Status { path: String, status: String },
-   #[error("{path}: the debug shell's answer is not the JSON expected")]
+   #[error("{path}: unexpected response")]
    Shape { path: String },
    #[error(
       "buttons are pressed only on the harness's account, and this one is in {servers} real \
@@ -78,6 +78,8 @@ struct Patch {
 #[derive(Deserialize)]
 struct Health {
    patches:     Vec<Patch>,
+   /// The workspace overlay hook actually ran, as reported by desktop loaders.
+   window_seen: Option<bool>,
    /// Slots where Discord actually rendered a plugin button (absent on older
    /// loaders and mobile clients).
    #[serde(default)]
@@ -104,13 +106,14 @@ pub const CHANNEL_SLOTS: [(MountSlot, &str); 2] = [
 ///
 /// When `/health` cannot be read or parsed.
 pub fn drawn_slots(shell: &str, token: &str) -> Result<Option<Vec<MountSlot>>, Error> {
-   let health = ask(shell, token, "GET", "/health", &[])?;
-   let health = serde_json::from_str::<Health>(&health).map_err(|_| {
-      Error::Shape {
-         path: "/health".to_owned(),
-      }
-   })?;
-   Ok(health.drawn_slots)
+   Ok(health(shell, token)?.drawn_slots)
+}
+
+fn health(shell: &str, token: &str) -> Result<Health, Error> {
+   let reply = ask(shell, token, "GET", "/health", &[])?;
+   serde_json::from_str(&reply).map_err(|_| Error::Shape {
+      path: "/health".to_owned(),
+   })
 }
 
 #[derive(Deserialize)]
@@ -129,17 +132,37 @@ const WAIT: Duration = Duration::from_secs(40);
 
 /// One request to the debug shell at `shell`, and the body of its answer.
 pub fn ask(shell: &str, token: &str, method: &str, path: &str, body: &[u8]) -> Result<String, Error> {
+   request(shell, Auth::Shell(token), method, path, body)
+}
+
+#[derive(Clone, Copy)]
+pub enum Auth<'a> {
+   Shell(&'a str),
+   Microcord(&'a str),
+}
+
+pub fn request(
+   address: &str,
+   auth: Auth<'_>,
+   method: &str,
+   path: &str,
+   body: &[u8],
+) -> Result<String, Error> {
    let failed = |source| {
       Error::Io {
          path: path.to_owned(),
          source,
       }
    };
-   let mut stream = TcpStream::connect(shell).map_err(failed)?;
+   let (header, token) = match auth {
+      Auth::Shell(token) => ("X-Sunbird-Token", token),
+      Auth::Microcord(token) => ("Content-Type: application/json\r\nAuthorization", token),
+   };
+   let mut stream = TcpStream::connect(address).map_err(failed)?;
    stream.set_read_timeout(Some(WAIT)).map_err(failed)?;
    write!(
       stream,
-      "{method} {path} HTTP/1.1\r\nHost: {shell}\r\nX-Sunbird-Token: {token}\r\nContent-Length: \
+      "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{header}: {token}\r\nContent-Length: \
        {}\r\nConnection: close\r\n\r\n",
       body.len()
    )
@@ -151,7 +174,7 @@ pub fn ask(shell: &str, token: &str, method: &str, path: &str, body: &[u8]) -> R
    let answer = String::from_utf8_lossy(&answer);
    let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
    let status = head.lines().next().unwrap_or_default();
-   if status.split(' ').nth(1) != Some("200") {
+   if !matches!(status.split(' ').nth(1), Some("200" | "201" | "204")) {
       return Err(Error::Status {
          path:   path.to_owned(),
          status: status.to_owned(),
@@ -174,8 +197,7 @@ pub fn probe(shell: &str, token: &str) -> Result<Report, Error> {
       }
    };
 
-   let health = ask(shell, token, "GET", "/health", &[])?;
-   let health = serde_json::from_str::<Health>(&health).map_err(|_| shape("/health"))?;
+   let health = health(shell, token)?;
    report
       .notes
       .push(format!("{} hooks recorded", health.patches.len()));
@@ -349,11 +371,11 @@ pub fn check_canary(
    ask(shell, token, "PUT", "/plugins/canary", wasm)?;
 
    let result = ask(shell, token, "POST", "/plugins/canary/enable", &[]).and_then(|_| read());
-   let drawn = drawn_slots(shell, token);
+   let frame = health(shell, token);
 
    ask(shell, token, "DELETE", "/plugins/canary", &[])?;
    let log = result?;
-   let drawn = drawn?;
+   let frame = frame?;
    let mut report = Report::default();
 
    let Some((start, run)) = log
@@ -405,7 +427,14 @@ pub fn check_canary(
       ));
    }
 
-   if let Some(drawn) = drawn {
+   // A hook on the call popout alone also reports a successful install.
+   // Check after the canary has given the workspace time to render.
+   if frame.window_seen == Some(false) {
+      report
+         .failures
+         .push("the workspace overlay hook never ran".to_owned());
+   }
+   if let Some(drawn) = frame.drawn_slots {
       let in_channel = said.iter().any(|line| line.starts_with("drew message-"));
       for (slot, name) in ALWAYS_SLOTS.into_iter().chain(CHANNEL_SLOTS) {
          if drawn.contains(&slot) {
@@ -490,7 +519,7 @@ const PLACES: [Place; 3] = [
 /// Fails where a slot the canary got, by its `log`, laid out none of its
 /// buttons, or one outside the element that slot's buttons go in. Reads what
 /// [`record_elements`] recorded.
-pub fn placed(shell: &str, token: &str, log: &str) -> Result<Report, Error> {
+pub fn placed(shell: &str, token: &str, log: &str, row: bool) -> Result<Report, Error> {
    const PATH: &str = "/themes/elements";
    let got = PLACES
       .into_iter()
@@ -499,6 +528,15 @@ pub fn placed(shell: &str, token: &str, log: &str) -> Result<Report, Error> {
    let mut report = Report::default();
    let start = Instant::now();
 
+   let row_drawn = |recorded: &Recorded| {
+      !row
+         || recorded.elements.iter().any(|seen| {
+            seen
+               .path
+               .last()
+               .is_some_and(|id| id == "sunbird-server-row")
+         })
+   };
    let recorded = loop {
       let answer = ask(shell, token, "GET", PATH, &[])?;
       let recorded = serde_json::from_str::<Recorded>(&answer).map_err(|_| {
@@ -514,7 +552,7 @@ pub fn placed(shell: &str, token: &str, log: &str) -> Result<Report, Error> {
                .is_some_and(|id| id.starts_with(place.prefix))
          })
       });
-      if !recorded.supported || all || start.elapsed() >= DRAW {
+      if !recorded.supported || (all && row_drawn(&recorded)) || start.elapsed() >= DRAW {
          break recorded;
       }
       thread::sleep(Duration::from_millis(250));
@@ -526,6 +564,11 @@ pub fn placed(shell: &str, token: &str, log: &str) -> Result<Report, Error> {
       return Ok(report);
    }
 
+   if !row_drawn(&recorded) {
+      report
+         .failures
+         .push("horizontal-server-list never laid out its row".to_owned());
+   }
    for Place {
       slot,
       hook,
@@ -566,8 +609,23 @@ pub fn placed(shell: &str, token: &str, log: &str) -> Result<Report, Error> {
 }
 
 /// A real id holds the millisecond it was made in above its low 22 bits, and
-/// the harness counts its ids up from far below that.
-const MADE: u32 = 22;
+/// Discord made its first server months after its 2015 epoch, so every real
+/// one sits past 1 << 52 (12 days in). The harness counts its ids up from
+/// 1 << 50.
+const MADE: u32 = 52;
+
+/// Check before enabling plugins or changing any settings on a live client.
+pub fn check_test_guilds(shell: &str, token: &str) -> Result<(), Error> {
+   let real = count(
+      shell,
+      token,
+      &format!("SELECT k FROM guilds WHERE CAST(k AS INTEGER) >> {MADE} != 0"),
+   )?;
+   if real > 0 {
+      return Err(Error::Real { servers: real });
+   }
+   Ok(())
+}
 
 /// Presses every button of every plugin that is on, and fails where a plugin
 /// then holds an error or a hook no longer stands.
@@ -581,14 +639,7 @@ pub fn buttons(shell: &str, token: &str) -> Result<Report, Error> {
          path: path.to_owned(),
       }
    };
-   let real = count(
-      shell,
-      token,
-      &format!("SELECT k FROM guilds WHERE CAST(k AS INTEGER) >> {MADE} != 0"),
-   )?;
-   if real > 0 {
-      return Err(Error::Real { servers: real });
-   }
+   check_test_guilds(shell, token)?;
 
    let plugins = ask(shell, token, "GET", "/plugins", &[])?;
    let plugins = serde_json::from_str::<Vec<Plugin>>(&plugins).map_err(|_| shape("/plugins"))?;

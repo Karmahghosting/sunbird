@@ -61,12 +61,7 @@ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
    let (Some(first), Some(second), Some(size_arg)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
       return Err("no argument registers".to_owned());
    };
-   let mut draws = ix
-      .text(BUNDLED_SVG)
-      .into_iter()
-      .flat_map(|anchor| ix.loads_of(anchor..anchor + 1))
-      .filter_map(|(site, _)| Some((ix.function(site)?, site)))
-      .collect::<Vec<_>>();
+   let mut draws = draws(ix)?;
    draws.dedup_by_key(|(func, _)| func.start);
    let (func, load) = one("bundled SVG draw", &draws)?;
    // macOS arm64 sets up a call's return slot and arguments in outlined stubs,
@@ -154,12 +149,36 @@ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
    })
 }
 
+/// The functions loading `BUNDLED_SVG` as `Svg::path`'s path, which comes
+/// after the return slot and the `Svg`, with where they load it. From
+/// 2.0.101989 the Listen Along button loads the same icon for a builder of its
+/// own.
+fn draws<'ix>(ix: &'ix Index<'ix>) -> Found<Vec<(Func<'ix>, usize)>> {
+   let isa = ix.isa;
+   let path = isa
+      .arg(if isa.arg(0) == Some(isa.sret()) { 2 } else { 1 })
+      .ok_or("no path argument register")?;
+   Ok(ix
+      .text(BUNDLED_SVG)
+      .into_iter()
+      .flat_map(|anchor| ix.loads_of(anchor..anchor + 1))
+      .filter_map(|(site, _)| Some((ix.function(site)?, site)))
+      .filter(|(func, site)| {
+         func
+            .flat_steps()
+            .iter()
+            .any(|step| step.at == *site && matches!(step.op, Op::Addr { reg, .. } if reg == path))
+      })
+      .collect())
+}
+
 /// Discord's asset loader, `(sret, path ptr, path len) -> Option<Vec<u8>>`.
 ///
 /// It ends at the bundle holding `BUNDLED_SVG`. The bundle sorts records
 /// `{path ptr, path len, index}`; its descriptor points at their start, and the
 /// loader loads the descriptor. ELF images also hold the descriptor's address
-/// as relocation addends, which no code loads.
+/// as relocation addends, which no code loads. Paths are any printable ASCII,
+/// since 2.0.101989 has `conjure:home` ones.
 pub fn asset_load(ix: &Index<'_>) -> Found<usize> {
    let image = ix.image;
    let record = |slot: usize| {
@@ -169,10 +188,7 @@ pub fn asset_load(ix: &Index<'_>) -> Found<usize> {
       let path = image
          .read(ptr, len)
          .filter(|_| (3..=200).contains(&len) && index < 100_000)?;
-      path
-         .iter()
-         .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(byte))
-         .then_some(())
+      path.iter().all(u8::is_ascii_graphic).then_some(())
    };
    let mut slots = ix
       .text(BUNDLED_SVG)

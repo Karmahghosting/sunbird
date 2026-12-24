@@ -25,7 +25,8 @@ impl Lines {
 }
 
 /// Past what starts at byte `at`: a string, an unquoted `url(…)`, whose
-/// address is anything up to its `)`, or that byte alone. One that does not
+/// address is anything up to its `)`, a `\` and the byte it escapes, or that
+/// byte alone. One that does not
 /// close on its line is neither, so a mistake spoils no more than it must.
 /// `unclosed` keeps how far each close was looked for in vain, since no later
 /// start before there finds one either.
@@ -34,6 +35,7 @@ fn past(bytes: &[u8], at: usize, unclosed: &mut [usize; 3]) -> usize {
       b'"' => (b'"', &mut unclosed[0]),
       b'\'' => (b'\'', &mut unclosed[1]),
       b'u' | b'U' if unquoted_url(bytes, at) => (b')', &mut unclosed[2]),
+      b'\\' => return (at + 2).min(bytes.len()),
       _ => return at + 1,
    };
    if at < *unclosed {

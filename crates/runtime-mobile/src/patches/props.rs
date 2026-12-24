@@ -52,6 +52,10 @@ pub enum PatchTarget {
 }
 
 /// Registers a declarative Rust-side prop patch (`phoenix.ui.patchProps`).
+#[expect(
+   clippy::too_many_arguments,
+   reason = "each argument is one field of the rule, named at its call sites"
+)]
 pub fn add_prop_patch(
    plugin: String,
    matcher: NodeMatch,
@@ -59,6 +63,7 @@ pub fn add_prop_patch(
    props: Props,
    add_on: Vec<String>,
    once: bool,
+   sticky: bool,
    timeout: Option<Duration>,
 ) -> u64 {
    static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -73,6 +78,7 @@ pub fn add_prop_patch(
       props,
       add_on,
       once,
+      sticky,
       deadline: timeout.map(|dur| Instant::now() + dur),
    });
    if is_list {

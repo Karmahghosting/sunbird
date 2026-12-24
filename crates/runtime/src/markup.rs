@@ -965,17 +965,10 @@ pub fn message_place(database: &Path, id: u64) -> Option<(u64, Option<u64>)> {
 /// it under, where DMs have server 0.
 #[must_use]
 pub fn channel_guild(database: &Path, channel: u64) -> Option<u64> {
-   let rows = store::query(
-      database,
-      "SELECT k FROM channels WHERE k LIKE ? LIMIT 1",
-      &[format!("%:{channel:0>20}")],
-   )
-   .ok()?;
-   let guild = rows.first("k")?.text()?.split_once(':')?.0.parse().ok()?;
-   (guild != 0).then_some(guild)
+   store::channel_guild_in(database, channel)
 }
 
-const MONTHS: [&str; 12] = [
+pub(crate) const MONTHS: [&str; 12] = [
    "January",
    "February",
    "March",
@@ -991,7 +984,7 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// From 1970-01-01, a Thursday.
-const DAYS: [&str; 7] = [
+pub(crate) const DAYS: [&str; 7] = [
    "Thursday",
    "Friday",
    "Saturday",
@@ -1003,7 +996,7 @@ const DAYS: [&str; 7] = [
 
 /// Year, month (1 to 12) and day of `days` since 1970-01-01, after Howard
 /// Hinnant's `civil_from_days`.
-const fn civil(days: i64) -> (i64, usize, i64) {
+pub(crate) const fn civil(days: i64) -> (i64, usize, i64) {
    let z = days + 719_468;
    let era = z.div_euclid(146_097);
    let doe = z.rem_euclid(146_097);

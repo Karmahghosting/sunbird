@@ -112,6 +112,17 @@ impl<'a> Stack<'a> {
       (fits && (1..=LONGEST).contains(&len)).then(|| unsafe { slice::from_raw_parts(ptr, len) })
    }
 
+   /// Every aligned word of the entries, for a number an ID carries.
+   #[cfg(x86_desktop)]
+   pub fn words(&self) -> impl Iterator<Item = u64> + 'a {
+      self
+         .bytes
+         .as_chunks()
+         .0
+         .iter()
+         .map(|&word| u64::from_ne_bytes(word))
+   }
+
    pub fn names(&self, from: usize) -> impl Iterator<Item = &'a [u8]> + '_ {
       (from..self.len()).filter_map(|index| self.name(index))
    }

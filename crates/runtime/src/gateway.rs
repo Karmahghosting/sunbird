@@ -8,6 +8,7 @@ use std::{
    slice,
    str,
    sync::{
+      Arc,
       LazyLock,
       Mutex,
       OnceLock,
@@ -32,6 +33,7 @@ use std::{
    rc::Rc,
 };
 
+use futures::channel::oneshot;
 use phoenix_hook::image::Image;
 use phoenix_sigs::{
    GATEWAY_HANDLER_FIELD,
@@ -69,6 +71,10 @@ struct Gateway {
    /// itself is hooked too ([`call_handler_through`]).
    originals: Vec<AtomicUsize>,
    hooked:    Vec<AtomicU8>,
+   /// Events whose plugins already ran on the frame before Phoenix's session
+   /// took it ([`intercept_ahead`]), so the registry passes them on as they
+   /// are.
+   ahead:     Vec<AtomicBool>,
    /// What this build's handlers return for success.
    ok:        usize,
 }
@@ -130,10 +136,9 @@ static QUEUE: Mutex<Vec<Queued>> = Mutex::new(Vec::new());
 static QUEUED: AtomicBool = AtomicBool::new(false);
 static NEXT_QUEUED_ID: AtomicU64 = AtomicU64::new(1);
 /// How long a queued event waits for each signed-in account's store. Desktop
-/// keeps one store and one gateway per account, and nothing here tells which
-/// account an event was meant for, so every store that handles an event in
-/// that time gets it once, and stores without its channel or message ignore it.
-const QUEUE_TTL: Duration = Duration::from_secs(60);
+/// keeps one store and one gateway per account. Unscoped events go to every
+/// store, while scoped events go only to their source.
+pub(crate) const QUEUE_TTL: Duration = Duration::from_secs(60);
 /// How long a platform may deliver an injected frame for a queued event: short
 /// so a frame queued while no socket is open cannot land on the next one's
 /// handshake, and strictly shorter than [`QUEUE_TTL`] so a late frame still
@@ -141,7 +146,39 @@ const QUEUE_TTL: Duration = Duration::from_secs(60);
 const DELIVER_WINDOW: Duration = Duration::from_secs(10);
 const _: () = assert!(QUEUE_TTL.as_secs() > DELIVER_WINDOW.as_secs() + 30);
 
+/// Store addresses never cross the plugin boundary. Desktop keeps its clients
+/// alive, so an index stays valid for the lifetime of the process.
+static STORES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+pub(crate) fn handling_store() -> Option<usize> {
+   Some(HANDLING.get()?.store.addr())
+}
+
+pub(crate) fn store_id(store: usize) -> u64 {
+   let mut stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(at) = stores.iter().position(|&known| known == store) {
+      return at as u64;
+   }
+   stores.push(store);
+   (stores.len() - 1) as u64
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Destination {
+   pub front: u64,
+   pub store: Option<u64>,
+}
+
+impl Destination {
+   pub fn active(self) -> bool {
+      crate::account::current_user() == Some(self.front)
+         && (self.store.is_some()
+            || crate::platform().is_some_and(|platform| platform.only_account(self.front)))
+   }
+}
+
 struct Queued {
+   target:   Option<Destination>,
    id:       u64,
    event:    EventId,
    data:     String,
@@ -151,6 +188,87 @@ struct Queued {
    /// The stores whose injected frame for this entry already reached
    /// [`run_detour`].
    mirrored: Vec<usize>,
+   watcher:  Option<Arc<Mutex<Watcher>>>,
+}
+
+struct Delivery {
+   event:   EventId,
+   data:    String,
+   watcher: Option<Arc<Mutex<Watcher>>>,
+}
+
+/// A store without the channel may reject an update before the right one
+/// accepts it. Only the last owner (queue entry or running handler) can
+/// report failure, once there is no chance of a later success.
+struct Watcher {
+   reply:    Option<oneshot::Sender<Applied>>,
+   fallback: Applied,
+}
+
+fn watch(reply: oneshot::Sender<Applied>) -> Arc<Mutex<Watcher>> {
+   Arc::new(Mutex::new(Watcher {
+      reply:    Some(reply),
+      fallback: Applied::Expired,
+   }))
+}
+
+impl Drop for Watcher {
+   fn drop(&mut self) {
+      if let Some(reply) = self.reply.take() {
+         let _ = reply.send(self.fallback);
+      }
+   }
+}
+
+impl Queued {
+   fn claim(&mut self, store: usize) -> Delivery {
+      self.done.push(store);
+      Delivery {
+         event:   self.event,
+         data:    self.data.clone(),
+         watcher: self.watcher.clone(),
+      }
+   }
+
+   fn cancelled(&mut self) -> bool {
+      let Some(watcher) = &self.watcher else {
+         return false;
+      };
+      let watcher = watcher.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(reply) = &watcher.reply {
+         return reply.is_canceled();
+      }
+      // After success the remaining stores get an ordinary, unwatched event.
+      drop(watcher);
+      self.watcher = None;
+      false
+   }
+}
+
+impl Delivery {
+   fn finish(self, taken: bool) {
+      let Some(watcher) = self.watcher else {
+         return;
+      };
+      let mut watcher = watcher.lock().unwrap_or_else(PoisonError::into_inner);
+      if !taken {
+         watcher.fallback = Applied::Rejected;
+      } else if let Some(reply) = watcher.reply.take() {
+         drop(watcher);
+         let _ = reply.send(Applied::Ran);
+      }
+   }
+}
+
+/// What became of an event a plugin fed Phoenix with [`apply`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+   /// At least one store's handler took it.
+   Ran,
+   /// Every store that ran it refused it.
+   Rejected,
+   /// No store ran it within [`QUEUE_TTL`].
+   Expired,
 }
 
 /// The key [`mark`] puts first in an injected frame's payload. Discord never
@@ -423,6 +541,7 @@ pub fn swap(
       .map(|(_, entry)| AtomicUsize::new(entry.handler))
       .collect();
    let hooked = registry.iter().map(|_| AtomicU8::new(0)).collect();
+   let ahead = registry.iter().map(|_| AtomicBool::new(false)).collect();
    let ok = registry
       .ok_word(image, Isa::HOST)
       .and_then(|word| usize::try_from(word).map_err(|err| err.to_string()))
@@ -433,6 +552,7 @@ pub fn swap(
          registry,
          originals,
          hooked,
+         ahead,
          ok,
       })
       .map_err(|_| Error::AlreadyStarted)?;
@@ -525,11 +645,27 @@ pub fn check_optimistic_delete(channel_id: u64, message_id: u64) -> bool {
 /// the registry, like `READY`, and returns the replacement JSON.
 ///
 /// Its `after` hooks run before Phoenix applies it, and it cannot be dropped.
+#[must_use]
 pub fn intercept(event: EventId, data: &str) -> Option<String> {
+   intercept_with(event, data, false)
+}
+
+/// [`intercept`] for a frame read before Phoenix's session takes it, like the
+/// phone's `@ws` messages. Should the session then also dispatch the event
+/// through the registry, the plugins are not run on it again.
+#[must_use]
+pub fn intercept_ahead(event: EventId, data: &str) -> Option<String> {
+   intercept_with(event, data, true)
+}
+
+fn intercept_with(event: EventId, data: &str, ahead: bool) -> Option<String> {
    let gateway = GATEWAY.get()?;
    let owners = gateway.owners(event);
    if owners == 0 || IN_JS.get() {
       return None;
+   }
+   if ahead {
+      gateway.ahead[event.index()].store(true, Ordering::Release);
    }
    let state = STATE.get()?;
    let name = &gateway.registry.entry(event).name;
@@ -574,21 +710,62 @@ pub fn listened(event: EventId) -> bool {
 /// Runs `data` through Phoenix's own handler for `event`, once in each
 /// signed-in account's store, right away where the platform can inject it.
 pub fn enqueue(event: EventId, data: String) {
+   enqueue_for(event, data, None);
+}
+
+pub(crate) fn enqueue_for(event: EventId, data: String, target: Option<Destination>) {
+   queue(event, data, target, None);
+}
+
+/// [`enqueue`], answered as soon as any store takes it, or after the
+/// queue deadline once all running handlers have answered.
+pub fn apply(event: EventId, data: String) -> (u64, oneshot::Receiver<Applied>) {
+   let (tx, rx) = oneshot::channel();
+   let id = queue(event, data, None, Some(tx));
+   (id, rx)
+}
+
+/// Stop offering an event to new stores. Returns true if it never ran.
+/// Handlers already running still get to answer.
+pub fn give_up(id: u64) -> bool {
+   let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+   let Some(index) = queue
+      .iter()
+      .position(|entry| entry.id == id && entry.watcher.is_some())
+   else {
+      return false;
+   };
+   let entry = queue.remove(index);
+   QUEUED.store(!queue.is_empty(), Ordering::Release);
+   drop(queue);
+   entry.done.is_empty()
+}
+
+fn queue(
+   event: EventId,
+   data: String,
+   target: Option<Destination>,
+   watcher: Option<oneshot::Sender<Applied>>,
+) -> u64 {
    let id = NEXT_QUEUED_ID.fetch_add(1, Ordering::Relaxed);
    let delivery = GATEWAY
       .get()
       .map(|gateway| gateway.registry.entry(event).name.as_str())
       .zip(crate::platform())
-      .zip(mark(id, &data));
+      // Every socket gets the wake-up. Keep scoped content inside the queue
+      // until the reducer tells us which store received it.
+      .zip(mark(id, if target.is_some() { "{}" } else { &data }));
    let at = Instant::now();
    let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
    queue.push(Queued {
+      target,
       id,
       event,
       data,
       at,
       done: Vec::new(),
       mirrored: Vec::new(),
+      watcher: watcher.map(watch),
    });
    // Under the lock, so a flush racing this cannot clear it afterwards.
    QUEUED.store(true, Ordering::Release);
@@ -596,14 +773,21 @@ pub fn enqueue(event: EventId, data: String) {
    if let Some(((name, platform), marked)) = delivery {
       platform.deliver(name, &marked, at + DELIVER_WINDOW);
    }
+   id
+}
+
+/// A queued preview must not survive a switch away and back on an idle gateway.
+pub(crate) fn account_switched(user: u64) {
+   let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+   queue.retain(|entry| entry.target.is_none_or(|target| target.front == user));
+   QUEUED.store(!queue.is_empty(), Ordering::Release);
 }
 
 /// How an event arriving at [`run_detour`] relates to [`QUEUE`] for this store.
-#[derive(Debug, PartialEq, Eq)]
 enum Arrival {
    /// The injected frame of a queued event that has not run on this store
    /// yet, with the payload it was queued with.
-   Queued(String),
+   Queued(Delivery, bool),
    /// An injected frame whose event already ran on this store, ahead of an
    /// earlier event, or whose entry expired.
    Spent,
@@ -616,8 +800,39 @@ fn drain_queue(
    incoming: Option<(EventId, &str)>,
    store: usize,
    now: Instant,
-) -> (Arrival, Vec<(EventId, String)>) {
-   queue.retain(|queued| now.saturating_duration_since(queued.at) < QUEUE_TTL);
+) -> (Arrival, Vec<Delivery>) {
+   // Unscoped events don't need an account lookup. A page of delayed updates
+   // shares one reading of Discord's foreground account.
+   let front = std::cell::LazyCell::new(crate::account::current_user);
+   let only = std::cell::LazyCell::new(|| {
+      front
+         .is_some_and(|user| crate::platform().is_some_and(|platform| platform.only_account(user)))
+   });
+   drain_for(queue, incoming, store, now, |target| {
+      *front == Some(target.front) && (target.store.is_some() || *only)
+   })
+}
+
+fn drain_for(
+   queue: &mut Vec<Queued>,
+   incoming: Option<(EventId, &str)>,
+   store: usize,
+   now: Instant,
+   active: impl Fn(Destination) -> bool,
+) -> (Arrival, Vec<Delivery>) {
+   queue.retain_mut(|queued| {
+      now.saturating_duration_since(queued.at) < QUEUE_TTL
+         && !queued.cancelled()
+         && queued
+            .target
+            .is_none_or(|target| queued.done.is_empty() && active(target))
+   });
+   let source = std::cell::LazyCell::new(|| store_id(store));
+   let accepts = |queued: &Queued| {
+      queued
+         .target
+         .is_none_or(|target| target.store.is_none_or(|id| id == *source))
+   };
 
    let (arrival, flush_len) = match incoming.and_then(|(event, data)| Some((event, marked(data)?)))
    {
@@ -630,25 +845,27 @@ fn drain_queue(
          else {
             return (Arrival::Spent, Vec::new());
          };
+         if !accepts(queued) {
+            return (Arrival::Spent, Vec::new());
+         }
          let spent = queued.mirrored.contains(&store) || queued.done.contains(&store);
          queued.mirrored.push(store);
          if spent {
             return (Arrival::Spent, Vec::new());
          }
-         queued.done.push(store);
          // Only flush entries enqueued ahead of a matched frame so later queued
          // events keep FIFO order and run on their own injected frames.
-         (Arrival::Queued(queued.data.clone()), index)
+         (
+            Arrival::Queued(queued.claim(store), queued.target.is_some()),
+            index,
+         )
       },
    };
 
    let due = queue[..flush_len]
       .iter_mut()
-      .filter(|queued| !queued.done.contains(&store))
-      .map(|queued| {
-         queued.done.push(store);
-         (queued.event, queued.data.clone())
-      })
+      .filter(|queued| accepts(queued) && !queued.done.contains(&store))
+      .map(|queued| queued.claim(store))
       .collect();
 
    (arrival, due)
@@ -670,7 +887,9 @@ fn flush(
       QUEUED.store(!queue.is_empty(), Ordering::Release);
       result
    };
-   for (event, data) in due {
+   for delivery in due {
+      let event = delivery.event;
+      let data = &delivery.data;
       let name = &gateway.registry.entry(event).name;
       let synthetic = GatewayEvent {
          name: RawStr {
@@ -686,10 +905,11 @@ fn flush(
       // SAFETY: `store` and `ctx` are the arguments of the handler call this
       // runs inside, and the event borrows strings that outlive the call.
       let original = gateway.original(event);
-      if unsafe { original(store, &raw const synthetic, ctx) }.is(gateway.ok) {
-         continue;
+      let taken = unsafe { original(store, &raw const synthetic, ctx) }.is(gateway.ok);
+      delivery.finish(taken);
+      if !taken {
+         log::warn!("Phoenix rejected a queued {name}");
       }
-      log::warn!("Phoenix rejected a queued {name}");
    }
    arrival
 }
@@ -885,16 +1105,24 @@ unsafe fn run_detour(
    let original = fallback.unwrap_or_else(|| gateway.original(id));
    // SAFETY: forwarded to the hooked handler unchanged or with replaced data.
    let call = |event: &GatewayEvent| unsafe { original(store, event, ctx) };
+   let replace = |json: &str, notify: bool| {
+      if notify {
+         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+         record_rewrite(name, event, ObserverAction::Replace(json.into()));
+      }
+      call(&GatewayEvent {
+         data: RawStr {
+            ptr: json.as_ptr(),
+            len: json.len(),
+         },
+         ..*event
+      })
+   };
    match arrival {
-      Arrival::Queued(json) => {
-         let queued = GatewayEvent {
-            data: RawStr {
-               ptr: json.as_ptr(),
-               len: json.len(),
-            },
-            ..*event
-         };
-         return call(&queued);
+      Arrival::Queued(delivery, scoped) => {
+         let result = replace(&delivery.data, scoped);
+         delivery.finish(result.is(gateway.ok));
+         return result;
       },
       Arrival::Spent => {
          #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -910,6 +1138,9 @@ unsafe fn run_detour(
       _ => {},
    }
 
+   if gateway.ahead[id.index()].swap(false, Ordering::AcqRel) {
+      return call(event);
+   }
    let owners = gateway.owners(id);
    let (true, Some(state), false) = (owners != 0, STATE.get(), IN_JS.get()) else {
       return call(event);
@@ -932,18 +1163,7 @@ unsafe fn run_detour(
          return HandlerResult::ok(gateway.ok);
       },
       Before::Keep => (call(event), data),
-      Before::Replace(json) => {
-         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-         record_rewrite(name, event, ObserverAction::Replace(json.as_str().into()));
-         let replaced = GatewayEvent {
-            data: RawStr {
-               ptr: json.as_ptr(),
-               len: json.len(),
-            },
-            ..*event
-         };
-         (call(&replaced), json.as_str())
-      },
+      Before::Replace(json) => (replace(json, true), json.as_str()),
    };
    if let (Before::Replace(json), "MESSAGE_CREATE" | "MESSAGE_UPDATE") = (&before, name) {
       remember_original(original_data, json);
@@ -1041,13 +1261,93 @@ mod tests {
 
    fn queued(id: u64, event: EventId, data: &str, at: Instant) -> Queued {
       Queued {
+         target: None,
          id,
          event,
          data: data.to_owned(),
          at,
          done: Vec::new(),
          mirrored: Vec::new(),
+         watcher: None,
       }
+   }
+
+   #[test]
+   fn an_entry_given_up_on_never_runs_and_one_running_is_waited_for() {
+      let (delete, _) = event_ids();
+      let (cancel, mut cancelled) = apply(delete, "{}".to_owned());
+      assert!(give_up(cancel));
+      assert_eq!(cancelled.try_recv(), Ok(Some(Applied::Expired)));
+
+      let (id, mut rx) = apply(delete, "{}".to_owned());
+      let running = QUEUE
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .iter_mut()
+         .find(|entry| entry.id == id)
+         .unwrap()
+         .claim(77);
+      assert!(!give_up(id));
+      assert_eq!(rx.try_recv(), Ok(None));
+      running.finish(true);
+      assert_eq!(rx.try_recv(), Ok(Some(Applied::Ran)));
+   }
+
+   #[test]
+   fn another_store_can_accept_before_the_first_finishes() {
+      let (delete, _) = event_ids();
+      let now = Instant::now();
+      let (tx, mut rx) = oneshot::channel();
+      let mut queue = vec![Queued {
+         watcher: Some(watch(tx)),
+         ..queued(1, delete, "{}", now)
+      }];
+      let (_, mut first) = drain_queue(&mut queue, None, 10, now);
+      let (_, mut second) = drain_queue(&mut queue, None, 20, now);
+      second.pop().unwrap().finish(true);
+      assert_eq!(rx.try_recv(), Ok(Some(Applied::Ran)));
+      first.pop().unwrap().finish(false);
+   }
+
+   #[test]
+   fn expiry_waits_for_the_last_handler_after_a_rejection() {
+      let (delete, _) = event_ids();
+      let now = Instant::now();
+      for taken in [true, false] {
+         let (tx, mut rx) = oneshot::channel();
+         let mut queue = vec![Queued {
+            watcher: Some(watch(tx)),
+            ..queued(1, delete, "{}", now)
+         }];
+         let (_, mut first) = drain_queue(&mut queue, None, 10, now);
+         first.pop().unwrap().finish(false);
+         assert_eq!(rx.try_recv(), Ok(None));
+         let (_, mut second) = drain_queue(&mut queue, None, 20, now);
+         drain_queue(&mut queue, None, 30, now + QUEUE_TTL);
+         assert_eq!(rx.try_recv(), Ok(None));
+         second.pop().unwrap().finish(taken);
+         let expected = if taken {
+            Applied::Ran
+         } else {
+            Applied::Rejected
+         };
+         assert_eq!(rx.try_recv(), Ok(Some(expected)));
+      }
+   }
+
+   #[test]
+   fn cancelled_waiters_leave_no_pending_updates() {
+      let (delete, _) = event_ids();
+      let now = Instant::now();
+      let (tx, rx) = oneshot::channel();
+      let mut queue = vec![Queued {
+         watcher: Some(watch(tx)),
+         ..queued(1, delete, "{}", now)
+      }];
+      drop(rx);
+      let (_, due) = drain_queue(&mut queue, None, 77, now);
+      assert!(due.is_empty());
+      assert!(queue.is_empty());
    }
 
    #[test]
@@ -1067,12 +1367,14 @@ mod tests {
       let mut queue = vec![queued(1, delete, r#"{"id":"1"}"#, now)];
 
       let (arrival, due) = drain_queue(&mut queue, Some((delete, r#"{"id":"1"}"#)), 10, now);
-      assert_eq!(arrival, Arrival::Other);
-      assert_eq!(due, vec![(delete, r#"{"id":"1"}"#.to_owned())]);
+      assert!(matches!(arrival, Arrival::Other));
+      assert_eq!(due.len(), 1);
+      assert_eq!(due[0].event, delete);
+      assert_eq!(due[0].data, r#"{"id":"1"}"#);
 
       let (arrival, due) = drain_queue(&mut queue, Some((delete, r#"{"id":"1"}"#)), 10, now);
-      assert_eq!(arrival, Arrival::Other);
-      assert_eq!(due, Vec::new());
+      assert!(matches!(arrival, Arrival::Other));
+      assert!(due.is_empty());
    }
 
    #[test]
@@ -1086,15 +1388,49 @@ mod tests {
       ];
 
       let (arrival, due) = drain_queue(&mut queue, Some((delete, &frame)), 10, now);
-      assert_eq!(arrival, Arrival::Queued(r#"{"id":"2"}"#.to_owned()));
-      assert_eq!(due, vec![(create, r#"{"id":"1"}"#.to_owned())]);
+      assert!(
+         matches!(arrival, Arrival::Queued(delivery, false) if delivery.data == r#"{"id":"2"}"#)
+      );
+      assert_eq!(due.len(), 1);
+      assert_eq!(due[0].event, create);
+      assert_eq!(due[0].data, r#"{"id":"1"}"#);
 
       let (arrival, due) = drain_queue(&mut queue, Some((delete, &frame)), 10, now);
-      assert_eq!(arrival, Arrival::Spent);
-      assert_eq!(due, Vec::new());
+      assert!(matches!(arrival, Arrival::Spent));
+      assert!(due.is_empty());
 
       let (arrival, _) = drain_queue(&mut queue, Some((delete, &frame)), 20, now);
-      assert_eq!(arrival, Arrival::Queued(r#"{"id":"2"}"#.to_owned()));
+      assert!(
+         matches!(arrival, Arrival::Queued(delivery, false) if delivery.data == r#"{"id":"2"}"#)
+      );
+   }
+
+   #[test]
+   fn scoped_frames_and_ordinary_flushes_only_reach_the_source_store() {
+      let (event, _) = event_ids();
+      let now = Instant::now();
+      let frame = mark(1, "{}").unwrap();
+      let incoming = Some((event, frame.as_str()));
+      let mut entry = queued(1, event, "preview", now);
+      entry.target = Some(Destination {
+         front: 7,
+         store: Some(store_id(10)),
+      });
+      let mut queue = vec![entry];
+
+      let active = |target: Destination| target.front == 7;
+      let (arrival, due) = drain_for(&mut queue, incoming, 20, now, active);
+      assert!(matches!(arrival, Arrival::Spent));
+      assert!(due.is_empty());
+      let (arrival, due) = drain_for(&mut queue, None, 20, now, active);
+      assert!(matches!(arrival, Arrival::Other));
+      assert!(due.is_empty());
+      let (arrival, due) = drain_for(&mut queue, incoming, 10, now, active);
+      assert!(matches!(arrival, Arrival::Queued(delivery, true) if delivery.data == "preview"));
+      assert!(due.is_empty());
+      let (arrival, due) = drain_for(&mut queue, None, 10, now, active);
+      assert!(matches!(arrival, Arrival::Other));
+      assert!(due.is_empty());
    }
 
    #[test]
@@ -1105,14 +1441,32 @@ mod tests {
       let mut queue = vec![queued(1, delete, r#"{"id":"1"}"#, now)];
 
       let (arrival, due) = drain_queue(&mut queue, Some((create, r#"{"id":"9"}"#)), 10, now);
-      assert_eq!(arrival, Arrival::Other);
-      assert_eq!(due, vec![(delete, r#"{"id":"1"}"#.to_owned())]);
+      assert!(matches!(arrival, Arrival::Other));
+      assert_eq!(due.len(), 1);
+      assert_eq!(due[0].event, delete);
+      assert_eq!(due[0].data, r#"{"id":"1"}"#);
 
       let (arrival, _) = drain_queue(&mut queue, Some((delete, &frame)), 10, now);
-      assert_eq!(arrival, Arrival::Spent);
+      assert!(matches!(arrival, Arrival::Spent));
 
       let (arrival, _) = drain_queue(&mut queue, Some((delete, &frame)), 20, now + QUEUE_TTL);
-      assert_eq!(arrival, Arrival::Spent);
+      assert!(matches!(arrival, Arrival::Spent));
       assert!(queue.is_empty());
+   }
+
+   #[test]
+   fn an_entry_left_unrun_tells_its_watcher_it_expired() {
+      let (delete, _) = event_ids();
+      let now = Instant::now();
+      let (tx, mut rx) = oneshot::channel();
+      let mut queue = vec![Queued {
+         watcher: Some(watch(tx)),
+         ..queued(1, delete, r#"{"id":"1"}"#, now)
+      }];
+
+      drain_queue(&mut queue, None, 10, now + QUEUE_TTL);
+
+      assert!(queue.is_empty());
+      assert_eq!(rx.try_recv(), Ok(Some(Applied::Expired)));
    }
 }

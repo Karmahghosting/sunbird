@@ -7,10 +7,11 @@ use rquickjs::{
    Exception,
    Function,
    Object,
+   Value,
 };
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-use rquickjs::{Value, function::Opt};
+use rquickjs::function::Opt;
 
 use crate::{
    gpui_theme,
@@ -115,6 +116,34 @@ pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
          let dir = looks::themes_dir();
          std::thread::spawn(move || gpui_theme::open_dir(&dir));
       })?,
+   )?;
+   themes.set(
+      "params",
+      Function::new(
+         ctx.clone(),
+         |ctx: Ctx<'js>, id: String| -> rquickjs::Result<Value<'js>> {
+            let params = crate::mana_theme::theme_params(&looks::themes_dir(), &id)
+               .map_err(|err| Exception::throw_message(&ctx, &err))?;
+            let json = serde_json::to_string(&params)
+               .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
+            ctx.json_parse(json)
+         },
+      )?,
+   )?;
+   themes.set(
+      "setParam",
+      Function::new(
+         ctx.clone(),
+         |ctx: Ctx<'js>, id: String, name: String, value: Value<'js>| -> rquickjs::Result<()> {
+            let json = ctx
+               .json_stringify(value)?
+               .map_or_else(|| Ok("null".to_owned()), |json| json.to_string())?;
+            let value = serde_json::from_str::<serde_json::Value>(&json)
+               .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
+            crate::mana_theme::pick_theme_param(&looks::themes_dir(), &id, &name, &value)
+               .map_err(|err| Exception::throw_message(&ctx, &err))
+         },
+      )?,
    )?;
    Ok(themes)
 }

@@ -19,6 +19,10 @@ use std::{
       Condvar,
       Mutex,
       PoisonError,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
    },
    time::{
       Duration,
@@ -35,6 +39,7 @@ const ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
 const FLAG_SECURE: u32 = 0x0080_0000;
 const FLAG_ASYNC: u32 = 0x1000_0000;
 const QUERY_STATUS_CODE_NUMBER: u32 = 0x13 | 0x2000_0000;
+const QUERY_CONTENT_LENGTH_NUMBER: u32 = 0x5 | 0x2000_0000;
 const QUERY_CUSTOM: u32 = 0xFFFF;
 const OPTION_IPV6_FAST_FALLBACK: u32 = 140;
 const CALLBACK_SEND_COMPLETE: u32 = 0x0040_0000;
@@ -228,22 +233,32 @@ impl CallbackState {
    fn wait(
       &self,
       expected: u32,
-      deadline: Instant,
       limit: Duration,
+      cancel: Option<&AtomicBool>,
       url: &str,
       what: &str,
    ) -> misstep::Result<()> {
+      let deadline = Instant::now() + limit;
       let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
       while inner.seen & expected == 0 && inner.error.is_none() {
+         if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            misstep::bail!("canceled");
+         }
          let left = deadline.saturating_duration_since(Instant::now());
          if left.is_zero() {
             misstep::bail!("{url} took over {} s in {what}", limit.as_secs());
          }
+         // Wakes to see a cancel, which stops a stalled step at once rather
+         // than at its timeout.
          let (next, _) = self
             .done
-            .wait_timeout(inner, left)
+            .wait_timeout(inner, left.min(Duration::from_millis(100)))
             .unwrap_or_else(PoisonError::into_inner);
          inner = next;
+      }
+      // A completion that arrived with the cancel still ends the transfer.
+      if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+         misstep::bail!("canceled");
       }
       // Consume only the completion this phase was waiting for: notifications
       // can arrive in any order, so a later one must not hide it.
@@ -319,41 +334,60 @@ impl Drop for AsyncGuard {
    }
 }
 
-/// `url`'s body as text, within `limit` and [`TEXT_LIMIT`].
+/// `url`'s body as text, allowing each network operation `limit` and up to
+/// [`TEXT_LIMIT`] bytes.
 pub fn text(url: &str, limit: Duration) -> misstep::Result<String> {
    let mut body = Vec::new();
-   get(url, limit, TEXT_LIMIT, None, |chunk| {
+   get(url, limit, None, TEXT_LIMIT, None, |chunk, _| {
       body.extend_from_slice(chunk);
       Ok(())
    })?;
    Ok(String::from_utf8(body).context("the response is not UTF-8")?)
 }
 
-/// Writes `url`'s body to `dest`, within `limit`.
-pub fn download(url: &str, dest: &Path, limit: Duration) -> misstep::Result<()> {
+/// Writes `url`'s body to `dest`, allowing each network operation `limit`,
+/// until `cancel` is set.
+pub fn download(
+   url: &str,
+   dest: &Path,
+   limit: Duration,
+   cancel: &AtomicBool,
+   mut progress: impl FnMut(u64, Option<u64>) -> misstep::Result<()>,
+) -> misstep::Result<()> {
    let mut file = BufWriter::new(File::create(dest).context("creating the download")?);
-   get(url, limit, DOWNLOAD_LIMIT, None, |chunk| {
-      Ok(file.write_all(chunk).context("writing the download")?)
-   })?;
+   let mut received = 0u64;
+   get(
+      url,
+      limit,
+      Some(cancel),
+      DOWNLOAD_LIMIT,
+      None,
+      |chunk, size| {
+         file.write_all(chunk).context("writing the download")?;
+         received = received.saturating_add(chunk.len() as u64);
+         progress(received, size)
+      },
+   )?;
    Ok(file.flush().context("writing the download")?)
 }
 
-/// Hands bytes `from` to `to` of `url` to `sink`, within `limit`, and returns
-/// the whole file's size. Each range is capped at its own length, so a
-/// Discord package of a few hundred MB comes in ranges rather than raising
-/// [`DOWNLOAD_LIMIT`].
+/// Hands bytes `from` to `to` of `url` to `sink`, allowing each network
+/// operation `limit` until `cancel` is set, and returns the whole file's size.
+/// Each range is capped at its own length, so a Discord package of a few
+/// hundred MB comes in ranges rather than raising [`DOWNLOAD_LIMIT`].
 pub fn range(
    url: &str,
    from: u64,
    to: u64,
    limit: Duration,
-   sink: impl FnMut(&[u8]) -> misstep::Result<()>,
+   cancel: &AtomicBool,
+   sink: impl FnMut(&[u8], Option<u64>) -> misstep::Result<()>,
 ) -> misstep::Result<u64> {
    let cap = to
       .checked_sub(from)
       .and_then(|len| usize::try_from(len + 1).ok())
       .context("an empty range")?;
-   let size = get(url, limit, cap, Some((from, to)), sink)?;
+   let size = get(url, limit, Some(cancel), cap, Some((from, to)), sink)?;
    size.with_context(|| format!("{url} sent no Content-Range"))
 }
 
@@ -425,19 +459,19 @@ impl<'url> Target<'url> {
    }
 }
 
-/// GETs `url`, or the byte `range` of it, handing the body to `sink`. One
-/// absolute deadline covers every phase: each completion is awaited with what
-/// is left, and an expired deadline closes the request handle instead of
-/// starting another operation on it. A range returns the whole file's size.
+/// GETs `url`, or the byte `range` of it, handing the body and total size to
+/// `sink`. Each send, response and read can take `limit`, so a transfer that
+/// keeps receiving data has no whole-file deadline. A range returns the whole
+/// file's size.
 #[expect(clippy::too_many_lines, reason = "one WinHTTP request, opened to closed")]
 fn get(
    url: &str,
    limit: Duration,
+   cancel: Option<&AtomicBool>,
    cap: usize,
    range: Option<(u64, u64)>,
-   mut sink: impl FnMut(&[u8]) -> misstep::Result<()>,
+   mut sink: impl FnMut(&[u8], Option<u64>) -> misstep::Result<()>,
 ) -> misstep::Result<Option<u64>> {
-   let deadline = Instant::now() + limit;
    let target = Target::parse(url)?;
    let agent = wide("Sunbird");
    // SAFETY: `agent` is NUL-terminated.
@@ -459,11 +493,10 @@ fn get(
    {
       misstep::bail!("WinHttpSetStatusCallback: {}", last_error());
    }
-   // Only the deadline in this function bounds the request, not WinHTTP's own
-   // per-operation timeouts.
    // SAFETY: a live session.
+   let timeout_ms = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
    check(
-      unsafe { WinHttpSetTimeouts(session.0, 0, 0, 0, 0) },
+      unsafe { WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms) },
       "WinHttpSetTimeouts",
    )?;
    let fast_fallback = 1u32;
@@ -550,15 +583,25 @@ fn get(
       },
       "WinHttpSendRequest",
    )?;
-   guard
-      .state
-      .wait(CALLBACK_SEND_COMPLETE, deadline, limit, url, "WinHttpSendRequest")?;
+   guard.state.wait(
+      CALLBACK_SEND_COMPLETE,
+      limit,
+      cancel,
+      url,
+      "WinHttpSendRequest",
+   )?;
    // SAFETY: the request was sent.
    check(
       unsafe { WinHttpReceiveResponse(guard.request, ptr::null_mut()) },
       "WinHttpReceiveResponse",
    )?;
-   guard.state.wait(CALLBACK_HEADERS_AVAILABLE, deadline, limit, url, "WinHttpReceiveResponse")?;
+   guard.state.wait(
+      CALLBACK_HEADERS_AVAILABLE,
+      limit,
+      cancel,
+      url,
+      "WinHttpReceiveResponse",
+   )?;
 
    let mut status = 0u32;
    let mut len = 4u32;
@@ -602,9 +645,23 @@ fn get(
       let text = String::from_utf16_lossy(&text[..len as usize / 2]);
       Some(range_size(&text, from).with_context(|| format!("{url}: Content-Range {text}"))?)
    } else {
-      None
+      let mut content_length = 0u32;
+      let mut len = 4u32;
+      // SAFETY: `content_length` holds the `len` bytes the numeric query writes.
+      let found = unsafe {
+         WinHttpQueryHeaders(
+            guard.request,
+            QUERY_CONTENT_LENGTH_NUMBER,
+            ptr::null(),
+            (&raw mut content_length).cast(),
+            &raw mut len,
+            ptr::null_mut(),
+         )
+      };
+      (found != 0).then_some(u64::from(content_length))
    };
 
+   sink(&[], size)?;
    let mut total = 0usize;
    loop {
       let state = guard.state.as_ref();
@@ -623,7 +680,13 @@ fn get(
          },
          "WinHttpReadData",
       )?;
-      state.wait(CALLBACK_READ_COMPLETE, deadline, limit, url, "WinHttpReadData")?;
+      state.wait(
+         CALLBACK_READ_COMPLETE,
+         limit,
+         cancel,
+         url,
+         "WinHttpReadData",
+      )?;
       let read = state
          .inner
          .lock()
@@ -639,16 +702,147 @@ fn get(
       if total > cap {
          misstep::bail!("{url} is larger than {cap} bytes");
       }
-      sink(chunk)?;
+      sink(chunk, size)?;
    }
 }
 
 #[cfg(test)]
 mod tests {
+   use std::{
+      fs,
+      io::{
+         Read as _,
+         Write as _,
+      },
+      net::TcpListener,
+      sync::atomic::{
+         AtomicBool,
+         Ordering,
+      },
+      thread,
+      time::{
+         Duration,
+         Instant,
+      },
+   };
+
    use super::{
       Target,
       range_size,
    };
+
+   fn start_server(
+      body: Vec<u8>,
+      pause: Duration,
+      tail: Duration,
+      length: Option<usize>,
+   ) -> (String, thread::JoinHandle<()>) {
+      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+      let url = format!("http://{}/phoenix.dll", listener.local_addr().unwrap());
+      let server = thread::spawn(move || {
+         let (mut stream, _) = listener.accept().unwrap();
+         let mut head = Vec::new();
+         let mut buf = [0u8; 1024];
+         while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut buf).unwrap();
+            assert!(read > 0);
+            head.extend_from_slice(&buf[..read]);
+         }
+         write!(
+            &mut stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            length.unwrap_or(body.len())
+         )
+         .unwrap();
+         for chunk in body.chunks(super::READ_CHUNK) {
+            thread::sleep(pause);
+            stream.write_all(chunk).unwrap();
+            stream.flush().unwrap();
+         }
+         thread::sleep(tail);
+      });
+      (url, server)
+   }
+
+   #[test]
+   fn download_survives_a_whole_file_deadline_when_chunks_keep_arriving() {
+      // Six pauses outlast the limit, which each read stays well under.
+      let body = vec![7u8; super::READ_CHUNK * 6];
+      let (url, server) = start_server(
+         body.clone(),
+         Duration::from_millis(200),
+         Duration::ZERO,
+         None,
+      );
+      let dir = std::env::temp_dir().join(format!("sunbird-http-slow-{}", std::process::id()));
+      fs::create_dir_all(&dir).unwrap();
+      let dest = dir.join("phoenix.dll");
+      let mut seen = Vec::new();
+      let cancel = AtomicBool::new(false);
+      crate::http::download(
+         &url,
+         &dest,
+         Duration::from_secs(1),
+         &cancel,
+         |received, total| {
+            seen.push((received, total));
+            Ok(())
+         },
+      )
+      .unwrap();
+      server.join().unwrap();
+
+      assert_eq!(fs::read(&dest).unwrap(), body);
+      let size = Some(body.len() as u64);
+      assert_eq!(seen.first(), Some(&(0, size)));
+      assert!(seen.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+      assert!(seen.iter().all(|(_, total)| *total == size));
+      assert_eq!(seen.last(), Some(&(body.len() as u64, size)));
+      fs::remove_file(&dest).unwrap();
+      fs::remove_dir_all(&dir).unwrap();
+   }
+
+   #[test]
+   fn download_fails_when_a_read_stalls() {
+      // The limit also covers connecting, which a busy builder can take over
+      // 100 ms to do.
+      let (url, server) = start_server(Vec::new(), Duration::ZERO, Duration::from_secs(3), Some(4));
+      let dir = std::env::temp_dir().join(format!("sunbird-http-stalled-{}", std::process::id()));
+      fs::create_dir_all(&dir).unwrap();
+      let dest = dir.join("phoenix.dll");
+      let cancel = AtomicBool::new(false);
+      let err = crate::http::download(&url, &dest, Duration::from_secs(2), &cancel, |_, _| Ok(()))
+         .unwrap_err()
+         .to_string();
+      // Checked before the join, which never returns when the download gave up
+      // before it connected.
+      assert!(err.contains("WinHttpReadData"), "{err}");
+      server.join().unwrap();
+      fs::remove_file(&dest).ok();
+      fs::remove_dir_all(&dir).unwrap();
+   }
+
+   #[test]
+   fn a_cancel_stops_a_stalled_download_before_its_timeout() {
+      let (url, server) = start_server(Vec::new(), Duration::ZERO, Duration::from_secs(2), Some(4));
+      let dir = std::env::temp_dir().join(format!("sunbird-http-cancel-{}", std::process::id()));
+      fs::create_dir_all(&dir).unwrap();
+      let dest = dir.join("phoenix.dll");
+      let cancel = AtomicBool::new(false);
+      let started = Instant::now();
+      let result = thread::scope(|scope| {
+         scope.spawn(|| {
+            thread::sleep(Duration::from_millis(300));
+            cancel.store(true, Ordering::Relaxed);
+         });
+         crate::http::download(&url, &dest, Duration::from_secs(60), &cancel, |_, _| Ok(()))
+      });
+      assert!(result.is_err());
+      assert!(started.elapsed() < Duration::from_secs(2));
+      server.join().unwrap();
+      fs::remove_file(&dest).ok();
+      fs::remove_dir_all(&dir).unwrap();
+   }
 
    #[test]
    fn reads_a_content_range() {

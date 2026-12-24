@@ -1,10 +1,7 @@
-# Starts the pinned Discord for Windows with Sunbird's loader in Validation OS under QEMU, signed
-# into the account of plugin-harness's Discord, and runs `plugin-harness live` inside the guest.
-# The guest has no network: Discord's own names resolve to an address QEMU forwards to a TLS proxy
-# in front of the harness on the builder.
+# QEMU forwards the guest's HTTPS and direct test requests to one Microcord instance.
 {
   pkgs,
-  harness,
+  backend,
   windowsHarness,
   windowsLoader,
   plugins,
@@ -53,18 +50,17 @@ pkgs.runCommand "sunbird-live-windows-x86_64"
       pkgs.qemu_kvm
       pkgs.socat
       pkgs.util-linux
-      harness
     ];
     requiredSystemFeatures = [ "kvm" ];
   }
   ''
-    plugin-harness serve 127.0.0.1:8080 &
+    trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+    source ${backend} disk/profile 8080
     socat OPENSSL-LISTEN:8443,bind=127.0.0.1,fork,reuseaddr,cert=${tls}/proxy.pem,verify=0 \
       TCP:127.0.0.1:8080 2> /dev/null &
 
-    mkdir -p disk/fake disk/sunbird
-    plugin-harness sign-in disk/fake
-    cp ${tls}/ca.pem disk/fake/
+    mkdir -p disk/sunbird
+    cp ${tls}/ca.pem disk/profile/
     cp ${windowsLoader}/bin/phoenix-inject.exe disk/sunbird/sunbird.exe
     cp ${windowsLoader}/lib/phoenix.dll disk/sunbird/
     echo ${version} > disk/sunbird/version.txt

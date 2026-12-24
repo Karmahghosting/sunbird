@@ -31,12 +31,13 @@ impl<'js> IntoJs<'js> for Control {
    fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
       match self {
          Self::Switch(on) => on.into_js(ctx),
-         Self::Text(text) | Self::Secret(text) | Self::Shortcut { keys: text, .. } => {
-            text.into_js(ctx)
-         },
+         Self::Text(text)
+         | Self::Color(text)
+         | Self::Secret(text)
+         | Self::Shortcut { keys: text, .. } => text.into_js(ctx),
          Self::Select { chosen, .. } => chosen.into_js(ctx),
          Self::Multi { chosen, .. } => chosen.into_js(ctx),
-         Self::Number(number) => number.into_js(ctx),
+         Self::Number(number) | Self::Slider { value: number, .. } => number.into_js(ctx),
          Self::Button | Self::Notice { .. } => Ok(Value::new_undefined(ctx.clone())),
       }
    }
@@ -51,43 +52,33 @@ impl Engine {
 
    fn apply_user_choice(&self, plugin: &str, key: &str, value: Chosen) -> bool {
       self.with(|ctx| {
-         let rejected = ctx.userdata::<Registry<'_>>().is_some_and(|registry| {
-            registry
-               .defined
-               .borrow()
-               .get(plugin)
-               .and_then(|list| list.iter().find(|definition| definition.key == key))
-               .is_some_and(|definition| match &definition.kind {
-                  Kind::Notice { .. } => true,
-                  Kind::Number { bounds: Some(bounds), .. } => {
-                     !matches!(value, Chosen::Number(number) if bounds.contains(number))
-                  },
-                  _ => false,
-               })
-         });
-         if rejected {
+         let Some(registry) = ctx.userdata::<Registry<'_>>() else {
             return false;
-         }
-         let change = ctx.userdata::<Registry<'_>>().and_then(|registry| {
-            // onChange sees the value as the setting's getter reads it, so a
-            // stale or reordered pick reaches the plugin the same way.
-            let change = registry
-               .defined
-               .borrow()
+         };
+         let change = {
+            let defined = registry.defined.borrow();
+            let Some(definition) = defined
                .get(plugin)
-               .and_then(|list| list.iter().find(|definition| definition.key == key))
-               .and_then(|definition| {
-                  Some((definition.on_change.clone()?, definition.kind.current(Some(&value))))
-               });
+               .and_then(|list| list.iter().find(|d| d.key == key))
+            else {
+               return false;
+            };
+            let Some(value) = definition.accept(value) else {
+               return false;
+            };
+            let change = definition
+               .on_change
+               .clone()
+               .map(|callback| (callback, definition.current(Some(&value))));
             registry
                .chosen
                .borrow_mut()
                .entry(plugin.to_owned())
                .or_default()
                .insert(key.to_owned(), value);
-            redact_secrets(&registry);
             change
-         });
+         };
+         redact_secrets(&registry);
          if let Some((callback, control)) = change
             && let Err(err) = callback.call::<_, Value<'_>>((control,)).catch(&ctx)
          {
@@ -106,12 +97,7 @@ impl Engine {
                .get(plugin)?
                .iter()
                .find(|definition| definition.key == key)
-               .and_then(|definition| {
-                  match &definition.kind {
-                     Kind::Button(handler) => Some(handler.clone()),
-                     _ => None,
-                  }
-               })
+               .and_then(|definition| definition.on_press.clone())
          });
          if let Some(handler) = handler
             && let Err(err) = handler.call::<_, ()>(()).catch(&ctx)
@@ -127,15 +113,19 @@ pub struct Definition<'js> {
    pub key:         String,
    pub title:       String,
    pub description: Option<String>,
-   pub kind:        Kind<'js>,
+   pub kind:        Control,
+   on_press:        Option<Function<'js>>,
    /// A text setting edited over several lines.
    pub multiline:   bool,
    writable_text:   bool,
+   number_bounds:   Option<Arc<NumberBounds>>,
    on_change:       Option<Function<'js>>,
 }
 
 enum WritableKind {
    Switch,
+   Color,
+   Slider,
    Select,
    Text,
    Number(Arc<NumberBounds>),
@@ -144,12 +134,31 @@ enum WritableKind {
 impl Definition<'_> {
    fn writable_kind(&self) -> Option<WritableKind> {
       match &self.kind {
-         Kind::Switch(_) => Some(WritableKind::Switch),
-         Kind::Select { .. } => Some(WritableKind::Select),
-         Kind::Text(_) if self.writable_text => Some(WritableKind::Text),
-         Kind::Number { bounds: Some(bounds), .. } => Some(WritableKind::Number(Arc::clone(bounds))),
+         Control::Switch(_) => Some(WritableKind::Switch),
+         Control::Select { .. } => Some(WritableKind::Select),
+         Control::Text(_) if self.writable_text => Some(WritableKind::Text),
+         Control::Number(_) => self.number_bounds.clone().map(WritableKind::Number),
+         Control::Slider { .. } => Some(WritableKind::Slider),
+         Control::Color(_) => Some(WritableKind::Color),
          _ => None,
       }
+   }
+
+   fn in_bounds(&self, value: &Chosen) -> bool {
+      self.number_bounds.as_ref().is_none_or(|bounds| {
+         matches!(value, Chosen::Number(number) if bounds.contains(*number))
+      })
+   }
+
+   fn accept(&self, value: Chosen) -> Option<Chosen> {
+      if !self.in_bounds(&value) {
+         return None;
+      }
+      self.kind.accept(value)
+   }
+
+   pub(super) fn current(&self, value: Option<&Chosen>) -> Control {
+      self.kind.current(value.filter(|chosen| self.in_bounds(chosen)))
    }
 }
 
@@ -161,74 +170,6 @@ pub struct NumberBounds {
 impl NumberBounds {
    fn contains(&self, value: f64) -> bool {
       value.is_finite() && (self.min..=self.max).contains(&value)
-   }
-}
-
-/// A setting's type with its default, or a button's handler.
-pub enum Kind<'js> {
-   Switch(bool),
-   Text(String),
-   Secret(String),
-   Select {
-      options: Vec<Choice>,
-      default: String,
-   },
-   Multi {
-      options: Vec<Choice>,
-      default: Vec<String>,
-   },
-   Number {
-      default: f64,
-      bounds:  Option<Arc<NumberBounds>>,
-   },
-   Button(Function<'js>),
-   Notice {
-      danger: bool,
-   },
-}
-
-impl Kind<'_> {
-   /// The user's choice when it has this kind's type, else the default.
-   pub fn current(&self, chosen: Option<&Chosen>) -> Control {
-      match (self, chosen) {
-         (Self::Switch(_), Some(Chosen::Switch(on))) => Control::Switch(*on),
-         (Self::Switch(default), _) => Control::Switch(*default),
-         (Self::Text(_), Some(Chosen::Text(text))) => Control::Text(text.clone()),
-         (Self::Text(default), _) => Control::Text(default.clone()),
-         (Self::Secret(_), Some(Chosen::Text(text))) => Control::Secret(text.clone()),
-         (Self::Secret(default), _) => Control::Secret(default.clone()),
-         (Self::Select { options, default }, chosen) => {
-            let chosen = match chosen {
-               Some(Chosen::Text(value)) if options.iter().any(|choice| choice.value == *value) => {
-                  value.clone()
-               },
-               _ => default.clone(),
-            };
-            Control::Select {
-               options: options.clone(),
-               chosen,
-            }
-         },
-         (Self::Multi { options, default }, chosen) => {
-            let picked = match chosen {
-               Some(Chosen::List(values)) => values.as_slice(),
-               _ => default.as_slice(),
-            };
-            Control::Multi {
-               chosen:  options
-                  .iter()
-                  .filter(|choice| picked.contains(&choice.value))
-                  .map(|choice| choice.value.clone())
-                  .collect(),
-               options: options.clone(),
-            }
-         },
-         (Self::Number { bounds, .. }, Some(Chosen::Number(number)))
-            if bounds.as_ref().is_none_or(|bounds| bounds.contains(*number)) => Control::Number(*number),
-         (Self::Number { default, .. }, _) => Control::Number(*default),
-         (Self::Button(_), _) => Control::Button,
-         (Self::Notice { danger }, _) => Control::Notice { danger: *danger },
-      }
    }
 }
 
@@ -278,18 +219,25 @@ fn redact_secrets(registry: &Registry<'_>) {
 }
 
 /// The kind of setting `key` that `spec` describes.
-fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs::Result<Kind<'js>> {
-   Ok(match spec.get::<_, String>("type")?.as_str() {
-      "switch" => Kind::Switch(spec.get::<_, Option<bool>>("default")?.unwrap_or_default()),
+fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs::Result<(Control, Option<Arc<NumberBounds>>)> {
+   let kind = spec.get::<_, String>("type")?;
+   let invalid = || {
+      Exception::throw_type(
+         ctx,
+         &format!("setting {key}: invalid {kind} default or range"),
+      )
+   };
+   let control = match kind.as_str() {
+      "switch" => Control::Switch(spec.get::<_, Option<bool>>("default")?.unwrap_or_default()),
       "text" => {
-         Kind::Text(
+         Control::Text(
             spec
                .get::<_, Option<String>>("default")?
                .unwrap_or_default(),
          )
       },
       "secret" => {
-         Kind::Secret(
+         Control::Secret(
             spec
                .get::<_, Option<String>>("default")?
                .unwrap_or_default(),
@@ -306,20 +254,44 @@ fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs:
          let default = spec
             .get::<_, Option<String>>("default")?
             .unwrap_or_else(|| first.value.clone());
-         Kind::Select { options, default }
-      },
-      "multiselect" => {
-         Kind::Multi {
-            options: choices(spec)?,
-            default: spec
-               .get::<_, Option<Vec<String>>>("default")?
-               .unwrap_or_default(),
+         Control::Select {
+            options,
+            chosen: default,
          }
       },
-      "number" => number_kind(ctx, key, spec)?,
-      "button" => Kind::Button(spec.get("onPress")?),
+      "multiselect" => {
+         let options = choices(spec)?;
+         let default = spec
+            .get::<_, Option<Vec<String>>>("default")?
+            .unwrap_or_default();
+         Control::multiselect(options, &default)
+      },
+      // Explicit writable numbers use strict bounds and never clamp. The upstream
+      // min/max shorthand without a writable flag remains a slider.
+      "number" if spec.contains_key("writable")? => return number_kind(ctx, key, spec),
+      "number" | "slider" => {
+         let default = spec.get::<_, Option<f64>>("default")?.unwrap_or_default();
+         let min = spec.get::<_, Option<f64>>("min")?;
+         let max = spec.get::<_, Option<f64>>("max")?;
+         let step = spec.get::<_, Option<f64>>("step")?;
+         match (min, max, step) {
+            (None, None, None) if kind == "number" && default.is_finite() => {
+               Control::Number(default)
+            },
+            (Some(min), Some(max), step) => {
+               Control::slider(default, min, max, step.unwrap_or((max - min) / 100.0))
+                  .ok_or_else(invalid)?
+            },
+            _ => return Err(invalid()),
+         }
+      },
+      "color" => {
+         let text = spec.get::<_, String>("default")?;
+         Control::Color(crate::settings::color(&text).ok_or_else(invalid)?)
+      },
+      "button" => Control::Button,
       "notice" => {
-         Kind::Notice {
+         Control::Notice {
             danger: match spec.get::<_, Option<String>>("variant")?.as_deref() {
                None => false,
                Some("danger") => true,
@@ -337,14 +309,15 @@ fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs:
             ctx,
             &format!(
                "setting {key}: unknown type {other:?}, expected switch, text, secret, select, \
-                multiselect, number, button or notice"
+                multiselect, number, slider, color, button or notice"
             ),
          ));
       },
-   })
+   };
+   Ok((control, None))
 }
 
-fn number_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs::Result<Kind<'js>> {
+fn number_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs::Result<(Control, Option<Arc<NumberBounds>>)> {
    let fields = spec.own_keys::<String>(Filter::new().string()).collect::<rquickjs::Result<Vec<_>>>()?;
    let owns = |name: &str| fields.iter().any(|field| field == name);
    if owns("writable") && spec.get::<_, Value<'js>>("writable")?.as_bool() == Some(true) {
@@ -357,7 +330,7 @@ fn number_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs::
       if let (Some(min), Some(max), Some(default)) = (number("min")?, number("max")?, number("default")?) {
          let bounds = NumberBounds { min, max };
          if bounds.contains(default) {
-            return Ok(Kind::Number { default, bounds: Some(Arc::new(bounds)) });
+            return Ok((Control::Number(default), Some(Arc::new(bounds))));
          }
       }
       return Err(Exception::throw_type(
@@ -366,10 +339,11 @@ fn number_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs::
       ));
    }
 
-   Ok(Kind::Number {
-      default: spec.get::<_, Option<f64>>("default")?.unwrap_or_default(),
-      bounds:  None,
-   })
+   let default = spec.get::<_, Option<f64>>("default")?.unwrap_or_default();
+   if !default.is_finite() {
+      return Err(Exception::throw_type(ctx, &format!("setting {key}: invalid number default")));
+   }
+   Ok((Control::Number(default), None))
 }
 
 /// A select or multiselect's options.
@@ -403,14 +377,16 @@ fn choose(
    let registry = ctx
       .userdata::<Registry<'_>>()
       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
-   {
+   let value = {
       let defined = registry.defined.borrow();
       let current = defined
          .get(plugin)
          .and_then(|list| list.iter().find(|definition| definition.key == key));
       match (current, kind, &value) {
-         (Some(Definition { kind: Kind::Switch(_), .. }), WritableKind::Switch, Chosen::Switch(_)) => {},
-         (Some(Definition { kind: Kind::Select { options, .. }, .. }), WritableKind::Select, Chosen::Text(value)) => {
+         (Some(Definition { kind: Control::Switch(_), .. }), WritableKind::Switch, Chosen::Switch(_))
+         | (Some(Definition { kind: Control::Color(_), .. }), WritableKind::Color, Chosen::Text(_))
+         | (Some(Definition { kind: Control::Slider { .. }, .. }), WritableKind::Slider, Chosen::Number(_)) => {},
+         (Some(Definition { kind: Control::Select { options, .. }, .. }), WritableKind::Select, Chosen::Text(value)) => {
             if !options.iter().any(|choice| choice.value == *value) {
                return Err(Exception::throw_type(
                   ctx,
@@ -418,7 +394,7 @@ fn choose(
                ));
             }
          },
-         (Some(Definition { kind: Kind::Text(_), writable_text: true, .. }), WritableKind::Text, Chosen::Text(value)) => {
+         (Some(Definition { kind: Control::Text(_), writable_text: true, .. }), WritableKind::Text, Chosen::Text(value)) => {
             if value.len() > MAX_WRITABLE_TEXT_BYTES {
                return Err(Exception::throw_type(
                   ctx,
@@ -427,7 +403,7 @@ fn choose(
             }
          },
          (
-            Some(Definition { kind: Kind::Number { bounds: Some(current), .. }, .. }),
+            Some(Definition { kind: Control::Number(_), number_bounds: Some(current), .. }),
             WritableKind::Number(expected),
             Chosen::Number(value),
          ) if Arc::ptr_eq(current, expected) => {
@@ -445,7 +421,9 @@ fn choose(
             ));
          },
       }
-   }
+      current.and_then(|definition| definition.accept(value))
+         .ok_or_else(|| Exception::throw_type(ctx, &format!("setting {key}: invalid assignment")))?
+   };
    // Saving waits for the engine this call holds. Queue it before publishing
    // the choice so a failure to start the worker leaves the value unchanged.
    // Clear the flag before saving so writes during disk I/O queue a new save.
@@ -483,8 +461,8 @@ fn define<'js>(
    let mut definitions = Vec::new();
    for entry in schema.props::<String, Object<'js>>() {
       let (key, spec) = entry?;
-      let kind = setting_kind(ctx, &key, &spec)?;
-      let writable_text = matches!(kind, Kind::Text(_))
+      let (kind, number_bounds) = setting_kind(ctx, &key, &spec)?;
+      let writable_text = matches!(kind, Control::Text(_))
          && spec.get::<_, Value<'js>>("writable")?.as_bool() == Some(true);
       definitions.push(Definition {
          title: spec.get("title")?,
@@ -493,7 +471,13 @@ fn define<'js>(
             .get::<_, Option<bool>>("multiline")?
             .unwrap_or_default(),
          writable_text,
+         number_bounds,
          on_change: spec.get("onChange")?,
+         on_press: if matches!(kind, Control::Button) {
+            Some(spec.get("onPress")?)
+         } else {
+            None
+         },
          kind,
          key,
       });
@@ -501,7 +485,7 @@ fn define<'js>(
 
    let values = Object::new(ctx.clone())?;
    for definition in &definitions {
-      if matches!(definition.kind, Kind::Button(_) | Kind::Notice { .. }) {
+      if matches!(definition.kind, Control::Button | Control::Notice { .. }) {
          continue;
       }
       let (owner, key) = (plugin.to_owned(), definition.key.clone());
@@ -518,19 +502,19 @@ fn define<'js>(
             return Ok(Value::new_undefined(ctx.clone()));
          };
          let picked = chosen.get(&owner).and_then(|values| values.get(&key));
-         definition.kind.current(picked).into_js(&ctx)
+         definition.current(picked).into_js(&ctx)
       };
       if let Some(kind) = definition.writable_kind() {
          let (plugin, key) = (plugin.to_owned(), definition.key.clone());
          let write = move |ctx: Ctx<'js>, value: Value<'js>| {
             let value = match &kind {
                WritableKind::Switch => Chosen::Switch(bool::from_js(&ctx, value)?),
-               WritableKind::Number(_) => Chosen::Number(
+               WritableKind::Number(_) | WritableKind::Slider => Chosen::Number(
                   value.as_number().ok_or_else(|| Exception::throw_type(
                      &ctx, &format!("setting {key}: expected a number"),
                   ))?,
                ),
-               WritableKind::Select | WritableKind::Text => {
+               WritableKind::Select | WritableKind::Text | WritableKind::Color => {
                   Chosen::Text(String::from_js(&ctx, value)?)
                },
             };
@@ -547,20 +531,50 @@ fn define<'js>(
          )?;
       }
    }
-   ctx.userdata::<Registry<'js>>()
-      .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
+   let registry = ctx
+      .userdata::<Registry<'js>>()
+      .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
+   registry
       .defined
       .borrow_mut()
       .insert(plugin.to_owned(), definitions);
-   if let Some(registry) = ctx.userdata::<Registry<'js>>() {
-      redact_secrets(&registry);
-   }
+   redact_secrets(&registry);
    Ok(values)
 }
 
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn validates_settings_before_changing_the_page_or_saving() {
+      let engine = Engine::new(&phoenix_sigs::registry::GatewayRegistry::default()).unwrap();
+      engine.with(|ctx| {
+         let verify = ctx.eval::<Function<'_>, _>(r##"settings => {
+            function rejects(f) {
+               try { f() } catch (error) { if (error instanceof TypeError) return; throw error }
+               throw Error("expected TypeError")
+            }
+            const values = settings.define({
+               zoom: {type: "slider", title: "Zoom", min: 1, max: 50, step: .5},
+               tint: {type: "color", title: "Tint", default: "#FFab01"}
+            });
+            if (values.zoom !== 1 || values.tint !== "#ffab01") throw Error("bad defaults");
+            for (const spec of [{type: "unknown"}, {type: "slider", min: 1}, {type: "number", default: NaN},
+                  {type: "number", min: 1, max: 1}, {type: "color", default: "#fake00"}])
+               rejects(() => settings.define({x: {...spec, title: "Invalid"}}));
+            values.zoom = 100;
+            values.tint = "#aBc987";
+            rejects(() => values.zoom = NaN);
+            rejects(() => values.zoom = Infinity);
+            rejects(() => values.tint = "#abc");
+            if (values.zoom !== 50 || values.tint !== "#abc987") throw Error("bad write");
+            const smaller = settings.define({zoom: {type: "number", title: "Zoom", min: 1, max: 3}});
+            if (smaller.zoom !== 3) throw Error("bad restore");
+         }"##).unwrap();
+         verify.call::<_, ()>((settings_object(&ctx, "controls").unwrap(),)).catch(&ctx).unwrap();
+      });
+   }
 
    #[test]
    fn switch_assignment_is_typed_and_scoped_to_the_plugin() {

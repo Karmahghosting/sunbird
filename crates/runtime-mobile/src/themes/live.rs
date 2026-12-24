@@ -71,8 +71,8 @@ const STEP: Duration = Duration::from_millis(1500);
 /// was just told about, before it counts as a theme a pulse would replace.
 const SETTLE: Duration = Duration::from_millis(300);
 
-/// The system appearance from the last `@appearance`: 0 before one, 1 dark,
-/// 2 light.
+/// The system appearance from the last `@appearance` or `UIKit` read: 0 before
+/// one, 1 dark, 2 light.
 static APPEARANCE: AtomicU8 = AtomicU8::new(0);
 
 fn keep(dark: bool) {
@@ -117,6 +117,8 @@ struct Live {
    step:    Step,
    /// Tables waiting for the next tick. A newer change replaces them.
    next:    Option<Box<Painted>>,
+   /// Wait for the slider to settle before redrawing mounted views.
+   redraw:  Option<Instant>,
    /// A change since the last start, restart or full redraw did not redraw.
    pending: bool,
    /// Whether the guest's first theme read was checked against the swap.
@@ -141,9 +143,19 @@ fn live() -> MutexGuard<'static, Live> {
 
 /// Shows `painted` from the guest's next dispatch on.
 pub fn show(painted: Painted) {
-   live().next = Some(Box::new(painted));
+   let mut live = live();
+   live.next = Some(Box::new(painted));
+   live.redraw = None;
+   drop(live);
    BUSY.store(true, Ordering::Release);
    crate::bridge::wake();
+}
+
+pub fn redraw_radius() {
+   let at = Instant::now() + Duration::from_millis(300);
+   live().redraw = Some(at);
+   BUSY.store(true, Ordering::Release);
+   wake_at(at);
 }
 
 /// A real `@appearance` the guest is about to handle. A pulse running ends
@@ -171,9 +183,23 @@ pub fn interim(dark: bool) -> bool {
 
 /// A UI batch went to the host. While a step waits, this is the render it
 /// waits for, so the guest is woken to check.
-pub fn rendered() {
+pub fn rendered(tables: &Tables) {
+   // A mode change can render before the next dispatch samples the base.
+   // Keep the real base while a redraw temporarily flips the appearance.
+   if BUSY.load(Ordering::Acquire) && live().interim.is_none() {
+      // SAFETY: Phoenix is paused in its UI batch host call on the guest thread.
+      track_base(unsafe { tables.cell() });
+   }
    if WAKE_ON_RENDER.swap(false, Ordering::AcqRel) {
       crate::bridge::wake();
+   }
+}
+
+fn track_base(cell: Option<Cell>) {
+   if let Some(cell) = cell
+      && BASE.swap(cell.base, Ordering::AcqRel) != cell.base
+   {
+      crate::settings::repaint();
    }
 }
 
@@ -202,21 +228,28 @@ pub fn tick(tables: &Tables) {
          }
       }
    }
-   live.advance(cell, Instant::now(), tables);
+   let now = Instant::now();
+   live.advance(cell, now, tables);
+   if !live.busy()
+      && let Some(at) = live.redraw
+   {
+      if now < at {
+         wake_at(at);
+      } else {
+         live.redraw = None;
+         let painted = Box::new(Base::ALL.map(|base| tables.read(base.index())));
+         live.start(cell, painted, now, tables);
+         crate::settings::repaint();
+      }
+   }
    let busy = live.busy();
    let now_pending = live.pending;
+   BUSY.store(busy || live.redraw.is_some(), Ordering::Release);
    drop(live);
-   if !busy
-      && let Some(cell) = cell
-      && BASE.swap(cell.base, Ordering::AcqRel) != cell.base
-   {
-      // The Themes page says when the theme has no colors for this base.
-      crate::settings::refresh();
-   }
    if !busy {
+      track_base(cell);
       WAKE_ON_RENDER.store(false, Ordering::Release);
    }
-   BUSY.store(busy, Ordering::Release);
    if now_pending != pending {
       // Leaving Sunbird's settings offers the restart, and the Themes page
       // says why it is needed.
@@ -234,6 +267,7 @@ impl Live {
       Self {
          step:    Step::Idle,
          next:    None,
+         redraw:  None,
          pending: false,
          checked: false,
          interim: None,
@@ -252,21 +286,15 @@ impl Live {
             }
          },
          Step::Away(pulse) => {
-            if let Some(cell) = cell.filter(|cell| cell.base != pulse.from) {
-               let dark = system_dark().unwrap_or(pulse.dark);
-               // The system took the other appearance meanwhile, so the key
-               // stays where it went.
-               let to = if dark == pulse.dark {
-                  pulse.from
-               } else {
-                  cell.base
-               };
-               appear(dark);
+            if cell.is_some_and(|cell| cell.base != pulse.from) {
+               // Back to the appearance the pulse started from, whatever the
+               // system says now.
+               appear(pulse.dark);
                let deadline = now + STEP;
                wake_by(deadline);
                self.step = Step::Back {
                   pulse: Pulse { deadline, ..pulse },
-                  to,
+                  to:    pulse.from,
                };
             } else if now >= pulse.deadline {
                log::warn!(
@@ -331,10 +359,13 @@ impl Live {
       let Some(cell) = cell else {
          return;
       };
-      // Guessing would flip a user who pinned a theme against the system's
-      // appearance, so without it the change waits on a restart.
-      let Some(dark) = system_dark() else {
-         log::info!("themes: the system appearance is unknown, so the change shows on restart");
+      // Without the system's appearance (iOS until UIKit answers), a plain
+      // base says which one the guest shows, and the pulse returns to it.
+      let held = |dark| plain(dark).index() == usize::from(cell.base);
+      let Some(dark) =
+         system_dark().or_else(|| [true, false].into_iter().find(|&dark| held(dark)))
+      else {
+         log::warn!("themes: the system appearance is unknown, so the change shows on restart");
          self.pending = true;
          return;
       };
@@ -350,7 +381,7 @@ impl Live {
             let shown = Base::ALL
                .get(usize::from(cell.base))
                .map_or_else(|| format!("base {}", cell.base), |base| format!("{base:?}"));
-            log::info!(
+            log::warn!(
                "themes: Discord shows {shown} where the system appearance gives {:?}, so the \
                 change shows after a restart",
                plain(dark)
@@ -445,11 +476,61 @@ fn system_dark() -> Option<bool> {
       keep(dark);
       return Some(dark);
    }
+   // The answer lands after this returns, so the next call has it.
+   #[cfg(target_os = "ios")]
+   ask_ios();
    match APPEARANCE.load(Ordering::Relaxed) {
       1 => Some(true),
       2 => Some(false),
       _ => None,
    }
+}
+
+/// Reads the screen's interface style on the main queue, where `UIKit`'s
+/// traits are valid. The screen's, since a window's follows any style the app
+/// overrides it with.
+#[cfg(target_os = "ios")]
+fn ask_ios() {
+   use std::{
+      ffi::c_void,
+      ptr,
+   };
+
+   use crate::{
+      bridge::ios::{
+         _dispatch_main_q,
+         dispatch_async_f,
+      },
+      objc::{
+         Id,
+         class,
+         objc_autoreleasePoolPop,
+         objc_autoreleasePoolPush,
+         send,
+      },
+   };
+
+   extern "C" fn read(_: *mut c_void) {
+      // SAFETY: popped below on the same thread.
+      let pool = unsafe { objc_autoreleasePoolPush() };
+      // A message to nil answers nil or 0, so a missing UIKit reads as
+      // unspecified.
+      let screen = send!(class(c"UIScreen"), "mainScreen"; Id);
+      let traits = send!(screen, "traitCollection"; Id);
+      let style = send!(traits, "userInterfaceStyle"; isize);
+      // SAFETY: the pool pushed above.
+      unsafe { objc_autoreleasePoolPop(pool) };
+      // `UIUserInterfaceStyleLight` and `UIUserInterfaceStyleDark`.
+      match style {
+         1 => keep(false),
+         2 => keep(true),
+         _ => {},
+      }
+   }
+
+   // SAFETY: the main queue lives as long as the process, and `read` takes no
+   // context.
+   unsafe { dispatch_async_f(&raw const _dispatch_main_q, ptr::null_mut(), read) };
 }
 
 /// Has the guest dispatch again by `at`, whether it renders or not.

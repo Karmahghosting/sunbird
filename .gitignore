@@ -109,6 +109,11 @@
 !scripts/*.py
 !scripts/*.sh
 !scripts/mobile-colors.json
+!scripts/microcord/
+!scripts/microcord/*.sh
+!scripts/microcord/*.py
+!scripts/microcord/dcb.toml
+!scripts/microcord/README.md
 
 !web/
 !web/discord.json

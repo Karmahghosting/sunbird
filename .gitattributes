@@ -5,3 +5,4 @@ web/plugins/frida-* linguist-vendored
 **/bindings/*-linux-android.rs linguist-generated
 docs/phoenix-* linguist-generated
 *.lock linguist-generated
+scripts/microcord/*.sh text eol=lf

@@ -6,10 +6,7 @@
 //! `--radius-scale`. Geometry is restored around `draw` so re-presented scenes
 //! never compound-scale.
 
-use std::path::{
-   Path,
-   PathBuf,
-};
+use std::path::Path;
 
 use phoenix_hook::image::Image;
 
@@ -89,6 +86,10 @@ pub fn edit_file(path: &Path) {
 /// zombie until Discord exits; every caller runs it on its own thread.
 pub fn open_dir(dir: &Path) {
    let _ = std::fs::create_dir_all(dir);
+   let _ = show_dir(dir);
+}
+
+pub fn show_dir(dir: &Path) -> std::io::Result<()> {
    let opener = if cfg!(windows) {
       "explorer"
    } else if cfg!(target_os = "macos") {
@@ -96,7 +97,11 @@ pub fn open_dir(dir: &Path) {
    } else {
       "xdg-open"
    };
-   let _ = std::process::Command::new(opener)
-      .arg(PathBuf::from(dir))
-      .status();
+   let status = std::process::Command::new(opener).arg(dir).status()?;
+   // Explorer can exit with 1 after handing the folder to a running instance.
+   if cfg!(windows) || status.success() {
+      Ok(())
+   } else {
+      Err(std::io::Error::other(status.to_string()))
+   }
 }

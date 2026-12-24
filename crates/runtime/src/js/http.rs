@@ -120,6 +120,11 @@ pub fn start_fetch<'js>(
    url: String,
    init: Option<Object<'js>>,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
+   let hosts = init
+      .as_ref()
+      .map(|options| options.get::<_, Option<Vec<String>>>("redirectHosts"))
+      .transpose()?
+      .flatten();
    let Init {
       method,
       headers,
@@ -133,7 +138,7 @@ pub fn start_fetch<'js>(
       follow_redirects: false,
    };
    in_background(ctx, plugin, move || {
-      Settlement::Fetch(fetch::send_within(request, |url| permissions.fetch(url)))
+      Settlement::Fetch(fetch::send_plugin(request, &permissions, hosts.as_deref()))
    })
 }
 

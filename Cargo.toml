@@ -26,7 +26,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 license = "EUPL-1.2"
-version = "0.8.4"
+version = "0.8.7"
 
 [workspace.dependencies]
 android_logger          = { default-features = false, version = "0.15" }
@@ -60,12 +60,11 @@ pound                   = "0.6.2"
 proc-macro2             = "1"
 quote                   = "1"
 regress                 = "0.12"
-rquickjs                = { features = [ "parallel" ], version = "0.14" }
+rquickjs                = { features = [ "parallel" ], version = "0.15" }
 rusqlite                = { default-features = false, features = [ "bundled" ], version = "0.43" }
 serde                   = { features = [ "derive" ], version = "1" }
 serde_ignored           = "0.1"
 serde_json              = { features = [ "raw_value" ], version = "1" }
-sha1_smol               = "1"
 syn                     = { default-features = false, features = [ "derive", "parsing", "printing", "proc-macro" ], version = "3" }
 sunhook-sys             = { git = "https://github.com/sunbird-tools/sunhook" }
 wasmtime                = { default-features = false, features = [
@@ -79,7 +78,7 @@ wasmtime                = { default-features = false, features = [
 ], version = "51" }
 wasmparser              = { default-features = false, features = [ "component-model", "std" ], version = "0.264" }
 wit-component           = "0.264"
-wit-parser              = "0.263"
+wit-parser              = "0.264"
 zip                     = { default-features = false, version = "9" }
 
 [workspace.lints.rust]

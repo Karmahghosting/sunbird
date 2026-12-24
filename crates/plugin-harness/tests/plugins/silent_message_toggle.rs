@@ -27,3 +27,11 @@ scenario!(silences_everything_when_set_to, |app| {
 
    assert!(sent.silent());
 });
+
+scenario!(preview_does_not_consume_a_pending_silent_send, |app| {
+   assert_eq!(app.send("!s first").as_deref(), Some("first"));
+   assert_eq!(app.rehearse("plain").as_deref(), Some("plain"));
+   assert!(app.post(Draft::new("first")).unwrap().silent());
+   assert_eq!(app.rehearse("!s second").as_deref(), Some("second"));
+   assert!(!app.post(Draft::new("ordinary")).unwrap().silent());
+});

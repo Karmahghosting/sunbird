@@ -59,10 +59,13 @@ macro_rules! hook {
 /// [`win64::enter`].
 #[cfg(all(windows, target_arch = "x86_64"))]
 macro_rules! hook {
-   ($what:literal, $run:expr) => {{
-      unsafe extern "C-unwind" fn run(call: &$crate::elements::Call) -> usize {
+   ($what:literal, $run:expr $(, $tail:ident)?) => {{
+      unsafe extern "C-unwind" fn run(
+         call: &$crate::elements::Call,
+         $($tail: *const usize,)?
+      ) -> usize {
          // SAFETY: Discord's own call of the hooked function.
-         unsafe { $run(*call) }
+         unsafe { $run(*call $(, $tail)?) }
       }
       #[unsafe(naked)]
       unsafe extern "C" fn detour() {
@@ -82,9 +85,16 @@ macro_rules! hook {
    }};
 }
 
+pub mod gradient;
 mod layout;
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub mod lens;
+#[cfg(x86_desktop)]
+mod gray;
 mod paint;
 mod path;
+#[cfg(all(windows, x86_desktop))]
+pub mod sharp;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod win64;
 
@@ -199,6 +209,8 @@ static LIT: Mutex<Option<Vec<String>>> = Mutex::new(None);
 static LIGHTING: AtomicBool = AtomicBool::new(false);
 /// A highlight changed since the last flush, which then redraws.
 static LIT_CHANGED: AtomicBool = AtomicBool::new(false);
+/// Whether the row's layout and paint hooks are installed.
+static PADS: AtomicBool = AtomicBool::new(false);
 static PUBLISHED: Mutex<Published> = Mutex::new(Published {
    read:     None,
    elements: None,
@@ -270,9 +282,7 @@ pub fn light(lit: Option<Vec<String>>) -> Recorded {
    recorded()
 }
 
-pub(crate) fn is_supported() -> bool {
-   FOUND.get().is_some() && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none()
-}
+pub(crate) use supported as is_supported;
 
 /// What the recording has seen so far.
 pub fn recorded() -> Recorded {
@@ -290,11 +300,21 @@ pub fn recorded() -> Recorded {
       .collect::<Vec<_>>();
    elements.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.path.cmp(&b.path)));
    Recorded {
-      supported: is_supported(),
+      supported: supported(),
       recording: RECORDING.load(Ordering::Acquire),
       lit: LIT.lock().unwrap_or_else(PoisonError::into_inner).clone(),
       elements,
    }
+}
+
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+fn lensing() -> bool {
+   lens::wanted() && supported()
+}
+
+#[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+const fn lensing() -> bool {
+   false
 }
 
 /// Whether the debug shell records or paints containers, which needs the
@@ -302,6 +322,43 @@ pub fn recorded() -> Recorded {
 fn inspecting() -> bool {
    (RECORDING.load(Ordering::Acquire) || LIGHTING.load(Ordering::Acquire))
       && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+}
+
+/// Whether this build's containers can be hooked.
+pub fn supported() -> bool {
+   FOUND.get().is_some() && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+}
+
+/// Whether this build's pictures can be gray.
+#[cfg_attr(
+   not(x86_desktop),
+   expect(clippy::missing_const_for_fn, reason = "x86 reads what it hooked")
+)]
+pub fn grays() -> bool {
+   #[cfg(x86_desktop)]
+   return supported() && gray::supported();
+   #[cfg(not(x86_desktop))]
+   false
+}
+
+#[cfg_attr(
+   not(x86_desktop),
+   expect(clippy::missing_const_for_fn, reason = "x86 reads what it hooked")
+)]
+fn graying() -> bool {
+   #[cfg(x86_desktop)]
+   return grays() && gray::wanted();
+   #[cfg(not(x86_desktop))]
+   false
+}
+
+pub fn pads_body() -> bool {
+   PADS.load(Ordering::Acquire)
+}
+
+/// Whether the body's padding wants the layout hook.
+fn padding() -> bool {
+   crate::rail_row::held() && supported()
 }
 
 /// Counts one layout of a container at `path`, its own ID last, while
@@ -360,6 +417,17 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    });
    match found {
       Ok(found) => {
+         #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+         gray::install(ix);
+         #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+         {
+            lens::install(image, ix);
+            #[cfg(windows)]
+            sharp::install(image, ix);
+         }
+         if found.paints.clips.is_none() {
+            log::warn!("server row: no window content masks, its markers stay upright");
+         }
          let _ = FOUND.set(found);
       },
       Err(err) => off(err),
@@ -381,20 +449,38 @@ impl Found {
    }
 }
 
+pub fn header_clicks() -> bool {
+   crate::double_click::wasm_clicks() && supported()
+}
+
 /// Every hook, in the order of [`Found::targets`], and whether `sheet` needs
 /// it.
 fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
    let ending = |target| sheet.is_some_and(|sheet| sheet.index.any_ending_in(target));
    let [glyph, picture, svg, quad] = &paint::HOOKS;
+   let lens = lensing();
+   let row = padding();
    [
-      (&layout::DIV, sheet.is_some_and(lays_out) || inspecting()),
+      (
+         &layout::DIV,
+         sheet.is_some_and(lays_out) || inspecting() || crate::edits::clicking() || lens || row,
+      ),
       // The request also reads the rem size, which painted `px` follow.
-      (&layout::NODE, ending(Target::Node) || sheet.is_some_and(paints_px)),
+      (
+         &layout::NODE,
+         ending(Target::Node)
+            || sheet.is_some_and(|sheet| paints_px(sheet) || (row && lays_out(sheet))),
+      ),
       (&layout::SVG, ending(Target::Svg)),
-      (glyph, ending(Target::Text)),
-      (picture, ending(Target::Image)),
+      (glyph, ending(Target::Text) || gradient::wanted()),
+      (picture, ending(Target::Image) || graying() || lens),
       (svg, ending(Target::Icon)),
-      (quad, ending(Target::Box)),
+      // The server row turns its markers there.
+      // Painting tells where the icons in message headers are.
+      (
+         quad,
+         ending(Target::Box) || lens || row || header_clicks(),
+      ),
    ]
 }
 
@@ -420,6 +506,7 @@ fn sync(sheet: Option<&Sheet>) {
          Err(err) => log::warn!("element rules: {} did not come out: {err}", hook.what),
       }
    }
+   PADS.store(padding(), Ordering::Release);
    if !changed.is_empty() {
       log::info!("element rules: hooks {}", changed.join(", "));
    }
@@ -444,19 +531,15 @@ fn off(why: String) {
    log::warn!("element rules: off for this run: {why}");
    *off = Some(why);
    drop(off);
+   PADS.store(false, Ordering::Release);
    let _ = IN_EFFECT.try_with(RefCell::take);
    crate::mana_theme::request_apply();
 }
 
-/// Tells the user once that the theme's element rules are not applied.
-fn tell(why: &str) {
-   static TOLD: Once = Once::new();
-   TOLD.call_once(|| {
-      let body = format!("{why}. The theme's colors still apply.");
-      let _ = std::thread::Builder::new().spawn(move || {
-         let notice = notices::Notice::plain("Sunbird", "Element rules are off", Some(&body));
-         notices::show_when_ready(notice, Duration::from_secs(30));
-      });
+fn tell(title: &'static str, body: String) {
+   let _ = std::thread::Builder::new().spawn(move || {
+      let notice = notices::Notice::plain("Sunbird", title, Some(&body));
+      notices::show_when_ready(notice, Duration::from_secs(30));
    });
 }
 
@@ -571,6 +654,10 @@ struct Flushed {
    generation: u64,
    /// Whether the hooks went in for the debug shell.
    recording:  bool,
+   /// Extra paints needed outside a theme.
+   paints:     (bool, bool, bool, bool),
+   /// Whether they went in for the body's padding.
+   padding:    bool,
 }
 
 impl Flushed {
@@ -597,7 +684,24 @@ impl Flushed {
       if let (Some(why), Some(elements)) = (&why, &self.elements)
          && !(elements.dark.rules.is_empty() && elements.light.rules.is_empty())
       {
-         tell(why);
+         static TOLD: Once = Once::new();
+         TOLD.call_once(|| {
+            tell(
+               "Element rules are off",
+               format!("{why}. The theme's colors still apply."),
+            );
+         });
+      }
+      if let Some(why) = &why
+         && crate::rail_row::held()
+      {
+         static TOLD: Once = Once::new();
+         TOLD.call_once(|| {
+            tell(
+               "Server row is off",
+               format!("{why}. The servers stay at the side."),
+            );
+         });
       }
       let showing = self.elements.clone().filter(|_| why.is_none());
       let same = match (&self.showing, &showing) {
@@ -605,14 +709,18 @@ impl Flushed {
          (None, None) => true,
          _ => false,
       };
-      let recording = inspecting();
-      let lit = LIT_CHANGED.swap(false, Ordering::AcqRel);
+      let recording = inspecting() || crate::edits::clicking();
+      let paints = (graying(), lensing(), gradient::wanted(), header_clicks());
+      let paints_changed = std::mem::replace(&mut self.paints, paints) != paints;
+      let padding = padding();
+      let padded = std::mem::replace(&mut self.padding, padding) != padding;
+      let lit = LIT_CHANGED.swap(false, Ordering::AcqRel) || padded;
       if same {
-         if recording != self.recording {
+         if recording != self.recording || paints_changed || padded {
             self.recording = recording;
             sync(sheet(|_| true).as_deref().map(Deref::deref));
          }
-         return fonts || lit;
+         return fonts || lit || paints_changed;
       }
       self.recording = recording;
       self.generation += 1;
@@ -756,7 +864,7 @@ impl Call {
    unsafe fn invoke(&self, target: PassFn) -> usize {
       #[cfg(all(windows, target_arch = "x86_64"))]
       // SAFETY: forwarded from the caller.
-      return unsafe { win64::forward(target, self) };
+      return unsafe { win64::forward(target, self, std::ptr::null()) };
       #[cfg(not(all(windows, target_arch = "x86_64")))]
       {
          let Self {
@@ -782,18 +890,22 @@ struct Hook {
 }
 
 impl Hook {
+   /// # Safety
+   /// The hook went in, so its original entry is live.
+   unsafe fn original(&self) -> PassFn {
+      let original = self.original.load(Ordering::Acquire);
+      // SAFETY: the entry was published before the detour could run.
+      unsafe { std::mem::transmute::<*mut c_void, PassFn>(original) }
+   }
+
    /// Runs the original function.
    ///
    /// # Safety
    /// `call` is Discord's own call of it, or has the arguments it takes, and
    /// the hook went in.
    unsafe fn pass(&self, call: &Call) -> usize {
-      let original = self.original.load(Ordering::Acquire);
-      // SAFETY: an entry of the hooked function, which went in before its
-      // detour could run.
-      let original = unsafe { std::mem::transmute::<*mut c_void, PassFn>(original) };
       // SAFETY: forwarded from the caller.
-      unsafe { call.invoke(original) }
+      unsafe { call.invoke(self.original()) }
    }
 
    /// Puts the hook on `target` in or takes it out: whether that changed it.
@@ -909,6 +1021,7 @@ mod tests {
 
    #[test]
    fn a_recording_counts_each_path_most_often_first_up_to_its_limit_and_lights_one() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
       let clear = || super::SEEN.lock().unwrap_or_else(PoisonError::into_inner).clear();
       clear();
       super::RECORDING.store(true, std::sync::atomic::Ordering::Release);

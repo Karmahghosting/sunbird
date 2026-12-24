@@ -4,15 +4,6 @@
 //! and hands it to the `onResponse` hooks, so the plugin teaches Phoenix the
 //! user and the mention redraws with a name that opens the profile.
 
-use std::sync::{
-   Mutex,
-   PoisonError,
-   atomic::{
-      AtomicBool,
-      Ordering,
-   },
-};
-
 use phoenix_runtime::{
    discord,
    store,
@@ -28,50 +19,23 @@ use phoenix_wire::{
 };
 use serde::Deserialize;
 
-use crate::{
-   bridge,
-   patches::{
-      Patches,
-      Place,
-      aids,
-      emoji::give_back,
-      here,
-   },
+use crate::patches::{
+   Patches,
+   Place,
+   aids,
+   emoji::give_back,
+   here,
+   tweak::Holds,
 };
 
-static ON: AtomicBool = AtomicBool::new(false);
-static HOLDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Plugins holding `Tweak::OpenUnloadedUsers`.
+pub static HOLDS: Holds = Holds::new();
 
 /// What Phoenix draws for a mention of a user it has not loaded, untranslated
 /// like Discord's other clients.
 const UNLOADED: &str = "@unknown-user";
 
 pub const LINK_PRESS: Key = prop!("linkPress").key();
-
-pub fn take() -> u64 {
-   let handle = bridge::next_handle();
-   HOLDS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .push(handle);
-   ON.store(true, Ordering::Release);
-   handle
-}
-
-/// Releases `handle`, false when it is not a hold of this tweak.
-pub fn release(handle: u64) -> bool {
-   let mut holds = HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
-   let Some(at) = holds.iter().position(|held| *held == handle) else {
-      return false;
-   };
-   holds.swap_remove(at);
-   ON.store(!holds.is_empty(), Ordering::Release);
-   true
-}
-
-pub fn on() -> bool {
-   ON.load(Ordering::Acquire)
-}
 
 /// A press on the `nth` unloaded user's pill in a message row.
 pub struct Press {

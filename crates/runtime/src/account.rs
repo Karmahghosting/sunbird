@@ -259,6 +259,7 @@ fn work(mut running: Running) {
 }
 
 fn tell(user: u64) {
+   crate::gateway::account_switched(user);
    log::info!("account: another signed-in account came to the front");
    if let Some(host) = crate::wasm::host() {
       host.account_switched(user);

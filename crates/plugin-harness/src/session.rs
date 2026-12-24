@@ -5,7 +5,6 @@ use std::{
    env,
    ffi::{
       CStr,
-      CString,
       c_void,
    },
    fs,
@@ -124,6 +123,16 @@ pub struct Session {
 impl Session {
    /// Starts plugin `name` as `host`'s client and turns it on.
    pub fn start(paths: &Paths, host: Host, name: &str) -> Result<Self, Error> {
+      Self::start_with_storage(paths, host, name, None, &[])
+   }
+
+   pub(crate) fn start_with_storage(
+      paths: &Paths,
+      host: Host,
+      name: &str,
+      storage: Option<&str>,
+      settings: &[(&str, phoenix_runtime::Chosen)],
+   ) -> Result<Self, Error> {
       let read = |path: &Path| {
          fs::read(path).map_err(|source| {
             Error::Io {
@@ -135,7 +144,13 @@ impl Session {
       let names = String::from_utf8_lossy(&read(&paths.events)?).into_owned();
       let (receive, taken, registry) = gateway(&paths.stand_in, &names)?;
       let bytes = read(&paths.plugins.join(format!("{name}.wasm")))?;
-      let files = env::temp_dir().join(format!("sunbird-harness-{}", std::process::id()));
+      // Windows may retain a mapped component or database until the process exits.
+      // A reused PID must never make a later scenario inherit those files.
+      let stamp = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .unwrap_or_default()
+         .as_nanos();
+      let files = env::temp_dir().join(format!("sunbird-harness-{}-{stamp}", std::process::id()));
       let home = files.join("sunbird");
       // The runtime looks for the account's cache before it asks the platform.
       let store = files.join("store").join(ACCOUNT.to_string());
@@ -147,6 +162,21 @@ impl Session {
       };
       fs::create_dir_all(&store).map_err(made)?;
       fs::write(store.join("cache.sqlite"), []).map_err(made)?;
+
+      if !settings.is_empty() {
+         let settings = settings.iter().cloned().collect::<std::collections::BTreeMap<_, _>>();
+         let choices = serde_json::json!({"settings": { (name): settings }});
+         fs::create_dir_all(&home).map_err(made)?;
+         let path = home.join("plugins.json");
+         fs::write(&path, choices.to_string()).map_err(|source| Error::Io { path, source })?;
+      }
+      if let Some(storage) = storage {
+         let dir = home.join("storage");
+         let path = dir.join(format!("{name}.json"));
+         fs::create_dir_all(dir)
+            .and_then(|()| fs::write(&path, storage))
+            .map_err(|source| Error::Io { path, source })?;
+      }
 
       RECORDER.run_as(host);
 
@@ -199,10 +229,18 @@ impl Session {
    /// `false` when the build has no such event or its handler refused the
    /// payload.
    pub fn receive(&self, frame: &str) -> Result<bool, Error> {
-      // SAFETY: the stand-in reads `len` bytes of the frame and keeps none.
-      let taken = unsafe { (self.receive)(frame.as_ptr(), frame.len()) };
+      let taken = dispatch(self.receive, frame);
       self.wait()?;
       Ok(taken)
+   }
+
+   /// Also usable on a query worker, where waiting for the plugin would
+   /// wait for that very query.
+   pub(crate) fn delivery(&self, frame: String) -> Box<dyn FnOnce() + Send> {
+      let receive = self.receive;
+      Box::new(move || {
+         dispatch(receive, &frame);
+      })
    }
 
    /// The oldest payload Discord took and this has not returned yet, as the
@@ -229,6 +267,11 @@ impl Session {
    }
 }
 
+fn dispatch(receive: Receive, frame: &str) -> bool {
+   // SAFETY: the stand-in stays loaded and reads the frame only during the call.
+   unsafe { receive(frame.as_ptr(), frame.len()) }
+}
+
 impl Drop for Session {
    fn drop(&mut self) {
       let _ = fs::remove_dir_all(&self.files);
@@ -237,9 +280,11 @@ impl Drop for Session {
 
 /// Loads the library at `path` for good.
 #[cfg(unix)]
-fn library(path: &CStr) -> Result<*mut c_void, String> {
-   // SAFETY: `path` is NUL-terminated, and the library stays loaded.
-   let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+fn library(path: &Path) -> Result<*mut c_void, String> {
+   let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+      .map_err(|err| err.to_string())?;
+   // SAFETY: `name` is NUL-terminated, and the library stays loaded.
+   let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
    if handle.is_null() {
       // SAFETY: dlerror returns a NUL-terminated message after a failed dlopen.
       let message = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy();
@@ -248,10 +293,37 @@ fn library(path: &CStr) -> Result<*mut c_void, String> {
    Ok(handle)
 }
 
-/// The stand-in is built for the hosts the plugin tests run on. On Windows
-/// the harness only drives a real client.
-#[cfg(not(unix))]
-fn library(_path: &CStr) -> Result<*mut c_void, String> {
+/// Loads the library at `path` for good.
+#[cfg(windows)]
+fn library(path: &Path) -> Result<*mut c_void, String> {
+   use std::os::windows::ffi::OsStrExt;
+
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      fn LoadLibraryW(name: *const u16) -> *mut c_void;
+   }
+
+   const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+   const UNC: [u16; 4] = [b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16];
+
+   let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+   let trimmed = match wide.strip_prefix(&VERBATIM) {
+      Some(rest) if !rest.starts_with(&UNC) => rest,
+      _ => &wide,
+   };
+   let mut name = Vec::with_capacity(trimmed.len() + 1);
+   name.extend_from_slice(trimmed);
+   name.push(0);
+   // SAFETY: `name` is NUL-terminated UTF-16, and the library stays loaded.
+   let handle = unsafe { LoadLibraryW(name.as_ptr()) };
+   if handle.is_null() {
+      return Err(std::io::Error::last_os_error().to_string());
+   }
+   Ok(handle)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn library(_path: &Path) -> Result<*mut c_void, String> {
    Err("the stand-in does not load on this system".to_owned())
 }
 
@@ -261,7 +333,18 @@ fn exported(library: *mut c_void, name: &CStr) -> *mut c_void {
    unsafe { libc::dlsym(library, name.as_ptr()) }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn exported(library: *mut c_void, name: &CStr) -> *mut c_void {
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+   }
+
+   // SAFETY: `library` is a loaded library and `name` is NUL-terminated.
+   unsafe { GetProcAddress(library, name.as_ptr().cast()) }
+}
+
+#[cfg(not(any(unix, windows)))]
 const fn exported(_library: *mut c_void, _name: &CStr) -> *mut c_void {
    std::ptr::null_mut()
 }
@@ -277,9 +360,7 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegis
    let path = stand_in
       .canonicalize()
       .map_err(|err| failed(err.to_string()))?;
-   let name =
-      CString::new(path.as_os_str().as_encoded_bytes()).map_err(|err| failed(err.to_string()))?;
-   let handle = library(&name).map_err(failed)?;
+   let handle = library(&path).map_err(failed)?;
    let symbol = |name: &CStr| {
       let symbol = exported(handle, name);
       (!symbol.is_null())

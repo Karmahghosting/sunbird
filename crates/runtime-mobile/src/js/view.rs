@@ -206,6 +206,18 @@ pub fn add_view_hooks<'js>(
    )?;
    let owner = plugin.to_owned();
    ui.set(
+      "holdProps",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, node: i32, patch: Object<'js>| {
+            let props = parse_props(&ctx, &patch, None)?;
+            let handle = patches::held::hold(owner.clone(), node, props);
+            remover(&ctx, move |_| patches::held::release(handle), None)
+         },
+      )?,
+   )?;
+   let owner = plugin.to_owned();
+   ui.set(
       "patchProps",
       Function::new(
          ctx.clone(),
@@ -218,7 +230,7 @@ pub fn add_view_hooks<'js>(
                .get::<_, Option<Vec<String>>>("addOn")?
                .unwrap_or_default();
             let props = parse_props(&ctx, &patch, Some("addOn"))?;
-            let (target, once, timeout) = patch_options(&ctx, options.0)?;
+            let (target, once, sticky, timeout) = patch_options(&ctx, options.0)?;
             let handle = patches::props::add_prop_patch(
                owner.clone(),
                matcher,
@@ -226,6 +238,7 @@ pub fn add_view_hooks<'js>(
                props,
                add_on,
                once,
+               sticky,
                timeout,
             );
             remover(
@@ -242,7 +255,7 @@ pub fn add_view_hooks<'js>(
 fn patch_options<'js>(
    ctx: &Ctx<'js>,
    options: Option<Object<'js>>,
-) -> rquickjs::Result<(PatchTarget, bool, Option<std::time::Duration>)> {
+) -> rquickjs::Result<(PatchTarget, bool, bool, Option<std::time::Duration>)> {
    Ok(match options {
       Some(opts) => {
          let target = match opts.get::<_, Option<String>>("target")?.as_deref() {
@@ -257,13 +270,20 @@ fn patch_options<'js>(
             },
          };
          let once = opts.get::<_, Option<bool>>("once")?.unwrap_or(false);
+         let sticky = opts.get::<_, Option<bool>>("sticky")?.unwrap_or(false);
+         if sticky && target != PatchTarget::Node {
+            return Err(Exception::throw_type(
+               ctx,
+               "patchProps: sticky applies to the matching node only",
+            ));
+         }
          let timeout = opts
             .get::<_, Option<f64>>("timeoutMs")?
             .filter(|ms| *ms > 0.0)
             .map(|ms| std::time::Duration::from_millis(millis(ms)));
-         (target, once, timeout)
+         (target, once, sticky, timeout)
       },
-      None => (PatchTarget::Node, false, None),
+      None => (PatchTarget::Node, false, false, None),
    })
 }
 

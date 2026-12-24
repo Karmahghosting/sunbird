@@ -3,37 +3,131 @@
 //! the chat bar's own through a detour on the bar's render. The same buttons
 //! go in the account row too, for `phoenix.ui.addAccountButton`.
 
-use std::sync::{
-   Mutex,
-   OnceLock,
-   PoisonError,
-   atomic::{
-      AtomicU8,
-      Ordering,
+use std::{
+   ptr,
+   sync::{
+      Mutex,
+      OnceLock,
+      PoisonError,
+      atomic::{
+         AtomicU8,
+         Ordering,
+      },
    },
 };
 
+use phoenix_hook::image::Image;
 use phoenix_sigs::locate::{
    CodePatch,
    apply_all,
-   composer::composer_gift,
+   composer::{
+      composer_gift,
+      dm_rows,
+   },
 };
 
 #[cfg(any(x86_desktop, arm64_desktop))]
 pub mod input;
 
+type RetainFn = unsafe extern "C" fn(*mut u8, usize);
+
+struct InstalledDmRows {
+   orig:       RetainFn,
+   ptr_off:    usize,
+   len_off:    usize,
+   elem_size:  usize,
+   render_off: usize,
+   nitro:      usize,
+   shop:       usize,
+   quests:     usize,
+}
+
 static GIFT: OnceLock<CodePatch> = OnceLock::new();
+static DM_ROWS: OnceLock<InstalledDmRows> = OnceLock::new();
 /// Plugins holding the gift button hidden.
 static HIDERS: Mutex<usize> = Mutex::new(0);
 
-/// Finds the gift button's branch from [`crate::prepare`], while the locator
-/// indexes are built.
-pub fn install(ix: &crate::located::LazyIndex<'_>) {
+/// Finds the gift button's branch and the DM entry-point filter from
+/// [`crate::prepare`], while the locator indexes are built.
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    match crate::located::get("composer::composer_gift", || composer_gift(ix)) {
       Ok(patch) => {
          let _ = GIFT.set(patch);
       },
       Err(err) => log::warn!("composer gift: {err}, the gift button stays"),
+   }
+   install_dm_rows(image, ix);
+}
+
+fn install_dm_rows(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let found = match crate::located::get("composer::dm_rows", || dm_rows(ix)) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("dm rows: {err}, hidden DM rows fall back to display:none");
+         return;
+      },
+   };
+   // SAFETY: runs from `prepare` before Discord's threads, and `retain_detour`
+   // matches `Vec::retain_mut`'s `(vec, env) -> ()` signature.
+   let Some(orig) = (unsafe {
+      crate::hook::<RetainFn>(
+         image,
+         found.retain,
+         retain_detour as *const () as usize,
+         "dm rows: retain hook failed",
+      )
+   }) else {
+      return;
+   };
+   let _ = DM_ROWS.set(InstalledDmRows {
+      orig,
+      ptr_off:    found.ptr_off,
+      len_off:    found.len_off,
+      elem_size:  found.elem_size,
+      render_off: found.render_off,
+      nitro:      found.nitro,
+      shop:       found.shop,
+      quests:     found.quests,
+   });
+}
+
+/// Drops hidden Nitro, Shop and Quests rows from `Vec<AreaRowDescriptor>`.
+///
+/// Removing them before Discord builds `dm-top-item` wrappers keeps the
+/// accessibility tree and keyboard navigation free of empty placeholder items.
+unsafe extern "C" fn retain_detour(vec: *mut u8, env: usize) {
+   let state = DM_ROWS
+      .get()
+      .expect("dm rows detour only runs after DM_ROWS is set");
+   // SAFETY: forwards Discord's own `Vec::retain_mut` arguments.
+   unsafe { (state.orig)(vec, env) };
+   let bits = HIDDEN_ROWS.load(Ordering::Acquire);
+   if bits == 0 || vec.is_null() {
+      return;
+   }
+   // SAFETY: `vec` is a live `Vec<AreaRowDescriptor>` whose elements are
+   // trivially copyable (`elem_size` bytes, no Drop glue).
+   unsafe {
+      let data = vec.add(state.ptr_off).cast::<*mut u8>().read_unaligned();
+      let len = vec.add(state.len_off).cast::<usize>().read_unaligned();
+      if data.is_null() || len == 0 {
+         return;
+      }
+      let mut write = 0;
+      for read in 0..len {
+         let src = data.add(read * state.elem_size);
+         let render = src.add(state.render_off).cast::<usize>().read_unaligned();
+         let hidden = (bits & Row::Nitro.bit() != 0 && render == state.nitro)
+            || (bits & Row::Shop.bit() != 0 && render == state.shop)
+            || (bits & Row::Quests.bit() != 0 && render == state.quests);
+         if !hidden {
+            if write != read {
+               ptr::copy(src, data.add(write * state.elem_size), state.elem_size);
+            }
+            write += 1;
+         }
+      }
+      vec.add(state.len_off).cast::<usize>().write_unaligned(write);
    }
 }
 
@@ -155,7 +249,6 @@ pub mod buttons {
       gpui::{
          BtnSize,
          BtnVariant,
-         ElementIdBuf,
          RawAnyElement,
          RawDiv,
          RcFnVtbl,
@@ -706,6 +799,8 @@ pub mod buttons {
          crate::user_panel::join(out);
       } else if in_panel && id == ACCOUNT_ANCHOR {
          let _ = panic::catch_unwind(AssertUnwindSafe(|| join_account(out)));
+      } else {
+         crate::user_panel::clear_under(id, out);
       }
       out
    }
@@ -797,7 +892,8 @@ pub mod buttons {
    fn push_cell(mut row: RawDiv, cell: RawDiv, button: &Button, prefix: &str) -> RawDiv {
       match CLICKABLE.get() {
          Some(found) => {
-            push_any(&mut row, &mut tooltipped(cell, button, found, prefix));
+            let id = format!("{prefix}-{}", button.id);
+            push_any(&mut row, &mut tooltipped(cell, &id, &button.label, found));
             row
          },
          None => push_div(row, cell),
@@ -816,18 +912,6 @@ pub mod buttons {
          .and_then(callable)
          .and_then(|found| {
             let div = gpui::layout().map(|layout| layout.div.size);
-            let id_fits = match found.id {
-               IdArg::Str => true,
-               IdArg::Element(id) => {
-                  id.name + size_of::<gpui::SharedString>() <= size_of::<ElementIdBuf>()
-               },
-            };
-            if !id_fits {
-               return Err(format!(
-                  "Clickable takes an ElementId laid out as {:x?}",
-                  found.id
-               ));
-            }
             if found.size > CLICKABLE_CAP
                || found.inner + found.inner_size > found.size
                || div != Some(found.inner_size)
@@ -864,28 +948,34 @@ pub mod buttons {
       })
    }
 
-   /// `cell` inside a Mana `Clickable` labeled `button.label`, which shows the
-   /// label as its tooltip above the button.
+   /// `cell` inside a Mana `Clickable` with element id `id`, which shows
+   /// `label` as its tooltip above it.
    fn tooltipped(
       cell: RawDiv,
-      button: &Button,
+      id: &str,
+      label: &str,
       found: &clickable::Clickable,
-      prefix: &str,
    ) -> RawAnyElement {
       type NewFn =
          unsafe extern "C" fn(*mut u8, *const u8, usize, *mut gpui::SharedString) -> *mut u8;
+      #[repr(C)]
+      struct NamedInteger {
+         name: *const u8,
+         len:  usize,
+         key:  u64,
+      }
       type NewByIdFn =
-         unsafe extern "C" fn(*mut u8, *mut ElementIdBuf, *mut gpui::SharedString) -> *mut u8;
+         unsafe extern "C" fn(*mut u8, *const NamedInteger, *mut gpui::SharedString) -> *mut u8;
       type IntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut u8) -> *mut RawAnyElement;
       let mut inner = std::mem::MaybeUninit::<RawAnyElement>::uninit();
       write_any(cell, inner.as_mut_ptr());
-      let id = gpui::intern_str(&format!("{prefix}-{}", button.id));
-      let mut label = gpui::SharedString::from_str(&button.label);
+      let id = gpui::intern_str(id);
+      let mut label = gpui::SharedString::from_str(label);
       let mut built = gpui::Scratch::<CLICKABLE_CAP>::zeroed();
       let mut out = std::mem::MaybeUninit::<RawAnyElement>::uninit();
       // SAFETY: `found` was located and checked at install: `new` builds a
       // `found.size`-byte `Clickable`, which `built` holds, taking the label
-      // and an id of the kind `found.id` names, which fits `ElementIdBuf`;
+      // and the string or string/key pair `found.id` describes; the name is interned;
       // its `Div`, as large as ours, sits in it at `found.inner`, the
       // placement byte at `found.tooltip`; and `into_any` consumes it.
       unsafe {
@@ -896,13 +986,10 @@ pub mod buttons {
                let new = std::mem::transmute::<usize, NewFn>(found.new);
                new(built.as_mut_ptr(), id.as_ptr(), id.len(), &raw mut label);
             },
-            IdArg::Element(layout) => {
+            IdArg::NamedInteger => {
                let new = std::mem::transmute::<usize, NewByIdFn>(found.new);
-               let mut element = ElementIdBuf::zeroed();
-               element.put(layout.tag_at, layout.tag);
-               element.put(layout.key, 0u64);
-               element.put(layout.name, gpui::SharedString::from_static(id));
-               new(built.as_mut_ptr(), &raw mut element, &raw mut label);
+               let element = NamedInteger { name: id.as_ptr(), len: id.len(), key: 0 };
+               new(built.as_mut_ptr(), &raw const element, &raw mut label);
             },
          }
          // The inner `Div` need not sit aligned, so it moves out and back.
@@ -921,7 +1008,19 @@ pub mod buttons {
    pub fn element(button: &Button) -> Option<RawAnyElement> {
       let cell = icon_button(button, 0.0, false)?;
       match CLICKABLE.get() {
-         Some(found) => Some(tooltipped(cell, button, found, "sunbird-gif")),
+         Some(found) => {
+            let id = format!("sunbird-gif-{}", button.id);
+            Some(tooltipped(cell, &id, &button.label, found))
+         },
+         None => gpui::div_any(cell),
+      }
+   }
+
+   /// `cell` with `label` as its tooltip above it where Mana's `Clickable`
+   /// was found, `id` naming the tooltip's element.
+   pub fn with_tooltip(cell: RawDiv, id: &str, label: &str) -> Option<RawAnyElement> {
+      match CLICKABLE.get() {
+         Some(found) => Some(tooltipped(cell, id, label, found)),
          None => gpui::div_any(cell),
       }
    }
@@ -1027,7 +1126,7 @@ pub mod buttons {
             // closes through Discord's own Ctrl+G, as `gif_menu` does.
             #[cfg(any(x86_desktop, target_os = "macos"))]
             if crate::gif_picker::holds(id) {
-               crate::gpui_shortcuts::press_after_input(b"g");
+               crate::gpui_shortcuts::press_after_input(&[b"g"]);
             }
             // SAFETY: this listener still holds its own live hitbox and window.
             let anchor = if composer {

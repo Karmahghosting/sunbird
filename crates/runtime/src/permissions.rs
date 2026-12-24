@@ -31,7 +31,8 @@ use crate::banner;
 pub enum PermissionError {
    #[error(
       "@permissions: {0} is not one of gateway, rewrite, gateway-send, discord, discord-read, \
-       discord-write, http, messages, hooks, native"
+       discord-write, http, soundboard-save, soundboard-preview, database, files, messages, \
+       global-shortcuts, hooks, native"
    )]
    Unknown(String),
 }
@@ -57,9 +58,16 @@ pub enum Permission {
    SoundboardSave,
    /// Previewing one public Discord soundboard clip on the local audio output.
    SoundboardPreview,
+   /// A private SQLite database managed by the host.
+   Database,
+   /// Create files in a new export folder, without read access.
+   Files,
    /// Reading and rewriting message and composer text.
    Messages,
-   /// Host modules and the raw view tree. Implies the rest but `Native`.
+   /// Shortcuts pressed in any app, and recording one, which takes the next key
+   /// pressed anywhere.
+   GlobalShortcuts,
+   /// Host modules and the raw view tree.
    Hooks,
    /// `phoenix.native` and the plugin's own native library, which reaches
    /// anything. Granted only once the user accepts it (`crate::native`).
@@ -78,7 +86,10 @@ impl Permission {
          Self::Http => "Web requests",
          Self::SoundboardSave => "Save soundboard clips",
          Self::SoundboardPreview => "Preview soundboard clips",
+         Self::Database => "Plugin database",
+         Self::Files => "Save files",
          Self::Messages => "Messages",
+         Self::GlobalShortcuts => "Global shortcuts",
          Self::Hooks => "Hooks",
          Self::Native => "Native code",
       }
@@ -95,7 +106,10 @@ impl Permission {
          Self::Http => "any host",
          Self::SoundboardSave => "public Discord soundboard clips with the Save dialog",
          Self::SoundboardPreview => "public Discord soundboard clips on the local audio output",
+         Self::Database => "read and write its own SQLite database",
+         Self::Files => "write new files in Sunbird's exports folder",
          Self::Messages => "read and rewrite",
+         Self::GlobalShortcuts => "keys pressed in any app",
          Self::Hooks => "full access",
          Self::Native => "runs its own code, unchecked",
       }
@@ -113,7 +127,10 @@ impl fmt::Display for Permission {
          Self::Http => "http",
          Self::SoundboardSave => "soundboard-save",
          Self::SoundboardPreview => "soundboard-preview",
+         Self::Database => "database",
+         Self::Files => "files",
          Self::Messages => "messages",
+         Self::GlobalShortcuts => "global-shortcuts",
          Self::Hooks => "hooks",
          Self::Native => "native",
       })
@@ -133,7 +150,10 @@ impl FromStr for Permission {
          "http" => Ok(Self::Http),
          "soundboard-save" => Ok(Self::SoundboardSave),
          "soundboard-preview" => Ok(Self::SoundboardPreview),
+         "database" => Ok(Self::Database),
+         "files" => Ok(Self::Files),
          "messages" => Ok(Self::Messages),
+         "global-shortcuts" => Ok(Self::GlobalShortcuts),
          "hooks" => Ok(Self::Hooks),
          "native" => Ok(Self::Native),
          _ => Err(PermissionError::Unknown(name.to_owned())),
@@ -473,7 +493,13 @@ impl Permissions {
          Self::Console => true,
          Self::Declared(declared) => {
             declared.contains(&permission)
-               || (permission != Permission::Native && declared.contains(&Permission::Hooks))
+               || (!matches!(
+                  permission,
+                  Permission::Native
+                     | Permission::GlobalShortcuts
+                     | Permission::Files
+                     | Permission::Database
+               ) && declared.contains(&Permission::Hooks))
          },
       }
    }
@@ -632,14 +658,19 @@ mod tests {
    }
 
    #[test]
-   fn hooks_do_not_imply_native_code() {
+   fn hooks_do_not_imply_separate_grants() {
       let hooks = Permissions::Declared(BTreeSet::from([Permission::Hooks]));
       assert!(hooks.allows(Permission::Http));
-      assert!(!hooks.allows(Permission::Native));
-      assert_eq!(
-         hooks.widened(&"// @permissions hooks native".parse().unwrap()),
-         [Permission::Native]
-      );
+      for grant in [
+         Permission::Files,
+         Permission::Database,
+         Permission::GlobalShortcuts,
+         Permission::Native,
+      ] {
+         assert!(!hooks.allows(grant));
+         let updated = format!("// @permissions hooks {grant}").parse().unwrap();
+         assert_eq!(hooks.widened(&updated), [grant]);
+      }
    }
 
    #[test]

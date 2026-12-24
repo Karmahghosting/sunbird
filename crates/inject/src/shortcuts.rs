@@ -190,12 +190,10 @@ fn create(
    target: &Path,
    args: &str,
    description: &str,
-   icon: &Path,
 ) -> misstep::Result<()> {
    let (link, file) = new_link()?;
    let shell = link.vtable::<ShellLink>();
-   let (target, args, description, icon) =
-      (wide(target), wide(args), wide(description), wide(icon));
+   let (target, args, description) = (wide(target), wide(args), wide(description));
    // SAFETY: a live `IShellLinkW` and NUL-terminated strings.
    unsafe {
       check((shell.set_path)(link.0, target.as_ptr()), "SetPath")?;
@@ -203,10 +201,6 @@ fn create(
       check(
          (shell.set_description)(link.0, description.as_ptr()),
          "SetDescription",
-      )?;
-      check(
-         (shell.set_icon)(link.0, icon.as_ptr(), 0),
-         "SetIconLocation",
       )?;
    }
    let shortcut = wide(shortcut);
@@ -247,7 +241,13 @@ pub fn sync(app: &Path, launcher: &Path, remove: bool) -> misstep::Result<()> {
    init_com()?;
    for (lnk, args, description) in &links {
       if !lnk.exists() {
-         create(lnk, launcher, args, description, &icon)?;
+         create(lnk, launcher, args, description)?;
+      } else if let Ok(link) = Shortcut::load(lnk)
+         && same_path(&link.target, launcher)
+         && (same_path(&link.icon, &icon) || !link.icon.as_os_str().is_empty() && !link.icon.exists())
+      {
+         link.set_icon(launcher)?;
+         link.save()?;
       }
    }
    Ok(())

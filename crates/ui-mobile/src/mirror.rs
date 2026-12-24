@@ -39,9 +39,11 @@ pub struct Mirror {
    kids:         HashMap<i32, Vec<i32>>,
    parent:       HashMap<i32, i32>,
    ids:          HashMap<i32, String>,
-   /// Debug-only node kind & prop snapshots, populated only when `capture` is
-   /// enabled (e.g. when the remote debug shell is active or in unit tests).
    kinds:        HashMap<i32, ViewKind>,
+   /// Each image's URI, which tells whose avatar it shows.
+   uris:         HashMap<i32, String>,
+   /// Every prop of each node, kept only when `capture` is on (the debug
+   /// shell, or tests).
    props:        HashMap<i32, Props>,
    sheets:       HashSet<i32>,
    navigators:   Vec<i32>,
@@ -59,8 +61,8 @@ pub type Created<'ops> = HashMap<i32, (&'ops ViewKind, &'ops Props)>;
 
 impl Mirror {
    /// Applies `ops` and returns the nodes they created, plus the nodes they
-   /// deleted. When `capture` is true, also keeps each node's `ViewKind` and
-   /// full `Props` for live tree inspection.
+   /// deleted. When `capture` is true, also keeps each node's full `Props`
+   /// for live tree inspection.
    pub fn apply<'ops>(&mut self, ops: &'ops [Op], capture: bool) -> (Created<'ops>, Vec<i32>) {
       let mut created = HashMap::new();
       let mut deleted = Vec::new();
@@ -101,8 +103,13 @@ impl Mirror {
    }
 
    fn create(&mut self, id: i32, kind: &ViewKind, props: &Props, capture: bool) {
+      self.kinds.insert(id, kind.clone());
+      if *kind == ViewKind::Image
+         && let Some(Value::Str(uri)) = get_prop(props, Prop::URI)
+      {
+         self.uris.insert(id, uri.clone());
+      }
       if capture {
-         self.kinds.insert(id, kind.clone());
          self.props.insert(id, props.clone());
       }
       let is_list = get_prop(props, FIRST).is_some();
@@ -144,6 +151,17 @@ impl Mirror {
       if let Some(Value::I32(first)) = get_prop(props, FIRST) {
          self.firsts.insert(id, *first);
       }
+      if self.kinds.get(&id) == Some(&ViewKind::Image) {
+         match get_prop(props, Prop::URI) {
+            Some(Value::Str(uri)) => {
+               self.uris.insert(id, uri.clone());
+            },
+            Some(_) => {
+               self.uris.remove(&id);
+            },
+            None => {},
+         }
+      }
       match get_prop(props, Prop::ACCESSIBILITY_ID) {
          Some(Value::Str(aid)) => self.name(id, aid),
          Some(Value::Null) => {
@@ -177,6 +195,7 @@ impl Mirror {
       self.parent.remove(&id);
       self.ids.remove(&id);
       self.kinds.remove(&id);
+      self.uris.remove(&id);
       self.props.remove(&id);
       self.sheets.remove(&id);
       self.navigators.retain(|nav| *nav != id);
@@ -252,6 +271,12 @@ impl Mirror {
       self.kinds.get(&id)
    }
 
+   /// The URI image `id` shows.
+   #[must_use]
+   pub fn uri(&self, id: i32) -> Option<&str> {
+      self.uris.get(&id).map(String::as_str)
+   }
+
    #[must_use]
    pub fn props(&self, id: i32) -> Option<&Props> {
       self.props.get(&id)
@@ -304,8 +329,19 @@ impl Mirror {
    /// passes `test`.
    #[must_use]
    pub fn find_down(&self, id: i32, test: &impl Fn(&str) -> bool, depth: usize) -> Option<i32> {
-      if self.accessibility_id(id).is_some_and(test) {
-         return Some(id);
+      self.search(id, depth, &|node| {
+         self
+            .accessibility_id(node)
+            .is_some_and(test)
+            .then_some(node)
+      })
+   }
+
+   /// The first answer `find` gives at or under `id`, depth first, at most
+   /// `depth` levels down.
+   pub fn search<T>(&self, id: i32, depth: usize, find: &impl Fn(i32) -> Option<T>) -> Option<T> {
+      if let Some(found) = find(id) {
+         return Some(found);
       }
       if depth == 0 {
          return None;
@@ -313,7 +349,7 @@ impl Mirror {
       self
          .kids(id)
          .iter()
-         .find_map(|kid| self.find_down(*kid, test, depth - 1))
+         .find_map(|kid| self.search(*kid, depth - 1, find))
    }
 
    /// The outermost live `Navigator` (not inside a sheet) that currently holds
@@ -495,6 +531,49 @@ mod tests {
       mirror.apply(&[Op::Delete { ids: vec![2] }], true);
       assert!(!mirror.exists(2));
       assert_eq!(mirror.composer(), None);
+   }
+
+   #[test]
+   fn keeps_image_uris_without_capture() {
+      let mut mirror = Mirror::default();
+      let image = |uri: &str| vec![(Prop::URI, Value::Str(uri.to_owned()))];
+      mirror.apply(
+         &[
+            Op::Create {
+               id:    1,
+               kind:  ViewKind::View,
+               props: image("view"),
+            },
+            Op::Create {
+               id:    2,
+               kind:  ViewKind::Image,
+               props: image("a"),
+            },
+            Op::Children {
+               id:  1,
+               ids: vec![2],
+            },
+         ],
+         false,
+      );
+      assert_eq!(mirror.uri(1), None);
+      assert_eq!(mirror.uri(2), Some("a"));
+      assert_eq!(mirror.props(2), None);
+      mirror.apply(
+         &[Op::Update {
+            id:    2,
+            props: image("b"),
+         }],
+         false,
+      );
+      assert_eq!(
+         mirror
+            .search(1, 1, &|node| mirror.uri(node).map(str::to_owned))
+            .as_deref(),
+         Some("b")
+      );
+      mirror.apply(&[Op::Delete { ids: vec![2] }], false);
+      assert_eq!(mirror.uri(2), None);
    }
 
    #[test]

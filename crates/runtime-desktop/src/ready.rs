@@ -3,8 +3,8 @@
 //! reads it from the gateway frame, as Android does from the host's `@ws`
 //! events.
 //!
-//! The frame's text accessor answers with the rewritten JSON from then on,
-//! since Phoenix reads the text through it again after the parse (to hydrate
+//! The frame's text accessors answer with the rewritten JSON from then on,
+//! since Phoenix reads the text through them again after the parse (to hydrate
 //! guilds from the spans the parse recorded in it, and to check that the parse
 //! read that same text), and a rewrite only some of those reads see sends the
 //! gateway into a reconnect loop.
@@ -14,6 +14,10 @@
 
 use std::{
    cell::Cell,
+   hash::{
+      DefaultHasher,
+      Hasher,
+   },
    sync::{
       Mutex,
       OnceLock,
@@ -29,8 +33,8 @@ use phoenix_sigs::locate::ready;
 type HandlerFn = unsafe extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8;
 /// `serde_json::from_slice::<ReadySupplemental>`, `fn(out, ptr, len) -> out`.
 type SupplementalFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
-/// The gateway frame's text accessor, `fn(&Arc<Frame>) -> &str`, a Rust-ABI
-/// method returning its pointer pair in registers on Win64 and System V alike.
+/// Both text accessors borrow one frame and return a Rust string slice
+/// in registers on Win64 and System V alike.
 type SourceFn = unsafe fn(*const u8) -> (*const u8, usize);
 
 /// Largest READY rewritten. Above it Phoenix streams READY in entries, which
@@ -39,12 +43,11 @@ const TEXT_MAX: usize = 2 * 1024 * 1024;
 /// How many rewritten READYs stay alive, so a hydration of the previous one
 /// still reading its JSON never reads freed memory.
 const KEPT: usize = 2;
-/// Bytes of each end of a READY's original text kept to recognize its frame.
-const ENDS: usize = 64;
 
 static HANDLER: OnceLock<HandlerFn> = OnceLock::new();
 static SUPPLEMENTAL: OnceLock<SupplementalFn> = OnceLock::new();
 static SOURCE: OnceLock<SourceFn> = OnceLock::new();
+static DISPATCH: OnceLock<SourceFn> = OnceLock::new();
 /// The last rewritten READYs, newest last.
 static REWRITTEN: Mutex<Vec<Rewrite>> = Mutex::new(Vec::new());
 /// The last READY text plugin hooks saw, so the handler's later reads of the
@@ -57,25 +60,21 @@ thread_local! {
    static IN_HANDLER: Cell<bool> = const { Cell::new(false) };
 }
 
-/// A frame's original text, by address, length and ends.
-#[derive(PartialEq, Eq)]
+/// A reused buffer can keep its length and both ends while changing a
+/// field in the middle. Fingerprint the whole slice without retaining it.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Text {
-   at:   (usize, usize),
-   /// The text's ends, so a later frame that reuses its buffer at the same
-   /// length is not taken for it.
-   ends: Vec<u8>,
+   at:          (usize, usize),
+   fingerprint: u64,
 }
 
 impl Text {
    fn of(text: &[u8]) -> Self {
-      let ends = if text.len() <= 2 * ENDS {
-         text.to_vec()
-      } else {
-         [&text[..ENDS], &text[text.len() - ENDS..]].concat()
-      };
+      let mut hasher = DefaultHasher::new();
+      hasher.write(text);
       Self {
-         at: (text.as_ptr() as usize, text.len()),
-         ends,
+         at:          (text.as_ptr() as usize, text.len()),
+         fingerprint: hasher.finish(),
       }
    }
 }
@@ -94,7 +93,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let found = crate::located::get("ready::ready_source", || {
       let handler = gateway::original_handler("READY").ok_or("no READY handler")?;
       let parse = ready::ready_parse(ix, handler)?;
-      ready::ready_source(ix, ready::ready_text(ix, &parse)?)
+      ready::ready_source(ix, &parse)
    });
    let source = match found {
       Ok(source) => source,
@@ -103,6 +102,23 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
+   // Install the later read first. Until the poll is hooked there are no
+   // replacements to return, even if a subsequent install fails.
+   if let Some(dispatch) = source.dispatch {
+      // SAFETY: before Discord starts, both accessors take one reference
+      // and return a Rust string slice in the same registers.
+      let Some(original) = (unsafe {
+         crate::hook::<SourceFn>(
+            image,
+            dispatch,
+            dispatch_text as *const () as usize,
+            "ready",
+         )
+      }) else {
+         return;
+      };
+      let _ = DISPATCH.set(original);
+   }
    // SAFETY: runs before Discord's threads, and the detour has the accessor's
    // Rust ABI.
    let Some(original) = (unsafe {
@@ -166,7 +182,7 @@ fn rewrite(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
       if seen.as_ref() == Some(&text) {
          return None;
       }
-      *seen = Some(Text::of(bytes));
+      *seen = Some(text);
    }
    let original = std::str::from_utf8(bytes).ok()?;
    if len > TEXT_MAX {
@@ -206,6 +222,43 @@ unsafe fn source_text(frame: *const u8) -> (*const u8, usize) {
    swapped(ptr, len)
       .or_else(|| IN_HANDLER.get().then(|| rewrite(ptr, len)).flatten())
       .unwrap_or((ptr, len))
+}
+
+/// Dispatch can read other events too. Only substitute an existing READY
+/// replacement, never start a plugin callback from here.
+unsafe fn dispatch_text(frame: *const u8) -> (*const u8, usize) {
+   let original = *DISPATCH.wait();
+   // SAFETY: the trampoline receives the same live frame as the accessor.
+   let (ptr, len) = unsafe { original(frame) };
+   swapped(ptr, len).unwrap_or((ptr, len))
+}
+
+#[test]
+fn dispatch_reuses_only_the_frame_that_was_rewritten() {
+   const LEN: usize = 135;
+   fn original(frame: *const u8) -> (*const u8, usize) {
+      (frame, LEN)
+   }
+
+   SOURCE.set(original).unwrap();
+   DISPATCH.set(original).unwrap();
+   let mut frame = [b' '; LEN];
+   frame[64..71].copy_from_slice(br#"{"v":1}"#);
+   let json = String::from(r#"{"v":22}"#);
+   let replacement = (json.as_ptr(), json.len());
+   REWRITTEN.lock().unwrap().push(Rewrite {
+      from: Text::of(&frame),
+      json,
+   });
+   // SAFETY: both mock accessors borrow this live LEN-byte array.
+   unsafe {
+      assert_eq!(source_text(frame.as_ptr()), replacement);
+      assert_eq!(dispatch_text(frame.as_ptr()), replacement);
+      frame[69] = b'3';
+      assert_eq!(source_text(frame.as_ptr()), (frame.as_ptr(), frame.len()));
+      assert_eq!(dispatch_text(frame.as_ptr()), (frame.as_ptr(), frame.len()));
+   }
+   REWRITTEN.lock().unwrap().clear();
 }
 
 /// Hooks `READY_SUPPLEMENTAL`'s parse, which the session runs on the gateway

@@ -48,8 +48,11 @@ const MARGIN: f32 = 16.0;
 const FALLBACK_TICK: Duration = Duration::from_millis(250);
 
 /// A banner picture's side, and a square one's corner radius.
-const PICTURE: f32 = 40.0;
-const PICTURE_RADIUS: f32 = 10.0;
+const PICTURE: f32 = 32.0;
+const PICTURE_RADIUS: f32 = 8.0;
+/// Measured off Discord's own toast (the settings' unsaved changes bar).
+const RADIUS: f32 = 10.0;
+const PADDING: f32 = 12.0;
 
 const POSITION_ABSOLUTE: u8 = 1;
 /// `CursorStyle::PointingHand`, GPUI's sixth cursor.
@@ -352,13 +355,20 @@ unsafe fn close_press(
    });
 }
 
-/// Ends `header` with a plain `×` that closes banner `id`, light enough to keep
-/// the header as tall as its text.
-fn push_close(header: RawDiv, id: u64) -> Option<RawDiv> {
-   let muted = crate::mana_theme::color_to_argb(crate::mana_theme::sunbird_palette().text_muted);
-   let mut cross = text("\u{d7}", muted, 20.0)?;
+fn push_close(header: RawDiv, id: u64, muted: phoenix_themes::Color) -> Option<RawDiv> {
+   let mut cross = match gpui::svg_any(
+      "icons/XSmall.svg",
+      gpui_px(16.0),
+      crate::mana_theme::color_to_hsla(muted, None),
+   ) {
+      Some(mut glyph) => {
+         let mut cross = gpui::raw_div()?;
+         gpui::push_any(&mut cross, &mut glyph).then_some(cross)?
+      },
+      None => text("\u{d7}", crate::mana_theme::color_to_argb(muted), 20.0)?,
+   };
    gpui::style_div(&mut cross, |s| {
-      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(4.0));
+      s.pad_xy(2.0, 2.0);
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
    });
    crate::modal::listen_mouse_down(&mut cross, id as *mut u8, &CLOSE_VTBL)
@@ -375,22 +385,25 @@ fn waiting_pill(waiting: usize) -> Option<RawDiv> {
       12.0,
    )?;
    gpui::style_div(&mut pill, |s| {
-      s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(2.0));
-      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(8.0));
-      s.lengths(&s.at.corner_radii, gpui_px(10.0));
-      s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(s.at.border_color, crate::mana_theme::color_to_hsla(pal.border, None));
-      s.solid_background(surface());
+      s.pad_xy(8.0, 2.0);
+      style_toast(s, &pal);
    });
-   // An empty first child pushes the pill to the right.
-   let row = gpui::push_div(gpui::h_row(0.0, true)?, gpui::raw_div()?);
-   Some(gpui::push_div(row, pill))
+   right_aligned(pill)
 }
 
-/// Banners sit on the theme's darkest base, as Discord's own popouts do,
-/// rather than its raised surface, which reads as gray against dark themes.
-fn surface() -> [f32; 4] {
-   crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().bg_code, Some(0.98))
+fn right_aligned(child: RawDiv) -> Option<RawDiv> {
+   let row = gpui::push_div(gpui::h_row(0.0, true)?, gpui::raw_div()?);
+   Some(gpui::push_div(row, child))
+}
+
+fn style_toast(s: &gpui::Style, pal: &crate::mana_theme::SunbirdPalette) {
+   s.lengths(&s.at.corner_radii, gpui_px(RADIUS));
+   s.lengths(&s.at.border_widths, gpui_px(1.0));
+   s.hsla(
+      s.at.border_color,
+      crate::mana_theme::color_to_hsla(pal.border, None),
+   );
+   s.solid_background(crate::mana_theme::color_to_hsla(pal.bg_toast, None));
 }
 
 fn text(text: &str, argb: u32, font_px: f32) -> Option<RawDiv> {
@@ -446,36 +459,28 @@ fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<Ra
    } else {
       heading = gpui::push_div(heading, words);
    }
-   heading = push_close(heading, id)?;
+   heading = push_close(heading, id, pal.text_muted)?;
 
-   let mut card = gpui::v_stack(12.0)?;
+   let mut card = gpui::v_stack(10.0)?;
    gpui::style_div(&mut card, |s| {
-      s.lengths(&s.at.padding, gpui_px(16.0));
-      s.lengths(&s.at.corner_radii, gpui_px(8.0));
-      s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(
-         s.at.border_color,
-         crate::mana_theme::color_to_hsla(pal.border, Some(0.5)),
-      );
-      s.solid_background(surface());
+      s.lengths(&s.at.padding, gpui_px(PADDING));
+      style_toast(s, &pal);
    });
    card = gpui::push_div(card, heading);
-   if notice.pressable
-      && let Some(open) = gpui::build_raw_button(
-         &format!("sunbird-notice-{slot}-open"),
-         "Open",
-         BtnVariant::Primary,
-         BtnSize::Small,
-         &raw const BUTTON_VTBL,
-         id,
-      )
-   {
-      // An empty first child pushes the button to the right.
-      let row = gpui::push_div(gpui::h_row(0.0, true)?, gpui::raw_div()?);
-      card = gpui::push_div(card, gpui::push_raw_button(row, open));
-   }
-   if !notice.actions.is_empty() {
+   if notice.pressable || !notice.actions.is_empty() {
       let mut buttons = gpui::h_row(8.0, false)?;
+      if notice.pressable
+         && let Some(open) = gpui::build_raw_button(
+            &format!("sunbird-notice-{slot}-open"),
+            "Open",
+            BtnVariant::Primary,
+            BtnSize::Small,
+            &raw const BUTTON_VTBL,
+            id,
+         )
+      {
+         buttons = gpui::push_raw_button(buttons, open);
+      }
       for (index, action) in notice.actions.iter().enumerate().take(1 << ACTION_BITS) {
          let variant = if action.primary {
             BtnVariant::Primary
@@ -493,20 +498,25 @@ fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<Ra
             buttons = gpui::push_raw_button(buttons, button);
          }
       }
-      // An empty first child pushes the buttons to the right.
-      let row = gpui::push_div(gpui::h_row(0.0, true)?, gpui::raw_div()?);
-      card = gpui::push_div(card, gpui::push_div(row, buttons));
+      card = gpui::push_div(card, right_aligned(buttons)?);
    }
    // What is left of a timed banner, shrinking toward its close.
    if let Some(left) = left {
+      // GPUI clips no children, so the bar keeps clear of the rounded corners.
+      let mut track = gpui::raw_div()?;
+      gpui::style_div(&mut track, |s| {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.lengths(&[s.at.inset[1], s.at.inset[3]], gpui_px(RADIUS));
+         s.length(s.at.inset[2], gpui_px(0.0));
+      });
       let mut bar = gpui::raw_div()?;
       gpui::style_div(&mut bar, |s| {
          s.length(s.at.size[0], gpui::fraction(left));
-         s.length(s.at.size[1], gpui_px(3.0));
-         s.lengths(&s.at.corner_radii, gpui_px(2.0));
+         s.length(s.at.size[1], gpui_px(2.0));
+         s.lengths(&s.at.corner_radii, gpui_px(1.0));
          s.solid_background(accent_hsla);
       });
-      card = gpui::push_div(card, bar);
+      card = gpui::push_div(card, gpui::push_div(track, bar));
    }
    Some(card)
 }
@@ -555,7 +565,10 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    if up.is_empty() {
       return None;
    }
-   let width = if up.iter().any(|(_, notice, _)| notice.actions.len() > 2) {
+   let width = if up
+      .iter()
+      .any(|(_, n, _)| n.actions.len() + usize::from(n.pressable) > 2)
+   {
       WIDE
    } else {
       WIDTH

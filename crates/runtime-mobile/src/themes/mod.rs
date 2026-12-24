@@ -19,6 +19,10 @@ use std::{
       Mutex,
       OnceLock,
       PoisonError,
+      atomic::{
+         AtomicU16,
+         Ordering,
+      },
    },
    time::Instant,
 };
@@ -34,6 +38,7 @@ use phoenix_themes::{
       Painted,
       Rgba,
       from_rgba,
+      radii,
    },
 };
 use phoenix_wire::{
@@ -58,6 +63,21 @@ static TABLES: OnceLock<Result<Tables, Off>> = OnceLock::new();
 /// What the theme showing painted.
 static PAINTED: Mutex<Option<Painted>> = Mutex::new(None);
 
+/// Publish both modes together. A UI batch only reads the current scale.
+static RADIUS: AtomicU16 = AtomicU16::new(u16::from_ne_bytes([100; 2]));
+
+fn current(scales: [u8; 2]) -> u16 {
+   u16::from(scales[usize::from(live::base() == Some(Base::Light))])
+}
+
+pub fn radius() -> u16 {
+   current(RADIUS.load(Ordering::Relaxed).to_ne_bytes())
+}
+
+fn set_radius(spec: Option<&ThemeSpec>, saved: Option<u16>) {
+   RADIUS.store(u16::from_ne_bytes(radii(spec, saved)), Ordering::Relaxed);
+}
+
 pub fn themes_dir(home: &Path) -> PathBuf {
    home.join("themes")
 }
@@ -70,16 +90,19 @@ fn config_path(home: &Path) -> PathBuf {
 /// Phoenix at them. Runs once, before the guest's first render where it can:
 /// from the loader's constructor on Android, and ahead of the bridge on iOS.
 pub fn start(image: &'static Image<'static>, home: &Path) {
+   crate::icons::load(home);
    let began = Instant::now();
    let found = Tables::find(image);
    let located = began.elapsed();
    let result = found.and_then(|tables| {
-      let spec = load_active_spec(&themes_dir(home), &load_config(&config_path(home)));
+      let config = load_config(&config_path(home));
+      let spec = load_active_spec(&themes_dir(home), &config);
       let painted = tables.map.paint(spec.as_slice());
       // SAFETY: the pointer words still hold the const tables, so nothing
       // reads the buffers yet.
       unsafe { tables.write(&painted.tables) };
       tables.swap(image)?;
+      set_radius(spec.as_ref(), looks::saved_radius(&config));
       *PAINTED.lock().unwrap_or_else(PoisonError::into_inner) = Some(painted);
       Ok(tables)
    });
@@ -104,10 +127,11 @@ fn ready() -> Result<&'static Tables, Off> {
    }
 }
 
-/// Paints `layers` over stock and shows them, live where Phoenix redraws.
-pub fn show(layers: &[ThemeSpec]) -> Result<(), Off> {
+/// Paints the theme over stock and shows it, live where Phoenix redraws.
+fn show(spec: Option<&ThemeSpec>, saved: Option<u16>) -> Result<(), Off> {
    let tables = ready()?;
-   let painted = tables.map.paint(layers);
+   let painted = tables.map.paint(spec.map_or(&[], std::slice::from_ref));
+   set_radius(spec, saved);
    let shown = painted.tables.clone();
    *PAINTED.lock().unwrap_or_else(PoisonError::into_inner) = Some(painted);
    live::show(shown);
@@ -245,9 +269,23 @@ fn luminance(argb: u32) -> f64 {
    0.0722f64.mul_add(blue, 0.7152f64.mul_add(green, 0.2126 * red)) / 255.0
 }
 
+/// The ARGB color the theme showing painted into slot `name`, if any.
+pub fn painted(name: &str) -> Option<u32> {
+   let tables = ready().ok()?;
+   let base = live::base()?;
+   let slot = tables.map.slot_of(name)?;
+   let rgba = {
+      let painted = PAINTED.lock().unwrap_or_else(PoisonError::into_inner);
+      *painted.as_ref()?.tables[base.index()].get(slot)?
+   };
+   Some(from_rgba(rgba).to_argb_u32())
+}
+
 /// A UI batch went to the host.
 pub fn rendered() {
-   live::rendered();
+   if let Some(Ok(tables)) = TABLES.get() {
+      live::rendered(tables);
+   }
 }
 
 /// The host's names loaded, which sending `@appearance` waits on.

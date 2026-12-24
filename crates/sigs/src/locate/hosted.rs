@@ -7,10 +7,12 @@
 
 pub mod badge;
 pub mod checkbox;
+pub mod color;
 pub mod progress;
 pub mod radio;
 pub mod segmented;
 pub mod slider;
+pub mod swatches;
 
 use crate::{
    Found,
@@ -125,6 +127,16 @@ pub(crate) fn is_addr(arg: Val, at: usize) -> bool {
    arg == Val::Addr(at)
 }
 
+/// The constructor receiving the control id as a static string.
+fn anchored_new(calls: &[Call], hit: usize, anchor: &[u8]) -> Found<usize> {
+   let news = calls
+      .iter()
+      .filter(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(anchor.len() as u64))
+      .map(|call| call.callee)
+      .collect();
+   crate::only(news, "hosted control constructor")
+}
+
 /// Where a builder that opens a `Vec` keeps it: the store of the dangling
 /// pointer `align` into the return slot, between the zero capacity and
 /// length.
@@ -170,10 +182,20 @@ pub(crate) struct Stored {
 /// The stores `builder` makes into its return slot, followed through moves
 /// of the slot's register and callee-saved registers across calls.
 pub(crate) fn slot_stores(ix: &Index<'_>, builder: usize) -> Found<Vec<Stored>> {
-   let steps = ix.func(builder)?.flat_steps();
-   let regs = regs_of(ix, &steps);
    let slot = ix.isa.slot().ok_or("no return slot register")?;
-   let mut bases = 1u32 << slot;
+   stores_through(ix, builder, slot)
+}
+
+/// The stores `func` makes through the pointer `base` holds on entry, like
+/// [`slot_stores`].
+pub(crate) fn stores_through(
+   ix: &Index<'_>,
+   func: usize,
+   base: crate::index::Reg,
+) -> Found<Vec<Stored>> {
+   let steps = ix.func(func)?.flat_steps();
+   let regs = regs_of(ix, &steps);
+   let mut bases = 1u32 << base;
    let mut stored = Vec::new();
    for (step, regs) in steps.iter().zip(&regs) {
       let held = |reg: crate::index::Reg| bases & 1 << reg != 0;

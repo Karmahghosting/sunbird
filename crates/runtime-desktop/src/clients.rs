@@ -136,6 +136,20 @@ pub fn credentials_of(user: &str) -> Vec<Vec<u8>> {
       .collect()
 }
 
+/// Only a single verified client lets an HTTP response name a gateway store.
+pub fn only(user: u64) -> bool {
+   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+   matches!(kept.as_slice(), [arc] if !credentials_in(*arc, user).is_empty())
+}
+
+/// Whether a kept client is signed in as `user`.
+pub fn runs(user: u64) -> bool {
+   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+   kept
+      .into_iter()
+      .any(|arc| !credentials_in(arc, user).is_empty())
+}
+
 /// The `Arc<String>` beside `user` in the client `arc`, which [`keep`] holds
 /// alive. Reads go through `read_memory`, so a field Discord swaps meanwhile
 /// fails the comparison instead of faulting.

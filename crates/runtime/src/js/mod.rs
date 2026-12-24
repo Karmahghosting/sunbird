@@ -51,6 +51,7 @@ use std::{
       RandomState,
    },
    io::ErrorKind,
+   path::Path,
    sync::{
       Arc,
       atomic::{
@@ -77,6 +78,7 @@ use rquickjs::{
    Ctx,
    Exception,
    Function,
+   IntoJs,
    JsLifetime,
    Object,
    Runtime,
@@ -85,6 +87,7 @@ use rquickjs::{
       Opt,
       Rest,
    },
+   qjs,
 };
 
 pub use crate::js::source_error::{
@@ -213,6 +216,8 @@ pub struct Engine {
    /// Drains in a row that ran out of budget with jobs left.
    overruns: Cell<u32>,
    plugins:  BTreeMap<String, Loaded>,
+   /// A successor may be installed after the user's other choices are saved.
+   pending:  BTreeSet<String>,
 }
 
 /// The deadline `QuickJS`'s interrupt handler checks, which every entry into
@@ -284,6 +289,13 @@ impl Loaded {
 
 type ChosenMap = BTreeMap<String, BTreeMap<String, Chosen>>;
 
+const CUSTOM_ICONS: &str = "custom-folder-icons";
+const PLAIN_ICONS: &str = "plain-folder-icons";
+pub(super) const RETIRED: [(&str, &str); 2] = [
+   (CUSTOM_ICONS, "better-folders"),
+   (PLAIN_ICONS, "better-folders"),
+];
+
 /// Which plugins the user turned off or on against their default and how
 /// they set each plugin's settings, kept in `home/plugins.json`.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -309,6 +321,56 @@ impl Default for Choices<'_> {
          staff:        false,
          remote_shell: false,
       }
+   }
+}
+
+impl Choices<'_> {
+   fn read(path: &Path, dir: &Path) -> Result<Self, Error> {
+      let bytes = match fs::read(path) {
+         Ok(bytes) => bytes,
+         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+         Err(err) => return Err(io_error(path)(err)),
+      };
+      let mut choices = serde_json::from_slice::<Self>(&bytes).unwrap_or_else(|err| {
+         log::error!("{}: {err}", path.display());
+         Self::default()
+      });
+      let mut changed = false;
+      let settings = choices.settings.to_mut();
+      for (old, new) in RETIRED {
+         let disabled = choices.disabled.remove(old);
+         let enabled = choices.enabled.remove(old);
+         let saved = settings.remove(old);
+         if !enabled && !disabled && saved.is_none() {
+            continue;
+         }
+         changed = true;
+         // Only overrides are saved. Custom icons were on by default while installed.
+         let default_on = old == CUSTOM_ICONS && dir.join(format!("{old}.wasm")).is_file();
+         if !disabled && (enabled || default_on) {
+            choices.disabled.remove(new);
+            choices.enabled.insert(new.to_owned());
+            if old == PLAIN_ICONS {
+               let target = settings.entry(new.to_owned()).or_default();
+               target.insert("plainFolderIcons".to_owned(), Chosen::Switch(true));
+            }
+         }
+         if old == CUSTOM_ICONS
+            && let Some(saved) = saved
+         {
+            let target = settings.entry(new.to_owned()).or_default();
+            for (key, value) in saved {
+               target.entry(key).or_insert(value);
+            }
+         }
+      }
+      // The wasm host reads the file again before starting any components.
+      if changed {
+         let bytes =
+            serde_json::to_vec(&choices).map_err(|err| Error::PluginSetup(err.to_string()))?;
+         crate::atomic_file::replace(path, &bytes).map_err(io_error(path))?;
+      }
+      Ok(choices)
    }
 }
 
@@ -423,6 +485,7 @@ impl Engine {
          budget,
          overruns: Cell::new(0),
          plugins: BTreeMap::new(),
+         pending: BTreeSet::new(),
       })
    }
 
@@ -442,16 +505,31 @@ impl Engine {
    /// plugin's pending jobs.
    fn drain(&self) {
       self.budget.restart();
-      while !self.budget.spent() {
-         match self.runtime.execute_pending_job() {
-            Ok(true) => {},
-            Ok(false) => {
-               self.overruns.set(0);
-               JOBS_LEFT.store(false, Ordering::Release);
-               return;
-            },
-            Err(err) => log::error!("a promise job threw: {err}"),
+      // drain_jobs runs the whole queue. Short jobs can keep queuing more
+      // without ever hitting the interpreter's interrupt check.
+      let empty = self.context.with(|ctx| {
+         while !self.budget.spent() {
+            let mut owner = std::ptr::null_mut();
+            // SAFETY: Context::with holds the live runtime's lock. QuickJS
+            // writes a borrowed context to owner, which we never retain.
+            let status = unsafe {
+               qjs::JS_ExecutePendingJob(qjs::JS_GetRuntime(ctx.as_raw().as_ptr()), &raw mut owner)
+            };
+            if status == 0 {
+               return true;
+            }
+            if status < 0 {
+               // The pending exception is shared by the runtime's contexts.
+               drop(ctx.catch());
+               log::error!("a promise job threw");
+            }
          }
+         false
+      });
+      if empty {
+         self.overruns.set(0);
+         JOBS_LEFT.store(false, Ordering::Release);
+         return;
       }
       let overruns = self.overruns.get() + 1;
       if overruns < OVERRUNS {
@@ -472,13 +550,11 @@ impl Engine {
    fn starve(&self) {
       self.runtime.set_memory_limit(1);
       let mut failed = 0_u64;
-      loop {
-         match self.runtime.execute_pending_job() {
-            Ok(true) => {},
-            Ok(false) => break,
-            Err(_) => failed += 1,
+      self.context.with(|ctx| {
+         while ctx.drain_jobs().is_err() {
+            failed += 1;
          }
-      }
+      });
       self.runtime.set_memory_limit(HEAP_LIMIT);
       log::error!("promise jobs ran past {BUDGET:?}, {failed} more failed to finish");
    }
@@ -522,7 +598,7 @@ impl Engine {
                         key:         definition.key.clone(),
                         title:       definition.title.clone(),
                         description: definition.description.clone(),
-                        control:     definition.kind.current(picked),
+                        control:     definition.current(picked),
                         multiline:   definition.multiline,
                      }
                   })
@@ -809,6 +885,7 @@ impl Engine {
    pub fn hand_over(&mut self, name: &str) {
       self.unload(name);
       self.plugins.remove(name);
+      self.pending.remove(name);
    }
 
    pub fn reload(&mut self, name: &str) {
@@ -829,6 +906,11 @@ impl Engine {
          return;
       }
       let (mut disabled, mut enabled) = (BTreeSet::new(), BTreeSet::new());
+      for name in &self.pending {
+         if !self.plugins.contains_key(name) && crate::wasm_owner(name).is_none() {
+            enabled.insert(name.clone());
+         }
+      }
       for (name, loaded) in &self.plugins {
          if loaded.header.default_off {
             if loaded.state.requested() {
@@ -1070,6 +1152,21 @@ fn camel_case(name: &str) -> String {
       .collect()
 }
 
+/// `phoenix.here()`: the open channel, its server and the signed-in user, as
+/// the platform reads them from Discord's own store. Ids stay strings, since
+/// snowflakes do not fit a JS number.
+fn here_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+   let here = crate::platform().map_or_default(<dyn crate::Platform>::here);
+   let out = Object::new(ctx.clone())?;
+   let id = |value: Option<String>| -> rquickjs::Result<Value<'js>> {
+      value.map_or_else(|| Ok(Value::new_null(ctx.clone())), |id| id.into_js(ctx))
+   };
+   out.set("channelId", id(here.channel)?)?;
+   out.set("guildId", id(here.guild)?)?;
+   out.set("userId", id(here.me)?)?;
+   Ok(out)
+}
+
 /// The `phoenix` object one plugin receives, holding only what `permissions`
 /// grants.
 fn api<'js>(
@@ -1114,6 +1211,10 @@ fn api<'js>(
    api.set(
       "startupTimings",
       Function::new(ctx.clone(), |ctx: Ctx<'js>| startup_timings(ctx, crate::STARTUP_TIMINGS.get()))?,
+   )?;
+   api.set(
+      "here",
+      Function::new(ctx.clone(), |ctx: Ctx<'js>| here_object(&ctx))?,
    )?;
    api.set("log", log_object(ctx, plugin)?)?;
    api.set("storage", storage(ctx, plugin)?)?;
@@ -1270,17 +1371,8 @@ pub fn load_plugins(
    state: &'static State,
    bundled: Vec<(String, String)>,
 ) -> Result<Vec<String>, Error> {
-   let choices_path = state.choices_path();
-   let choices = match fs::read(&choices_path) {
-      Ok(bytes) => {
-         serde_json::from_slice::<Choices>(&bytes).unwrap_or_else(|err| {
-            log::error!("{}: {err}", choices_path.display());
-            Choices::default()
-         })
-      },
-      Err(err) if err.kind() == ErrorKind::NotFound => Choices::default(),
-      Err(err) => return Err(io_error(&choices_path)(err)),
-   };
+   let dir = state.plugins_dir();
+   let choices = Choices::read(&state.choices_path(), &dir)?;
    crate::STAFF.store(choices.staff, std::sync::atomic::Ordering::Release);
    crate::set_remote_shell_flag(choices.remote_shell);
    if let Some(platform) = crate::platform() {
@@ -1291,7 +1383,7 @@ pub fn load_plugins(
       .into_iter()
       .map(|(name, source)| (name, Loaded::new(source, Origin::Bundled)))
       .collect::<BTreeMap<String, Loaded>>();
-   for (name, source) in installed(&state.plugins_dir())? {
+   for (name, source) in installed(&dir)? {
       match plugins.get_mut(&name) {
          Some(loaded) => loaded.install(source),
          None => {
@@ -1299,7 +1391,6 @@ pub fn load_plugins(
          },
       }
    }
-   let dir = state.plugins_dir();
    plugins.retain(|name, _| {
       let replaced = dir.join(format!("{name}.wasm")).exists();
       if replaced {
@@ -1320,6 +1411,12 @@ pub fn load_plugins(
       .js
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
+   engine.pending = choices.enabled;
+   engine.pending.retain(|name| {
+      RETIRED.iter().any(|(_, new)| name == new)
+         && !plugins.contains_key(name)
+         && !dir.join(format!("{name}.wasm")).is_file()
+   });
    engine.with(|ctx| {
       if let Some(registry) = ctx.userdata::<Registry<'_>>() {
          *registry.chosen.borrow_mut() = choices.settings.into_owned();
@@ -1375,6 +1472,78 @@ mod tests {
    }
 
    #[test]
+   fn folder_icons_move_into_better_folders_once() {
+      let home = std::env::temp_dir().join(format!("sunbird-folders-{}", std::process::id()));
+      let dir = home.join("plugins");
+      let path = home.join("plugins.json");
+      fs::create_dir_all(&dir).unwrap();
+      fs::write(dir.join("custom-folder-icons.wasm"), []).unwrap();
+      let old = r#"{
+         "enabled": ["plain-folder-icons", "other"],
+         "disabled": ["custom-folder-icons", "better-folders", "off"],
+         "settings": {
+            "custom-folder-icons": {"folder-1": "https://a.test/1", "folder-2": "old"},
+            "better-folders": {"folder-2": "new", "sidebar": false}
+         },
+         "staff": true
+      }"#;
+      fs::write(&path, old).unwrap();
+      let saved = Choices::read(&path, &dir).unwrap();
+      assert_eq!(
+         saved.enabled,
+         BTreeSet::from(["better-folders".into(), "other".into()])
+      );
+      assert_eq!(saved.disabled, BTreeSet::from(["off".into()]));
+      assert!(saved.staff);
+      assert_eq!(saved.settings.len(), 1);
+      assert_eq!(
+         saved.settings["better-folders"],
+         BTreeMap::from([
+            ("folder-1".into(), Chosen::Text("https://a.test/1".into())),
+            ("folder-2".into(), Chosen::Text("new".into())),
+            ("sidebar".into(), Chosen::Switch(false)),
+            ("plainFolderIcons".into(), Chosen::Switch(true)),
+         ])
+      );
+      let migrated = fs::read(&path).unwrap();
+      assert_eq!(migrated, serde_json::to_vec(&saved).unwrap());
+      Choices::read(&path, &dir).unwrap();
+      assert_eq!(fs::read(&path).unwrap(), migrated);
+
+      let edited = r#"{"settings": {"better-folders": {"plainFolderIcons": false}}}"#;
+      fs::write(&path, edited).unwrap();
+      Choices::read(&path, &dir).unwrap();
+      assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+
+      let custom = r#"{"settings": {"custom-folder-icons": {"folder-1": "picture"}}}"#;
+      fs::write(&path, custom).unwrap();
+      let saved = Choices::read(&path, &dir).unwrap();
+      assert!(saved.enabled.contains("better-folders"));
+      assert!(!saved.settings["better-folders"].contains_key("plainFolderIcons"));
+      fs::remove_dir_all(home).unwrap();
+   }
+
+   #[test]
+   fn promise_jobs_resume_on_the_next_entry_after_the_budget_expires() {
+      let engine = Engine::new(&GatewayRegistry::default()).unwrap();
+      let budget = Arc::clone(&engine.budget);
+      engine.console.with(|ctx| {
+         let expire = Function::new(ctx.clone(), move || {
+            budget.deadline.store(0, Ordering::Relaxed);
+         })
+         .unwrap();
+         ctx.globals().set("expire", expire).unwrap();
+         ctx.eval::<(), _>("Promise.resolve().then(expire).then(() => globalThis.done = true)")
+            .unwrap();
+      });
+      engine.drain();
+      assert!(engine.runtime.is_job_pending());
+      engine.with(|_| {});
+      assert!(!engine.runtime.is_job_pending());
+      assert!(engine.console.with(|ctx| ctx.globals().get::<_, bool>("done").unwrap()));
+   }
+
+   #[test]
    fn a_file_that_cannot_be_read_leaves_the_other_plugins() {
       let dir = std::env::temp_dir().join(format!("phoenix-installed-{}", std::process::id()));
       fs::create_dir_all(&dir).unwrap();
@@ -1420,6 +1589,22 @@ mod tests {
          .install("p", "throw new Error('disabled code ran');".into(), true)
          .unwrap();
       assert!(matches!(engine.plugins["p"].state, PluginState::Off));
+   }
+
+   #[test]
+   fn here_reads_ids_as_strings_or_null() {
+      let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      let here = engine.with(|ctx| {
+         let here = here_object(&ctx).expect("here runs without a platform");
+         ctx.json_stringify(here)
+            .ok()
+            .flatten()
+            .and_then(|json| json.to_string().ok())
+      });
+      assert_eq!(
+         here.as_deref(),
+         Some(r#"{"channelId":null,"guildId":null,"userId":null}"#)
+      );
    }
 
    #[test]

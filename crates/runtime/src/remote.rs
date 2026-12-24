@@ -766,7 +766,11 @@ fn dispatch(req: &Request) -> Reply {
       ("GET", "/events") => EVENTS.recent(query, 50),
       ("GET", "/http") => crate::traffic::list(),
       _ if method == "GET" && path.starts_with("/http/") => {
-         crate::traffic::entry(&path["/http/".len()..])
+         let unredact = matches!(
+            query_param(query, "unredact").as_deref(),
+            Some("1" | "true")
+         );
+         crate::traffic::entry(&path["/http/".len()..], unredact)
       },
       ("POST", "/clear") => {
          clear_events();
@@ -797,7 +801,7 @@ fn dispatch(req: &Request) -> Reply {
              /plugins/<name>, POST /plugins/<name>/{{reload,enable,disable,setting,press}}, GET \
              /catalog, POST /catalog/{{refresh,install}}, GET /update, POST \
              /update/{{check,apply}}, POST /eval, POST /complete, GET /logs, GET /events[?match=&limit=], GET \
-             /http[/<id>], POST /clear{routes}"
+             /http[/<id>[?unredact=1]], POST /clear{routes}"
          );
          err("404 Not Found", &help)
       },
@@ -885,6 +889,15 @@ enum ControlJson<'a> {
    Number {
       value: f64,
    },
+   Slider {
+      value: f64,
+      min:   f64,
+      max:   f64,
+      step:  f64,
+   },
+   Color {
+      value: &'a str,
+   },
    Button,
    Notice {
       danger: bool,
@@ -941,6 +954,20 @@ impl<'a> From<&'a Setting> for SettingJson<'a> {
             }
          },
          Control::Number(value) => ControlJson::Number { value: *value },
+         Control::Slider {
+            value,
+            min,
+            max,
+            step,
+         } => {
+            ControlJson::Slider {
+               value: *value,
+               min:   *min,
+               max:   *max,
+               step:  *step,
+            }
+         },
+         Control::Color(value) => ControlJson::Color { value },
          Control::Button => ControlJson::Button,
          Control::Notice { danger } => ControlJson::Notice { danger: *danger },
          Control::Shortcut { keys, default } => {

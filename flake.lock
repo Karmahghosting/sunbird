@@ -36,24 +36,58 @@
         "type": "github"
       }
     },
+    "microcord": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797524459,
+        "narHash": "sha256-IAxfHDBdg9GPWT9k2igReQfZetxzC78IRuoukmWTXO0=",
+        "owner": "microcord",
+        "repo": "server",
+        "rev": "54b3e04911da5e87f202f033e71b0af2daaca2a7",
+        "type": "github"
+      },
+      "original": {
+        "owner": "microcord",
+        "repo": "server",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1796878850,
-        "narHash": "sha256-qDlAwzbyYrbYm/PIKYPlpLKOV+fi2da5fuK0QT/69SM=",
-        "rev": "aa994752b26810444f71141fd14eb427c0748824",
+        "lastModified": 1797493581,
+        "narHash": "sha256-TqYGLvvevR9E1EF4SG3Juq2yTNZ3bhzbSDR5BchNoX4=",
+        "rev": "1e69be93f90631933f1b6cb823bc985c152d2575",
         "type": "tarball",
-        "url": "https://releases.nixos.org/nixpkgs/nixpkgs-27.05pre1139721.aa994752b268/nixexprs.tar.zst"
+        "url": "https://releases.nixos.org/nixpkgs/nixpkgs-27.05pre1144026.1e69be93f906/nixexprs.tar.zst"
       },
       "original": {
         "type": "tarball",
         "url": "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst"
       }
     },
+    "plugins": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797950813,
+        "narHash": "sha256-EljVm+rs08Qh9GU7yRlw32M9GGLDKKpa3RQnns8fgI4=",
+        "owner": "sunbird-tools",
+        "repo": "plugins",
+        "rev": "0d8cad249a7948523b84892d1156cf236e13f3eb",
+        "type": "github"
+      },
+      "original": {
+        "owner": "sunbird-tools",
+        "repo": "plugins",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "crane": "crane",
         "fenix": "fenix",
-        "nixpkgs": "nixpkgs"
+        "microcord": "microcord",
+        "nixpkgs": "nixpkgs",
+        "plugins": "plugins"
       }
     },
     "rust-analyzer-src": {

@@ -7,6 +7,7 @@ use phoenix_hook::arm64::Insn;
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Isa,
       Native,
@@ -20,7 +21,19 @@ use crate::{
       },
    },
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
+      framed_steps,
+      image::reads_before_writing,
+      rows,
       selectable,
+      stack_arg,
+      stack_arity,
       x86_frame,
    },
    one,
@@ -39,6 +52,8 @@ const LIST_SOURCE: &str = "virtual_list/state.rs";
 /// which macOS builds fold into one. Build 101557 draws through five closures,
 /// one per kind of entry.
 const ENTRY_CALLERS: std::ops::RangeInclusive<usize> = 2..=5;
+/// `Placement::Right`, where the list has its entries' tooltips open.
+const RIGHT: u64 = 3;
 /// What a hashbrown table's control bytes span past its bucket mask: one, and
 /// a group, 16 bytes with SSE2 on x86-64 and 8 on arm64.
 const fn ctrl_tail(isa: Isa) -> isize {
@@ -118,6 +133,74 @@ pub fn item(ix: &Index<'_>) -> Found<usize> {
    }
    crate::locate::entry_hookable(ix, home)?;
    Ok(home)
+}
+
+/// `fn(out: &mut Stateful<Div>, div, name, .., placement: u8, ..) -> out`,
+/// which gives an entry the tooltip with its name.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Tooltip {
+   pub entry:     usize,
+   /// Which argument `placement` is, past the return slot.
+   pub placement: usize,
+}
+
+/// What gives the server list's entries their tooltips.
+///
+/// A server's takes its name as a `&str`, which is two arguments, the others'
+/// a `&SharedString`. The entry drawer calls each with `RIGHT`, as its other
+/// callers do.
+pub fn tooltips(ix: &Index<'_>) -> Found<Vec<Tooltip>> {
+   let item = ix.func(item(ix)?)?;
+   let mut found = Vec::new();
+   for placement in [3, 4] {
+      for entry in placed_right(ix, &item, placement) {
+         let callers = ix.func(entry)?.callers();
+         if callers
+            .iter()
+            .all(|caller| placed_right(ix, caller, placement).contains(&entry))
+         {
+            crate::locate::entry_hookable(ix, entry)?;
+            found.push(Tooltip { entry, placement });
+         }
+      }
+   }
+   if found.is_empty() {
+      return Err("nothing gives the server list's entries tooltips".to_owned());
+   }
+   Ok(found)
+}
+
+/// What `func` calls with `RIGHT` as the argument `placement`, counted past
+/// the return slot.
+fn placed_right(ix: &Index<'_>, func: &Func<'_>, placement: usize) -> Vec<usize> {
+   let register = ix.isa.slot_arg(placement);
+   let mut stored = false;
+   let mut found = Vec::new();
+   flow::walk(ix.isa, &framed_steps(func), |_, step, regs| {
+      match step.op {
+         Op::Store {
+            value,
+            base,
+            offset,
+            size: 1,
+         } if base == ix.isa.sp() && register.is_none() => {
+            // A callee finds its stack arguments past its return address.
+            if stack_arg(ix, offset + 8) == Some(placement + 1) {
+               stored = flow::imm_of(value, regs) == Some(RIGHT);
+            }
+         },
+         Op::Call(target) => {
+            if register.map_or(stored, |arg| regs[usize::from(arg)] == Val::Imm(RIGHT)) {
+               found.push(target);
+            }
+            stored = false;
+         },
+         _ => {},
+      }
+   });
+   found.sort_unstable();
+   found.dedup();
+   found
 }
 
 /// The server list's render, the field its `ListState` sits in and the
@@ -230,12 +313,18 @@ pub fn folders(ix: &Index<'_>) -> Found<Folders> {
 /// the folder is drawn at to `out` and `out + 4`, the state the drawer checks
 /// they settled in to `out + 8`, and `open` to `out + 9`.
 pub fn folder_transition(ix: &Index<'_>) -> Found<usize> {
-   drawer_hook(ix, "open transition", writes_transition)
+   drawer_hook(ix, "open transition", |target, site| {
+      writes_transition(ix, target).then_some(site)
+   })
 }
 
 /// Only x86 can redirect a single call. On arm64 hook the callee itself
 /// after checking that the drawer is its sole caller.
-fn drawer_hook(ix: &Index<'_>, name: &str, matches: fn(&Index<'_>, usize) -> bool) -> Found<usize> {
+fn drawer_hook<T: std::marker::Copy>(
+   ix: &Index<'_>,
+   name: &str,
+   identify: impl Fn(usize, usize) -> Option<T>,
+) -> Found<T> {
    let folder = loader(ix, FOLDER)?;
    let sites = ix
       .func(folder)?
@@ -243,13 +332,10 @@ fn drawer_hook(ix: &Index<'_>, name: &str, matches: fn(&Index<'_>, usize) -> boo
       .iter()
       .filter_map(|step| {
          match step.op {
-            Op::Call(target) if matches(ix, target) => {
-               if ix.isa == Isa::Aarch64 {
-                  (ix.call_sites(target).len() == 1).then_some(target)
-               } else {
-                  Some(step.at)
-               }
+            Op::Call(target) if ix.isa == Isa::Aarch64 => {
+               (ix.call_sites(target).len() == 1).then(|| identify(target, target))?
             },
+            Op::Call(target) => identify(target, step.at),
             _ => None,
          }
       })
@@ -257,28 +343,94 @@ fn drawer_hook(ix: &Index<'_>, name: &str, matches: fn(&Index<'_>, usize) -> boo
    one(&format!("the folder drawer's {name}"), &sites)
 }
 
-/// The folder drawer's one call to the wrapper sizing its server area.
-///
-/// `fn(out, div, sliding: bool, height: &f32, progress: &f32) -> out` sets the
-/// area `height * progress` high and clips it while `sliding`, and leaves it
-/// its own height, a gap even with no servers, once the folder settled. Found
-/// as the drawer's only callee that nothing else calls, makes one call, and
-/// keeps `sliding` and `height` for it.
-pub fn folder_area(ix: &Index<'_>) -> Found<usize> {
-   drawer_hook(ix, "server area wrapper", sizes_area)
+/// The folder drawer passes the sliding flag, height and progress separately
+/// or as three references captured by a closure.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub enum FolderArea {
+   Wrapper(usize),
+   Closure(usize),
 }
 
-fn sizes_area(ix: &Index<'_>, func: usize) -> bool {
-   let (Some(sliding), Some(height)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
-      return false;
+/// The drawer sizes the server area to height times progress while sliding
+/// and leaves a gap even with no servers once settled.
+pub fn folder_area(ix: &Index<'_>) -> Found<FolderArea> {
+   drawer_hook(ix, "server area", |target, site| {
+      let found = ix.func(target).ok()?;
+      if found.callers().len() != 1 {
+         return None;
+      }
+      let steps = found.flat_steps();
+      let arg = ix.isa.slot_arg(1)?;
+      let (area, args): (_, &'static [_]) = match (
+         captures_area(ix, &steps, arg),
+         sizes_area(&steps, arg, ix.isa.slot_arg(2)?),
+      ) {
+         (true, false) => (FolderArea::Closure(site), &[Ptr, Ptr]),
+         (false, true) => (FolderArea::Wrapper(site), &[Ptr, Scalar, Ptr, Ptr]),
+         _ => return None,
+      };
+      // A new capture passed separately would otherwise be lost in the detour.
+      let forwarded = args.len() + usize::from(ix.isa != Isa::Aarch64);
+      if stack_arity(ix, &found).is_some_and(|n| n > forwarded)
+         || (args.len()..8)
+            .filter_map(|i| ix.isa.slot_arg(i))
+            .any(|reg| reads_before_writing(ix.isa, Some(ix.image), &steps, reg))
+      {
+         return None;
+      }
+      Abi::sret(args).check(ix, "folder area", target).ok()?;
+      super::entry_hookable(ix, target).ok()?;
+      Some(area)
+   })
+}
+
+/// The closure branches on `*args[0]`, then reads one float through each
+/// of `args[1]` and `args[2]` on the sliding path.
+fn captures_area(ix: &Index<'_>, steps: &[Step], arg: Reg) -> bool {
+   let branch = until_written(steps, arg).array_windows().enumerate().find_map(
+      |(at, [load, test, branch])| {
+         let (reg, base, 0) = rows::load(load)? else { return None };
+         let Op::Branch(skip) = branch.op else { return None };
+         let flag = matches!(test.op,
+            Op::CmpMem { base, offset: 0, size: 1, value: 0 }
+            | Op::Load { base, offset: 0, size: 1, .. } if base == reg
+         );
+         (base == arg && flag).then_some((at + 3, skip))
+      },
+   );
+   let Some((start, skip)) = branch else { return false };
+   let path = &steps[start..];
+   let Some(end) = path.iter().position(|step| step.at == skip) else { return false };
+   let path = &path[..end];
+   let pair = until_written(path, arg).iter().enumerate().find_map(|(at, step)| {
+      if let Op::LoadPair { regs, base, offset: 8, size: 8 } = step.op
+         && base == arg
+      {
+         return Some((regs, at + 1));
+      }
+      let (a, first, 8) = rows::load(step)? else { return None };
+      let (b, second, 16) = rows::load(path.get(at + 1)?)? else { return None };
+      (first == arg && second == arg).then_some(([a, b], at + 2))
+   });
+   let Some(([height, progress], at)) = pair else { return false };
+   let reads = |reg: Reg| {
+      path[at..].iter().take_while(|step| {
+         step.writes & (1 << reg) == 0
+            && (!flow::calls(step) || ix.isa.caller_saved() & (1 << reg) == 0)
+      }).any(|step| match step.op {
+         Op::VecLoad { base, offset: 0, size: 4, .. } => base == reg,
+         _ if matches!(step.native, Native::X86(iced_x86::Mnemonic::Movss)) => {
+            selectable::accesses(ix, step).iter()
+               .any(|a| !a.write && a.offset == 0 && a.size == 4 && a.base == reg)
+         },
+         _ => false,
+      })
    };
-   let Ok(found) = ix.func(func) else {
-      return false;
-   };
-   if found.callers().len() != 1 {
-      return false;
-   }
-   let steps = found.flat_steps();
+   height != progress && reads(height) && reads(progress)
+}
+
+/// The wrapper keeps the sliding byte and height pointer for its sole call.
+fn sizes_area(steps: &[Step], sliding: Reg, height: Reg) -> bool {
    let stores = |arg: Reg, width: u8| {
       steps.iter().any(|step| {
          matches!(step.op, Op::Store {
@@ -380,17 +532,19 @@ fn drawn_folder(ix: &Index<'_>, folder: usize) -> Found<Drawn> {
             reads.push((offset, size));
          }
       }
+      // The lone-server branch precedes the open check. Drop glue after it
+      // also tests the niche of a different optional vector on the tile.
       match step.op {
          Op::Cmp {
             reg,
             value: u64::MAX,
-         } => niches.extend(loaded.get(&reg)),
+         } if asked.is_empty() => niches.extend(loaded.get(&reg)),
          Op::CmpMem {
             base,
             offset,
             size: 8,
             value: u64::MAX,
-         } if through(&tiles, base) => niches.push(offset),
+         } if asked.is_empty() && through(&tiles, base) => niches.push(offset),
          Op::Store {
             value: Value::Reg(value),
             base,
@@ -671,7 +825,7 @@ fn tile_case(
          base: from,
          offset: slot,
          size: 8,
-         ..
+         reg: index,
       } = step.op
       else {
          continue;
@@ -687,12 +841,15 @@ fn tile_case(
             || (at + 1 + TILE_REACH).min(steps.len()),
             |end| at + 1 + end,
          );
-      let stride = steps[at + 1..end].iter().find_map(|step| {
-         match step.op {
-            Op::Imm { value, .. } if value >= 16 && value % 8 == 0 => Some(value),
-            _ => imul_imm(ix, step),
-         }
-      });
+      let stride = steps[at + 1..end]
+         .iter()
+         .find_map(|step| {
+            match step.op {
+               Op::Imm { value, .. } if value >= 16 && value % 8 == 0 => Some(value),
+               _ => imul_imm(ix, step),
+            }
+         })
+         .or_else(|| scaled_index(ix, index, &steps[at + 1..end]));
       let fields = (at + 1..end)
          .flat_map(|read| {
             memory(ix, &steps[read])
@@ -727,11 +884,13 @@ fn tile_kind(
    kind: Reg,
    load_at: usize,
 ) -> Found<u32> {
+   // The jump table can follow calls that clone the drawer's context.
+   // It must precede the tile-index reload in the selected case.
    let mut table = None;
    let mut holds = 1_u32 << kind;
    flow::walk(
       ix.isa,
-      &steps[..kind_at + KIND_REACH.min(steps.len() - kind_at)],
+      &steps[..load_at],
       |at, step, regs| {
          if at <= kind_at || table.is_some() {
             return;
@@ -953,28 +1112,38 @@ fn memory(ix: &Index<'_>, step: &Step) -> Vec<(Reg, isize, usize)> {
    }
 }
 
-/// The immediate an x86 `imul r, r/m, imm` multiplies by.
-fn imul_imm(ix: &Index<'_>, step: &Step) -> Option<u64> {
-   use iced_x86::{
-      Decoder,
-      DecoderOptions,
-      Mnemonic,
-      OpKind,
-   };
-   if !matches!(step.native, Native::X86(Mnemonic::Imul)) {
+/// LLVM also multiplies by an odd stride in words with a LEA and a shift.
+fn scaled_index(ix: &Index<'_>, index: Reg, steps: &[Step]) -> Option<u64> {
+   use iced_x86::Mnemonic;
+   let [lea, shift, ..] = steps else { return None };
+   if !matches!(lea.native, Native::X86(Mnemonic::Lea))
+      || !matches!(shift.native, Native::X86(Mnemonic::Shl))
+   {
       return None;
    }
-   let code = ix.image.read(step.at, usize::from(step.len))?;
-   let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
-   (insn.op_count() == 3
-      && matches!(
-         insn.op2_kind(),
-         OpKind::Immediate8to32
-            | OpKind::Immediate32
-            | OpKind::Immediate8to64
-            | OpKind::Immediate32to64
-      ))
-   .then(|| insn.immediate(2))
+   let lea = rows::decode(ix, lea)?;
+   let shift = rows::decode(ix, shift)?;
+   let base = lea.memory_base();
+   if !base.is_gpr64()
+      || base.number() != usize::from(index)
+      || lea.memory_index() != base
+      || lea.memory_displacement64() != 0
+      || shift.op0_register() != lea.op0_register()
+      || !lea.op0_register().is_gpr64()
+   {
+      return None;
+   }
+   let shift = u32::try_from(shift.try_immediate(1).ok()?).ok()?;
+   let stride = u64::from(1 + lea.memory_index_scale()).checked_shl(shift)?;
+   (stride >= 16 && stride.is_multiple_of(8)).then_some(stride)
+}
+
+/// The immediate an x86 `imul r, r/m, imm` multiplies by.
+fn imul_imm(ix: &Index<'_>, step: &Step) -> Option<u64> {
+   if !matches!(step.native, Native::X86(iced_x86::Mnemonic::Imul)) {
+      return None;
+   }
+   rows::decode(ix, step)?.try_immediate(2).ok()
 }
 
 /// Where a method of a `ListState` keeps its `RefCell`'s borrow count,
@@ -1186,9 +1355,8 @@ fn until_written(steps: &[Step], reg: Reg) -> &[Step] {
    &steps[..end]
 }
 
-/// The one function loading `key`. Ids sit back to back without a NUL, so
-/// this counts loads of the id's first byte, as `counts` does.
-pub(crate) fn loader(ix: &Index<'_>, key: &[u8]) -> Found<usize> {
+/// Every function loading `key` by its first byte.
+pub(crate) fn loaders(ix: &Index<'_>, key: &[u8]) -> Found<Vec<usize>> {
    let name = String::from_utf8_lossy(key);
    let mut funcs = ix
       .text(key)
@@ -1202,5 +1370,57 @@ pub(crate) fn loader(ix: &Index<'_>, key: &[u8]) -> Found<usize> {
       .collect::<Found<Vec<_>>>()?;
    funcs.sort_unstable();
    funcs.dedup();
+   Ok(funcs)
+}
+
+/// The one function loading `key`. Ids sit back to back without a NUL, so
+/// this counts loads of the id's first byte, as `counts` does.
+pub(crate) fn loader(ix: &Index<'_>, key: &[u8]) -> Found<usize> {
+   let name = String::from_utf8_lossy(key);
+   let funcs = loaders(ix, key)?;
    one(&format!("{name} loader"), &funcs)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use crate::index::{op, test_image::{BASE, image}};
+   use phoenix_hook::image::Format;
+
+   fn check<T>(code: Vec<u8>, read: impl FnOnce(&Index<'_>, &[Step]) -> T) -> T {
+      let isa = Isa::X86_64 { win64: true };
+      let end = BASE + code.len();
+      let image = image(Format::Pe, code);
+      read(&Index::new(&image, isa), &op::decode(&image, isa, BASE, end))
+   }
+
+   #[test]
+   fn tile_stride_requires_the_index_on_both_sides_of_the_lea() {
+      let stride = |sib| {
+         // lea rcx, [rax + 8*rax]; shl rcx, 3
+         let code = vec![0x48, 0x8D, 0x0C, sib, 0x48, 0xC1, 0xE1, 3];
+         check(code, |ix, steps| scaled_index(ix, 0, steps))
+      };
+      assert_eq!(stride(0xC0), Some(72));
+      assert_eq!(stride(0xC1), None);
+   }
+
+   #[test]
+   fn folder_area_must_read_both_borrowed_floats() {
+      let matches = |progress| {
+         let code = vec![
+            0x49, 0x8B, 0x00, // mov rax, [r8]
+            0x80, 0x38, 0x00, // cmp byte ptr [rax], 0
+            0x74, 0x10, // je done
+            0x49, 0x8B, 0x78, 8, // mov rdi, [r8 + 8]
+            0x49, 0x8B, 0x58, progress, // mov rbx, [r8 + progress]
+            0xF3, 0x0F, 0x10, 0x37, // movss xmm6, [rdi]
+            0xF3, 0x0F, 0x10, 0x3B, // movss xmm7, [rbx]
+            0xC3, // done: ret
+         ];
+         check(code, |ix, steps| captures_area(ix, steps, 8))
+      };
+      assert!(matches(16));
+      assert!(!matches(24));
+   }
 }

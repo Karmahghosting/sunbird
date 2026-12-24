@@ -232,7 +232,7 @@ mod tests {
       Header,
       permissions::Permissions,
       sidecar_read::{Offer, Peer},
-      wasm::{Host, Plugin, Shared, Source, bindings::sunbird::plugin::settings::{Kind, Spec}, imports, session::Session, start, token},
+      wasm::{Host, Plugin, Shared, Source, bindings::sunbird::plugin::settings::Kind, imports, session::Session, start, token},
    };
    use std::{fs, path::PathBuf, sync::Mutex};
 
@@ -260,7 +260,10 @@ mod tests {
             ("count", Kind::Number(5.0)),
             ("clock", Kind::Text("07:40".to_owned())),
             ("secret", Kind::Secret("10:00".to_owned())),
-         ].into_iter().map(|(key, kind)| Spec { key: key.to_owned(), description: None, title: key.to_owned(), kind }).collect();
+         ]
+         .into_iter()
+         .map(|(key, kind)| imports::Definition::basic_for_test(key, kind))
+         .collect();
          let offer = Offer::parse(r#"{"suite":"x.y","coordinator":"Coordinator","keys":[
             {"key":"count","kind":{"type":"number","min":1,"max":20},"integer-only":true,"write":true,"sync":true},
             {"key":"clock","kind":{"type":"local-time"},"write":true},
@@ -275,6 +278,7 @@ mod tests {
                specs: Mutex::new(specs),
                shortcuts: Mutex::default(),
                chosen: Mutex::default(),
+               database: Mutex::default(),
                stored: imports::stored(&storage),
                storage,
                io: Mutex::default(),

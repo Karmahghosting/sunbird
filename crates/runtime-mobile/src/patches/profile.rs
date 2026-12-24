@@ -11,6 +11,7 @@ use phoenix_ui_mobile::{
    Prop,
    ViewKind,
    get_prop,
+   mirror::Mirror,
    prop,
 };
 use phoenix_wire::Value;
@@ -328,9 +329,8 @@ fn page_op(pager: i32, page: usize) -> Op {
 }
 
 /// The user a profile batch is about: the id in the avatar image under the
-/// node `Avatar`. A default avatar has none, and then it is the profile
-/// Phoenix just fetched. Other avatars in the batch (mutual friends) are
-/// never taken for it.
+/// node `Avatar`. Other avatars in the batch (mutual friends) are never taken
+/// for it.
 pub fn profile_user(ops: &[Op]) -> Option<String> {
    let avatar = ops.iter().find_map(|op| {
       match op {
@@ -355,9 +355,30 @@ pub fn profile_user(ops: &[Op]) -> Option<String> {
          }
       })
    });
-   image
-      .as_deref()
-      .and_then(avatar_user)
+   image.as_deref().and_then(avatar_user)
+}
+
+/// The header avatar of the profile `node` is in: the first `Avatar` under
+/// its `profile-scroll`, ahead of the mutual friends further down.
+pub fn profile_avatar(mirror: &Mirror, node: i32) -> Option<i32> {
+   let mut scroll = node;
+   while mirror.accessibility_id(scroll) != Some(aids::PROFILE_SCROLL) {
+      scroll = mirror.parent(scroll)?;
+   }
+   mirror.find_down(scroll, &|aid| aid == aids::AVATAR, 12)
+}
+
+/// The user whose picture `Avatar` node `avatar` shows.
+pub fn avatar_user_in_mirror(mirror: &Mirror, avatar: i32) -> Option<String> {
+   mirror.search(avatar, 4, &|node| avatar_user(mirror.uri(node)?))
+}
+
+/// The user of the profile whose tab pages are `pages`, from its avatar when
+/// that came in an earlier batch. A default avatar has no id, and then it is
+/// the profile Phoenix just fetched.
+pub fn profile_user_in_mirror(mirror: &Mirror, pages: i32) -> Option<String> {
+   profile_avatar(mirror, pages)
+      .and_then(|avatar| avatar_user_in_mirror(mirror, avatar))
       .or_else(crate::discord::last_profile)
 }
 

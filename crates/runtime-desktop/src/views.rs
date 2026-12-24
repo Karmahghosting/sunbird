@@ -295,7 +295,7 @@ fn row(pieces: &[Piece]) -> Option<Vec<RawAnyElement>> {
       return Some(Vec::new());
    }
    let mut row = gpui::h_row(4.0, false)?;
-   if !gpui::append_pieces((&raw mut row).cast(), pieces, 0.0) {
+   if !gpui::append_pieces((&raw mut row).cast(), pieces, None) {
       return None;
    }
    Some(vec![gpui::div_any(row)?])
@@ -354,12 +354,23 @@ const fn words(element: &RawAnyElement) -> [usize; 4] {
 /// # Safety
 ///
 /// `out` holds a live `AnyElement`.
-unsafe fn root_div(out: *const RawAnyElement) -> Option<*mut u8> {
+pub unsafe fn root_div(out: *const RawAnyElement) -> Option<*mut u8> {
    let (vtable, offset) = div_shape()?;
    // SAFETY: the caller's guarantee.
    let [_, data, held, _] = words(unsafe { &*out });
    (held == vtable && data != 0)
       .then(|| ptr::with_exposed_provenance_mut::<u8>(data).wrapping_add(offset))
+}
+
+/// The `Interactivity` box of the `Div` at `div`, which moves along with it.
+///
+/// # Safety
+///
+/// `div` is a live `Div`.
+pub unsafe fn interactivity(div: *const u8) -> Option<usize> {
+   let at = gpui::layout()?.div.interactivity;
+   // SAFETY: the caller's live `Div`, at the decoded field.
+   Some(unsafe { div.add(at).cast::<usize>().read_unaligned() }).filter(|&id| id != 0)
 }
 
 /// The elements of the children `SmallVec` at `children`, of two inline

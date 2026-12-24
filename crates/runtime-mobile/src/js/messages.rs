@@ -7,7 +7,6 @@ use phoenix_runtime::{
       Engine,
       Registry,
       checked_icon,
-      restart_budget,
    },
    permissions::{
       Permission,
@@ -57,9 +56,7 @@ pub fn has_command(engine: &Engine, name: &str) -> bool {
 /// interceptor.
 pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
    engine.with(|ctx| {
-      let (Some(core), Some(registry)) =
-         (ctx.userdata::<Registry<'_>>(), ctx.userdata::<Mobile<'_>>())
-      else {
+      let Some(registry) = ctx.userdata::<Mobile<'_>>() else {
          return Sent::Unchanged;
       };
       let argument = match context_object(&ctx, context) {
@@ -105,28 +102,12 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
             None => return Sent::Cancel,
          }
       }
-      let interceptors = core
-         .interceptors
-         .borrow()
-         .iter()
-         .map(|(_, plugin, function)| (plugin.clone(), function.clone()))
-         .collect::<Vec<_>>();
-      drop((core, registry));
-      for (plugin, function) in interceptors {
-         restart_budget(&ctx);
-         match function
-            .call::<_, Value<'_>>((value.clone(), argument.clone()))
-            .catch(&ctx)
-         {
-            Ok(result) if result.as_bool() == Some(false) => return Sent::Cancel,
-            Ok(result) => {
-               if let Some(text) = result.as_string().and_then(|text| text.to_string().ok()) {
-                  value = text;
-               }
-            },
-            Err(err) => log::error!("[{plugin}] onSend: {err}"),
-         }
-      }
+      drop(registry);
+      let Some(value) =
+         phoenix_runtime::js::messages::apply_send_hooks(&ctx, value, || Ok(argument))
+      else {
+         return Sent::Cancel;
+      };
       if value == text {
          Sent::Unchanged
       } else {

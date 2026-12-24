@@ -42,6 +42,12 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
+/// Whether the serializer was found, so [`json`] can write a message.
+#[cfg(x86_desktop)]
+pub fn ready() -> bool {
+   WRITER.get().is_some()
+}
+
 /// The JSON of the `Message` at `message`, whose id is `id`.
 ///
 /// # Safety

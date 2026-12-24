@@ -21,8 +21,6 @@ use crate::{
       ICON_RELOAD,
       Press,
       cards::{
-         BLURPLE,
-         GREEN,
          badge,
          bar,
          button,
@@ -38,6 +36,7 @@ use crate::{
       },
       theme::{
          Color,
+         Role,
          template_color,
       },
       tree::Tree,
@@ -49,7 +48,7 @@ pub fn sections() -> Vec<Tree> {
    let card = match discord_update::state() {
       State::Current => {
          card(vec![heading(
-            badge(GREEN, 52.0, "\u{2713}"),
+            badge(Role::Positive.argb(), 0xFFFF_FFFF, 52.0, "\u{2713}"),
             "Discord is up to date",
             &installed,
             None,
@@ -64,7 +63,7 @@ pub fn sections() -> Vec<Tree> {
       } => {
          let mut kids = vec![
             heading(
-               badge(Color::Error.argb(), 52.0, "!"),
+               badge(Color::Error.argb(), 0xFFFF_FFFF, 52.0, "!"),
                "Update failed",
                &format!("Discord {}", build.version_name),
                None,
@@ -78,7 +77,7 @@ pub fn sections() -> Vec<Tree> {
       State::Handed(build) => {
          card(vec![
             heading(
-               badge(GREEN, 52.0, "\u{2713}"),
+               badge(Role::Positive.argb(), 0xFFFF_FFFF, 52.0, "\u{2713}"),
                "Ready to install",
                &format!("Discord {}", build.version_name),
                None,
@@ -104,7 +103,7 @@ fn offer(build: &Build, installed: &str) -> Tree {
    };
    card(vec![
       heading(
-         badge(BLURPLE, 52.0, ICON_RELOAD),
+         badge(Role::Brand.argb(), Role::OnBrand.argb(), 52.0, ICON_RELOAD),
          &format!("Discord {}", build.version_name),
          &subtitle,
          None,
@@ -143,18 +142,18 @@ fn running(build: &Build, progress: &Progress, installed: &str) -> Tree {
    });
    card(vec![
       heading(
-         badge(BLURPLE, 52.0, ICON_RELOAD),
+         badge(Role::Brand.argb(), Role::OnBrand.argb(), 52.0, ICON_RELOAD),
          "Updating Discord",
          &versions,
          Some(label(
             &format!("{}%", progress.percent()),
             22.0,
             700,
-            BLURPLE,
+            Role::Brand.argb(),
          )),
       ),
       column(8.0, vec![
-         bar(progress.fraction(), 8.0, BLURPLE),
+         bar(progress.fraction(), 8.0, Role::Brand.argb()),
          row(8.0, vec![
             grow(label(
                &format!(
@@ -188,7 +187,7 @@ fn steps(progress: &Progress, failed: bool) -> Tree {
       .map(|(index, step)| {
          let (fraction, state, color) = if index < progress.at {
             let state = step.size.map_or_else(|| "done".to_owned(), tenths);
-            (1.0, state, GREEN)
+            (1.0, state, Role::Positive.argb())
          } else if failed {
             (
                fraction_of(progress, index),
@@ -200,12 +199,12 @@ fn steps(progress: &Progress, failed: bool) -> Tree {
             (
                fraction_of(progress, index),
                format!("{} / {}", tenths(fetched), tenths(size)),
-               BLURPLE,
+               Role::Brand.argb(),
             )
          } else {
-            (0.5, "working\u{2026}".to_owned(), BLURPLE)
+            (0.5, "working\u{2026}".to_owned(), Role::Brand.argb())
          };
-         let state_color = if color == BLURPLE {
+         let state_color = if index == progress.at && !failed {
             Color::Muted.argb()
          } else {
             color
@@ -261,7 +260,7 @@ fn megabytes(bytes: usize) -> String {
 
 fn check(text_value: &str) -> Tree {
    row(10.0, vec![
-      fixed(label("\u{2713}", 14.0, 700, GREEN), 16.0),
+      fixed(label("\u{2713}", 14.0, 700, Role::Positive.argb()), 16.0),
       grow(label(text_value, 14.0, 400, Color::Text.argb())),
    ])
 }

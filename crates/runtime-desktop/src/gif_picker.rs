@@ -1,6 +1,7 @@
 //! Plugin buttons beside the GIF picker's search bar.
 
 use std::{
+   cell::Cell,
    ffi::c_void,
    panic::{
       self,
@@ -11,6 +12,10 @@ use std::{
       Mutex,
       OnceLock,
       PoisonError,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
    },
 };
 
@@ -63,6 +68,7 @@ const POSITION_ABSOLUTE: u8 = 1;
 const SELECT_REMS: f32 = 10.0;
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   hook_front_page(image, ix);
    let found = match crate::located::get("gif_picker::gif_picker", || gif_picker::gif_picker(ix)) {
       Ok(found) => found,
       Err(err) => {
@@ -70,6 +76,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
+   hook_search(image, ix, found.render);
    // Call-site hooks only rewrite x86 calls, and arm64 keeps the bar hook.
    if let Some(site) = found.header_row.filter(|_| crate::X86_CODE) {
       // SAFETY: runs from `prepare` before Discord's threads, and `row` takes
@@ -88,24 +95,273 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    hook_bar(image, &found);
 }
 
+type FrontPageFn = unsafe extern "C" fn(*mut u64, usize, usize) -> *mut u64;
+
+static FRONT_PAGE: OnceLock<FrontPageFn> = OnceLock::new();
+/// Set when a plugin's select changed what the picker shows, so the next
+/// picker skips Discord's session cache of its categories and trending tile
+/// and fetches them again.
+static REFETCH: AtomicBool = AtomicBool::new(false);
+
+fn hook_front_page(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let at = match crate::located::get("gif_picker::gif_front_page", || {
+      gif_picker::gif_front_page(ix)
+   }) {
+      Ok(at) => at,
+      Err(err) => {
+         log::warn!("gif picker: {err}, a provider change shows on the next start");
+         return;
+      },
+   };
+   // SAFETY: runs from `prepare` before Discord's threads, and `front_page`
+   // has the read's signature with the return slot first.
+   if let Some(orig) = unsafe {
+      crate::hook_sret::<FrontPageFn>(
+         image,
+         at,
+         front_page as *const () as usize,
+         "gif picker: front page hook failed",
+      )
+   } {
+      let _ = FRONT_PAGE.set(orig);
+   }
+}
+
+/// The front page cache read, answering a miss (`u64::MAX` in the slot's
+/// first word) once after [`REFETCH`] is set, so Discord fetches and caches
+/// it again.
+unsafe extern "C" fn front_page(out: *mut u64, client: usize, format: usize) -> *mut u64 {
+   if REFETCH.swap(false, Ordering::Relaxed) {
+      // SAFETY: `out` is the caller's return slot, whose first word is the
+      // `None` niche the read itself writes on a miss.
+      unsafe { out.write(u64::MAX) };
+      return out;
+   }
+   let orig = *FRONT_PAGE
+      .get()
+      .expect("the detour only runs once FRONT_PAGE is set");
+   // SAFETY: the call's own arguments.
+   unsafe { orig(out, client, format) }
+}
+
+type SearchFn = unsafe extern "C" fn(*mut u8, *mut RawString, *mut c_void);
+type QueryChangedFn = unsafe extern "C" fn(*mut u8, *mut c_void, *mut c_void);
+type SpawnFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize) -> *mut u8;
+type RenderFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut c_void, *mut c_void) -> *mut u8;
+
+/// Rust's `String` as Discord lays it out.
+#[repr(C)]
+struct RawString {
+   capacity: usize,
+   bytes:    *const u8,
+   len:      usize,
+}
+
+/// What the picker last searched for.
+#[derive(Clone)]
+enum Searched {
+   /// The search field's text, which its change handler reads again.
+   Field,
+   /// A category's name.
+   Text(Box<[u8]>),
+}
+
+static SEARCH: OnceLock<SearchFn> = OnceLock::new();
+static QUERY_CHANGED: OnceLock<QueryChangedFn> = OnceLock::new();
+static SPAWN: OnceLock<SpawnFn> = OnceLock::new();
+static RENDER: OnceLock<RenderFn> = OnceLock::new();
+/// The open picker and what its results are for, `None` on its front page.
+static SEARCHED: Mutex<Option<(usize, Searched)>> = Mutex::new(None);
+/// Set when the picker's next draw searches again for [`SEARCHED`].
+static SEARCH_AGAIN: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+   /// Whether the change handler running now spawned a search.
+   static SPAWNED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn hook_search(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, render: usize) {
+   let found = match crate::located::get("gif_picker::gif_search", || gif_picker::gif_search(ix)) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("gif picker: {err}, a provider change goes back to the picker's front page");
+         return;
+      },
+   };
+   // SAFETY: runs from `prepare` before Discord's threads, and each detour
+   // takes its target's arguments, the builder's and the render's with the
+   // return slot first.
+   unsafe {
+      let Some(search) = crate::hook::<SearchFn>(
+         image,
+         found.search,
+         searched as *const () as usize,
+         "gif search",
+      ) else {
+         return;
+      };
+      let Some(changed) = crate::hook::<QueryChangedFn>(
+         image,
+         found.query_changed,
+         query_changed as *const () as usize,
+         "gif search field",
+      ) else {
+         return;
+      };
+      let Some(spawn) = crate::hook_sret::<SpawnFn>(
+         image,
+         found.spawn,
+         spawned as *const () as usize,
+         "gif picker: search task hook failed",
+      ) else {
+         return;
+      };
+      let _ = (
+         SEARCH.set(search),
+         QUERY_CHANGED.set(changed),
+         SPAWN.set(spawn),
+      );
+      if let Some(orig) = crate::hook_sret::<RenderFn>(
+         image,
+         render,
+         rendered as *const () as usize,
+         "gif picker: render hook failed",
+      ) {
+         let _ = RENDER.set(orig);
+      }
+   }
+}
+
+/// `GifPicker::search`, noting the text a category searches for.
+unsafe extern "C" fn searched(picker: *mut u8, query: *mut RawString, cx: *mut c_void) {
+   // SAFETY: `query` points to the `String` the caller moves in, read before
+   // the search takes it.
+   let text = unsafe {
+      query.as_ref().and_then(|query| {
+         (query.len <= query.capacity && query.len < 4096 && !query.bytes.is_null())
+            .then(|| Box::<[u8]>::from(std::slice::from_raw_parts(query.bytes, query.len)))
+      })
+   };
+   *lock(&SEARCHED) = text
+      .filter(|text| !text.is_empty())
+      .map(|text| (picker as usize, Searched::Text(text)));
+   let orig = *SEARCH
+      .get()
+      .expect("the detour only runs once SEARCH is set");
+   // SAFETY: the call's own arguments.
+   unsafe { orig(picker, query, cx) };
+}
+
+/// The search field's change handler, noting whether it searched or went
+/// back to the front page.
+unsafe extern "C" fn query_changed(picker: *mut u8, window: *mut c_void, cx: *mut c_void) {
+   SPAWNED.set(false);
+   let orig = *QUERY_CHANGED
+      .get()
+      .expect("the detour only runs once QUERY_CHANGED is set");
+   // SAFETY: the call's own arguments.
+   unsafe { orig(picker, window, cx) };
+   *lock(&SEARCHED) = SPAWNED.get().then_some((picker as usize, Searched::Field));
+}
+
+unsafe extern "C" fn spawned(
+   out: *mut u8,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
+) -> *mut u8 {
+   SPAWNED.set(true);
+   let orig = *SPAWN.get().expect("the detour only runs once SPAWN is set");
+   // SAFETY: forwards every register argument the builder may take.
+   unsafe { orig(out, a1, a2, a3, a4, a5) }
+}
+
+/// The picker's render, first searching again when a provider change asked
+/// for it.
+unsafe extern "C" fn rendered(
+   out: *mut u8,
+   picker: *mut u8,
+   window: *mut c_void,
+   cx: *mut c_void,
+) -> *mut u8 {
+   if SEARCH_AGAIN.swap(false, Ordering::Relaxed) {
+      let again = lock(&SEARCHED)
+         .as_ref()
+         .filter(|(at, _)| *at == picker as usize)
+         .map(|(_, searched)| searched.clone());
+      match again {
+         Some(Searched::Field) => {
+            if let Some(&orig) = QUERY_CHANGED.get() {
+               // SAFETY: the render's own picker, window and `Context`, which
+               // the handler takes as its subscription does.
+               unsafe { orig(picker, window, cx) };
+            }
+         },
+         Some(Searched::Text(text)) => {
+            if let Some(&orig) = SEARCH.get() {
+               // ponytail: leaks the text once per provider change, since the
+               // task reads it after this returns and a capacity of 0 never
+               // frees it.
+               let text = Box::leak(text);
+               let mut query = RawString {
+                  capacity: 0,
+                  bytes:    text.as_ptr(),
+                  len:      text.len(),
+               };
+               // SAFETY: the render's own `&mut GifPicker` and `Context`, and
+               // a `String` that borrows leaked bytes, which dropping it
+               // never frees.
+               unsafe { orig(picker, &raw mut query, cx) };
+            }
+         },
+         None => {},
+      }
+   }
+   let orig = *RENDER
+      .get()
+      .expect("the detour only runs once RENDER is set");
+   // SAFETY: the call's own arguments.
+   unsafe { orig(out, picker, window, cx) }
+}
+
+/// What a provider change does to the open picker: searches again for what
+/// it shows, or closes and opens it again to load its front page.
+fn refresh() {
+   // Also makes the front page the picker goes back to load again.
+   REFETCH.store(true, Ordering::Relaxed);
+   if RENDER.get().is_some() && lock(&SEARCHED).is_some() {
+      SEARCH_AGAIN.store(true, Ordering::Relaxed);
+   } else {
+      reopen();
+   }
+}
+
+/// Closes and opens the picker through Discord's own Ctrl+G.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+fn reopen() {
+   crate::gpui_shortcuts::press_after_input(&[b"g", b"g"]);
+}
+
+/// Linux arm64 has no key dispatch to press Ctrl+G with, so the next picker
+/// shows the change.
+#[cfg(not(any(x86_desktop, target_os = "macos")))]
+const fn reopen() {}
+
 type ChildFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *mut RawDiv) -> *mut RawDiv;
 
 static ROW_CHILD: OnceLock<ChildFn> = OnceLock::new();
 
-/// `Div::child(out, header, row)`, with the buttons added to the end of `row`
-/// first so they follow the search input.
+/// `Div::child(out, header, row)`, with the buttons floated over the end of
+/// `row` first. 2.0.101321's row is a block div around the bar, which would
+/// stack children pushed after it under the input.
 unsafe extern "C" fn row(out: *mut RawDiv, header: *mut RawDiv, child: *mut RawDiv) -> *mut RawDiv {
    let orig = *ROW_CHILD
       .get()
       .expect("the detour only runs once ROW_CHILD is set");
    if !child.is_null() {
-      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-         with_div(child, |div| {
-            cells()
-               .into_iter()
-               .fold(div, |div, (cell, _)| push_div(div, cell))
-         });
-      }));
+      let _ = panic::catch_unwind(AssertUnwindSafe(|| join(child)));
    }
    // SAFETY: the call's own arguments.
    unsafe { orig(out, header, child) }
@@ -146,6 +402,10 @@ pub fn set_button(button: Button, menu: Vec<MenuEntry>) {
       .find(|known| known.button.id == button.id)
    {
       Some(known) => {
+         let chosen = |menu: &[MenuEntry]| menu.iter().position(|row| row.on);
+         if chosen(&known.menu) != chosen(&menu) {
+            REFETCH.store(true, Ordering::Relaxed);
+         }
          known.button = button;
          known.menu = menu;
       },
@@ -307,6 +567,7 @@ unsafe fn select_changed(
          option.on = at == row;
       }
       drop(buttons);
+      refresh();
       // The plugin runs off Discord's UI thread.
       let _ = std::thread::Builder::new()
          .name("sunbird-gif-menu".into())

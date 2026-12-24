@@ -6,7 +6,6 @@ use std::{
    ffi::c_void,
    ptr,
    sync::{
-      Arc,
       Mutex,
       OnceLock,
       PoisonError,
@@ -55,7 +54,8 @@ type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawAn
 static INPUT: OnceLock<ComposerInput> = OnceLock::new();
 static ORIG_FIELD: OnceLock<RenderFn> = OnceLock::new();
 static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
-static PENDING: Mutex<Vec<Edit>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+static NEXT: AtomicU64 = AtomicU64::new(0);
 /// The channel whose message box the active window drew last, 0 before one
 /// is drawn. Linux and macOS read the store without its WAL, where the
 /// `selected` row lags until Phoenix checkpoints.
@@ -63,26 +63,38 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 type Authorize = Box<dyn FnOnce(u64) -> bool + Send>;
 
-struct Edit {
-   channel:   u64,
-   text:      Arc<String>,
-   done:      mpsc::Sender<()>,
-   authorize: Option<Authorize>,
+struct Request {
+   id:      u64,
+   channel: u64,
+   action:  Action,
 }
 
-impl Edit {
+enum Action {
+   Read(mpsc::Sender<String>),
+   Insert {
+      text:  String,
+      focus: bool,
+      done:  mpsc::Sender<()>,
+      authorize: Option<Authorize>,
+   },
+}
+
+impl Request {
    fn take_on_draw(&self, channel: u64) -> bool {
       // An active window drawing a different channel cancels a scoped edit.
-      self.channel == channel || self.authorize.is_some()
+      self.channel == channel || matches!(&self.action, Action::Insert { authorize: Some(_), .. })
    }
 
-   fn apply(self, channel: u64, insert: impl FnOnce(&str) -> bool) {
+   fn apply(self, channel: u64, insert: impl FnOnce(&str) -> bool) -> bool {
+      let Action::Insert { text, done, focus, authorize } = self.action else { return false };
       if self.channel == channel
-         && self.authorize.is_none_or(|authorize| authorize(channel))
-         && insert(&self.text)
+         && authorize.is_none_or(|authorize| authorize(channel))
+         && insert(&text)
       {
-         let _ = self.done.send(());
+         let _ = done.send(());
+         return focus;
       }
+      false
    }
 }
 
@@ -151,6 +163,64 @@ unsafe extern "C" fn field_detour(
 }
 
 pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
+   request(desktop, |done| {
+      Action::Insert {
+         text: text.to_owned(),
+         focus: false,
+         authorize: None,
+         done,
+      }
+   })
+}
+
+pub fn text(desktop: &Desktop) -> Option<String> {
+   request(desktop, Action::Read).ok()
+}
+
+pub fn located() -> bool {
+   INPUT.get().is_some()
+}
+
+/// Inserts `text` into `channel`'s message box when it next draws and gives
+/// the box the focus, for GPUI's own thread, which [`insert`] refuses since it
+/// waits on that draw.
+pub fn queue(channel: u64, text: &str) {
+   enqueue(channel, Action::Insert {
+      text:  text.to_owned(),
+      focus: true,
+      done:  mpsc::channel().0,
+      authorize: None,
+   }, super::buttons::invalidate_composers);
+}
+
+/// Whether [`drawn_channel`] follows the open channel.
+pub fn tracks_channel() -> bool {
+   INPUT.get().is_some()
+}
+
+/// [`DRAWN`], once a message box was drawn.
+pub fn drawn_channel() -> Option<u64> {
+   Some(DRAWN.load(Ordering::Relaxed)).filter(|&channel| channel != 0)
+}
+
+fn enqueue(channel: u64, action: Action, redraw: impl FnOnce()) -> u64 {
+   let id = NEXT.fetch_add(1, Ordering::Relaxed);
+   PENDING
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push(Request {
+         id,
+         channel,
+         action,
+      });
+   redraw();
+   id
+}
+
+fn request<T>(
+   desktop: &Desktop,
+   make: impl FnOnce(mpsc::Sender<T>) -> Action,
+) -> Result<T, UiRefusal> {
    INPUT.get().ok_or(UiRefusal::NotFoundInThisBuild)?;
    if UI_THREAD
       .get()
@@ -163,13 +233,7 @@ pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
       .channel
       .and_then(|id| id.parse().ok())
       .ok_or(UiRefusal::Failed)?;
-   request(
-      channel,
-      text,
-      Duration::from_secs(1),
-      super::buttons::invalidate_composers,
-      None,
-   )
+   request_once(channel, Duration::from_secs(1), super::buttons::invalidate_composers, make)
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -184,70 +248,47 @@ pub fn insert_scoped(
    {
       return false;
    }
-   request(
-      channel, text, timeout, super::buttons::invalidate_composers, Some(Box::new(authorize)),
-   ).is_ok()
+   request_scoped(channel, text, timeout, super::buttons::invalidate_composers, Box::new(authorize)).is_ok()
 }
 
-pub fn located() -> bool {
-   INPUT.get().is_some()
-}
-
-/// Inserts `text` into `channel`'s message box when it next draws, for
-/// GPUI's own thread, which [`insert`] refuses since it waits on that draw.
-pub fn queue(channel: u64, text: &str) {
-   let (done, _) = mpsc::channel();
-   PENDING
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .push(Edit {
-         channel,
-         text: Arc::new(text.to_owned()),
-         done,
-         authorize: None,
-      });
-   super::buttons::invalidate_composers();
-}
-
-/// [`DRAWN`], once a message box was drawn.
-pub fn drawn_channel() -> Option<u64> {
-   Some(DRAWN.load(Ordering::Relaxed)).filter(|&channel| channel != 0)
-}
-
-fn request(
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn request_scoped(
    channel: u64,
    text: &str,
    timeout: Duration,
    redraw: impl FnOnce(),
-   authorize: Option<Authorize>,
+   authorize: Authorize,
 ) -> Result<(), UiRefusal> {
+   request_once(channel, timeout, redraw, |done| Action::Insert {
+      text: text.to_owned(),
+      focus: false,
+      done,
+      authorize: Some(authorize),
+   })
+}
+
+fn request_once<T>(
+   channel: u64,
+   timeout: Duration,
+   redraw: impl FnOnce(),
+   make: impl FnOnce(mpsc::Sender<T>) -> Action,
+) -> Result<T, UiRefusal> {
    let (done, reply) = mpsc::channel();
-   let text = Arc::new(text.to_owned());
-   PENDING
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .push(Edit {
-         channel,
-         text: Arc::clone(&text),
-         done,
-         authorize,
-      });
-   redraw();
-   if reply.recv_timeout(timeout).is_ok() {
-      return Ok(());
+   let action = make(done);
+   let inserting = matches!(action, Action::Insert { .. });
+   let id = enqueue(channel, action, redraw);
+   if let Ok(value) = reply.recv_timeout(timeout) {
+      return Ok(value);
    }
    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(index) = pending
-      .iter()
-      .position(|edit| Arc::ptr_eq(&edit.text, &text))
-   {
+   if let Some(index) = pending.iter().position(|request| request.id == id) {
       pending.remove(index);
-      return Err(UiRefusal::Failed);
+   } else if inserting {
+      // The render claimed this edit. A retry must never insert it twice.
+      drop(pending);
+      return reply.recv().map_err(|_| UiRefusal::Failed);
    }
-   // The render already claimed this edit. Report its actual outcome, so
-   // retrying a timeout can never insert the same text twice.
-   drop(pending);
-   reply.recv().map_err(|_| UiRefusal::Failed)
+   Err(UiRefusal::Failed)
 }
 
 /// The host borrows its String and synchronously copies the selected bytes.
@@ -358,24 +399,58 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       unsafe { pane.add(input.editor).cast::<u64>().read_unaligned() },
       LIST_DRAWN.get(),
    );
-   let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-   if !pending.iter().any(|edit| edit.take_on_draw(channel as u64)) {
+   let requests: Vec<_> = PENDING
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .extract_if(.., |request| request.take_on_draw(channel as u64))
+      .collect();
+   if requests.is_empty() {
       return;
    }
    let cx = ptr::with_exposed_provenance::<*mut c_void>(cx);
-   let edits: Vec<_> = pending
-      .extract_if(.., |edit| edit.take_on_draw(channel as u64))
-      .collect();
-   drop(pending);
    // SAFETY: the pane owns this editor entity. Its render has returned and
    // released its child leases. The Context still borrows the App.
    let (editor, app) = unsafe { (pane.add(input.editor), cx.read()) };
-   for edit in edits {
-      edit.apply(channel as u64, |text| {
-         // SAFETY: as above, on GPUI's thread.
-         unsafe { insert_text(input.insert, editor, app, text) }
-      });
+   // Read once before any edits scheduled for the same draw.
+   let text = requests
+      .iter()
+      .any(|op| matches!(op.action, Action::Read(_)))
+      .then(|| {
+         // SAFETY: the pane still owns this unleased editor on GPUI's thread.
+         unsafe { crate::modal::editor_text(app, editor) }
+      })
+      .flatten();
+   let mut focus = false;
+   for request in requests {
+      match request.action {
+         Action::Read(done) => {
+            if let Some(text) = &text {
+               let _ = done.send(text.clone());
+            }
+         },
+         Action::Insert { .. } => {
+            focus |= request.apply(channel as u64, |text| {
+               // SAFETY: as above, on GPUI's thread.
+               unsafe { insert_text(input.insert, editor, app, text) }
+            });
+         },
+      }
    }
+
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   if focus {
+      // SAFETY: the live Window this render draws into, on GPUI's thread, and
+      // the pane's editor `Entity`, which opens with its id.
+      unsafe {
+         crate::ctrl_enter::focus(
+            window.cast_mut().cast::<u8>(),
+            editor.cast::<u64>().read_unaligned(),
+         );
+      }
+   }
+   // Linux arm64 has no rich text focus to give.
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   let _ = focus;
 }
 
 #[cfg(test)]
@@ -386,14 +461,18 @@ mod tests {
    fn scoped_edits_only_reach_the_matching_native_editor_after_authorization() {
       for (drawn, approved, expected) in [(6, true, true), (6, false, false), (7, true, false)] {
          let (done, reply) = mpsc::channel();
-         let edit = Edit {
+         let edit = Request {
+            id: 0,
             channel: 6,
-            text: Arc::new("one fragment".to_owned()),
-            done,
-            authorize: Some(Box::new(move |channel| {
-               assert_eq!(channel, 6);
-               approved
-            })),
+            action: Action::Insert {
+               text: "one fragment".to_owned(),
+               focus: false,
+               done,
+               authorize: Some(Box::new(move |channel| {
+                  assert_eq!(channel, 6);
+                  approved
+               })),
+            },
          };
          assert!(edit.take_on_draw(drawn));
          edit.apply(drawn, |text| {
@@ -419,17 +498,21 @@ mod tests {
             edit.apply(CHANNEL, |_| true);
          });
       };
-      assert!(request(CHANNEL, "fixture", Duration::ZERO, redraw, Some(Box::new(|_| true))).is_ok());
+      assert!(request_scoped(CHANNEL, "fixture", Duration::ZERO, redraw, Box::new(|_| true)).is_ok());
    }
 
    #[test]
    fn unscoped_edits_keep_waiting_and_timeouts_remove_unclaimed_requests() {
       const UNCLAIMED: u64 = u64::MAX - 2;
       let (done, _) = mpsc::channel();
-      let edit = Edit { channel: 8, text: Arc::new(String::new()), done, authorize: None };
+      let edit = Request {
+         id: 0,
+         channel: 8,
+         action: Action::Insert { text: String::new(), focus: false, done, authorize: None },
+      };
       assert!(!edit.take_on_draw(9));
       assert!(edit.take_on_draw(8));
-      let result = request(UNCLAIMED, "fixture", Duration::ZERO, || {}, Some(Box::new(|_| true)));
+      let result = request_scoped(UNCLAIMED, "fixture", Duration::ZERO, || {}, Box::new(|_| true));
       assert!(matches!(result, Err(UiRefusal::Failed)));
       assert!(!PENDING.lock().unwrap().iter().any(|edit| edit.channel == UNCLAIMED));
    }

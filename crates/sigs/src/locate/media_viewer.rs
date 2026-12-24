@@ -16,6 +16,7 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -80,6 +81,206 @@ pub fn avatar_viewer(ix: &Index<'_>) -> Found<AvatarViewer> {
       copy,
       save,
    })
+}
+
+/// GPUI's cursor names in discriminant order. The unset style is a sentinel
+/// (0xff on Linux), so it says nothing about the last valid cursor.
+pub fn hidden_cursor(ix: &Index<'_>) -> Found<u8> {
+   let tags = ix
+      .text(b"Arrow IBeam Crosshair ")
+      .into_iter()
+      .filter_map(|start| cursor_tag(ix.image.read(start, 512)?))
+      .collect::<Vec<_>>();
+   crate::one("CursorStyle::None", &tags)
+}
+
+fn cursor_tag(names: &[u8]) -> Option<u8> {
+   let end = names.windows(5).position(|part| part == b" None")?;
+   let mut count = 0u8;
+   for name in names[..end].split(|&byte| byte == b' ') {
+      if !name.first()?.is_ascii_uppercase() || !name.iter().all(u8::is_ascii_alphabetic) {
+         return None;
+      }
+      count = count.checked_add(1)?;
+   }
+   Some(count)
+}
+
+/// The viewer's own view, which only the functions opening it name.
+const VIEW: &[u8] = b"discord_desktop_media_viewer::view::Viewer";
+
+/// What opens the viewer, and the avatar source it takes.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Opener {
+   /// `fn(source: &mut ViewerSource, layers: &mut Vec<_>, &mut Window, &mut
+   /// App) -> bool`, taking both by value through their address.
+   pub open:   usize,
+   /// `ViewerSource::Avatar`'s tag, in the source's first word.
+   pub avatar: u64,
+   /// Its `user_id`.
+   pub user:   usize,
+   /// The tag of its `guild_id: Option<u64>`.
+   pub guild:  usize,
+}
+
+/// The `avatar_viewer` op's one caller turns a source into a `ViewerStart`,
+/// and the function showing that names the view. The opener hands it no
+/// message to scroll from, a zero third argument.
+pub fn opener(ix: &Index<'_>, viewer: &AvatarViewer) -> Found<Opener> {
+   let op = ix.func(viewer.build)?.callers().one("avatar_viewer op")?;
+   let views = ix.funcs(
+      ix.text(VIEW)
+         .into_iter()
+         .flat_map(|hit| ix.loads_of(hit..hit + 1))
+         .map(|(site, _)| site),
+   );
+   let resolve = op
+      .callers()
+      .filter(|func| func.callers().and(&views).iter().next().is_some())
+      .one("viewer source resolver")?;
+   let show = resolve
+      .callers()
+      .and(&views)
+      .one("function showing the viewer")?;
+   let flag = ix.isa.arg(2).ok_or("no argument registers")?;
+   let open = show
+      .callers()
+      .filter(|func| {
+         const THUNK: usize = 16;
+         let steps = func.steps();
+         let mut passes = false;
+         if steps.len() <= THUNK {
+            flow::walk(ix.isa, &steps, |_, step, regs| {
+               passes |= matches!(step.op, Op::Call(to) | Op::Jump(to) if to == show.start)
+                  && regs[usize::from(flag)] == Val::Imm(0);
+            });
+         }
+         passes
+      })
+      .one("viewer opener")?;
+   let (avatar, user, guild) = avatar_source(ix, &resolve, op.start)?;
+   Ok(Opener {
+      open: open.start,
+      avatar,
+      user,
+      guild,
+   })
+}
+
+/// The avatar source's tag and its user and guild fields, from the case of
+/// `resolve`'s jump table that calls `op` with them.
+fn avatar_source(ix: &Index<'_>, resolve: &Func<'_>, op: usize) -> Found<(u64, usize, usize)> {
+   const CASES: usize = 16;
+   let steps = resolve.steps();
+   let call = steps
+      .iter()
+      .position(|step| step.op == Op::Call(op))
+      .ok_or("the resolver does not call the op directly")?;
+   let (jump, table) = steps
+      .iter()
+      .enumerate()
+      .find_map(|(at, step)| {
+         let Op::Addr { reg, target } = step.op else {
+            return None;
+         };
+         steps[at + 1..]
+            .iter()
+            .take(3)
+            .any(|step| {
+               matches!(step.op, Op::LoadIndexed { base, scale: 4, size: 4, .. } if base == reg)
+            })
+            .then_some((at, target))
+      })
+      .ok_or("the resolver has no jump table")?;
+   // A niche enum: each tag is its case with the top bit set.
+   let flips = |step: &Step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Btc));
+   let source = steps[..jump]
+      .iter()
+      .rev()
+      .find_map(|step| {
+         match step.op {
+            Op::Load {
+               base, offset: 0, ..
+            } => Some(base),
+            _ => None,
+         }
+      })
+      .filter(|_| steps[..jump].iter().any(flips))
+      .ok_or("the source's tag is not read as a niche")?;
+   let (case, start) = (0..CASES)
+      .map_while(|case| {
+         let offset = ix.image.read(table + 4 * case, 4)?.try_into().ok()?;
+         let target =
+            table.checked_add_signed(isize::try_from(i32::from_le_bytes(offset)).ok()?)?;
+         (resolve.start..resolve.end)
+            .contains(&target)
+            .then_some((case, target))
+      })
+      .filter(|&(_, target)| target <= steps[call].at)
+      .max_by_key(|&(_, target)| target)
+      .ok_or("no case of the resolver reaches the op")?;
+   let mut held = [None; 32];
+   let mut source = Some(source);
+   for step in steps[..call].iter().filter(|step| step.at >= start) {
+      let loaded = match step.op {
+         Op::Load {
+            base, offset, size, ..
+         } if Some(base) == source && size == 8 => usize::try_from(offset).ok(),
+         Op::Move { src, .. } => held[usize::from(src)],
+         _ => None,
+      };
+      for (reg, slot) in held.iter_mut().enumerate() {
+         if step.writes & 1 << reg != 0 {
+            *slot = loaded;
+         }
+      }
+      source = source.filter(|reg| step.writes & 1 << reg == 0);
+   }
+   let field = |index| ix.isa.arg(index).and_then(|reg| held[usize::from(reg)]);
+   let (Some(user), Some(guild)) = (field(2), field(3)) else {
+      return Err("the avatar source's fields do not reach the op".to_owned());
+   };
+   Ok(((1 << 63) | case as u64, user, guild))
+}
+
+/// The file of the viewer's own view.
+const VIEW_FILE: &str = "src/viewer/view.rs";
+
+/// `fn(&mut Viewer, scale: f32, anchor: &Option<Point<Pixels>>, &mut
+/// Context)`, which every way to zoom the whole picture ends in: the one
+/// function of the view's file that tests its anchor.
+pub fn set_zoom(ix: &Index<'_>) -> Found<usize> {
+   // Win64 counts the scale among the arguments, System V apart from them.
+   let anchor = match ix.isa {
+      Isa::X86_64 { win64 } => ix.isa.arg(if win64 { 2 } else { 1 }),
+      _ => return Err("the anchor is read off x86-64 only".to_owned()),
+   }
+   .ok_or("no argument registers")?;
+   let zoom = ix
+      .source(VIEW_FILE)
+      .filter(|func| {
+         let mut kept = None;
+         func.steps().iter().any(|step| {
+            match step.op {
+               Op::Move { dst, src } if src == anchor && kept.is_none() => kept = Some(dst),
+               Op::CmpMem {
+                  base,
+                  offset: 0,
+                  size: 4,
+                  value: 1,
+               } => return Some(base) == kept,
+               _ => {},
+            }
+            false
+         })
+      })
+      .one("function setting the viewer's zoom")?;
+   // The lens's detour forwards four arguments, all in registers.
+   if crate::locate::stack_arity(ix, &zoom).is_some() {
+      return Err("the viewer's zoom takes more than four arguments".to_owned());
+   }
+   crate::locate::entry_hookable(ix, zoom.start)?;
+   Ok(zoom.start)
 }
 
 const RSI: Reg = 6;
@@ -377,4 +578,19 @@ fn fields<const N: usize>(ix: &Index<'_>, anchor: &[u8], names: [&[u8]; N]) -> F
       *slot = offset;
    }
    Ok(offsets)
+}
+
+#[cfg(test)]
+mod cursor_tests {
+   use super::cursor_tag;
+
+   #[test]
+   fn counts_the_names_before_none() {
+      assert_eq!(
+         cursor_tag(b"Arrow IBeam Crosshair Progress Noneother"),
+         Some(4)
+      );
+      assert_eq!(cursor_tag(b"Arrow IBeam Crosshair Progress"), None);
+      assert_eq!(cursor_tag(b"Arrow IBeam Crosshair \0garbage None"), None);
+   }
 }

@@ -707,7 +707,7 @@ fn vector_move(image: &Image<'_>, step: &Step) -> Option<VectorMove> {
 }
 
 /// The element width of an x86 `rep movs` string copy.
-fn rep_width(image: &Image<'_>, step: &Step) -> Option<usize> {
+pub(super) fn rep_width(image: &Image<'_>, step: &Step) -> Option<usize> {
    let width = match step.native {
       Native::X86(iced_x86::Mnemonic::Movsb) => 1,
       Native::X86(iced_x86::Mnemonic::Movsq) => 8,

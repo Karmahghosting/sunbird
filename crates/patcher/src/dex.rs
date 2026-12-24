@@ -1,7 +1,7 @@
-//! Forces Phoenix to launch. The launcher method that falls back to the React
-//! Native client is found by its log string, since names are obfuscated per
-//! build, and made to return true. Phoenix's host name table is found the
-//! same way.
+//! Forces Phoenix to launch. The launcher method, which picks Phoenix only
+//! when the saved launch client is `"phoenix"`, is found by that string and
+//! its shape, since names are obfuscated per build, and made to return true.
+//! Phoenix's host name table is found by its strings too.
 
 use std::collections::HashMap;
 
@@ -20,7 +20,13 @@ use pokedex::{
 
 use crate::Error;
 
-const ANCHOR: &str = "Phoenix didn't stay up for 3 launches";
+const ANCHOR: &str = "phoenix";
+/// 360201 renamed `ContextWrapper` to `Context` and dropped the crash-loop log
+/// line that used to find it.
+const LAUNCHER_PROTOTYPES: [&str; 2] = [
+   "(Landroid/content/Context;)Z",
+   "(Landroid/content/ContextWrapper;)Z",
+];
 /// One entry of the host name table, which no other code holds.
 const TABLE_ANCHOR: &str = "Networking.request ";
 /// The same entry in the table 357204 and later keep as lines.
@@ -264,7 +270,13 @@ fn assign(
 /// Makes the launcher method return true, or `None` when this dex does not
 /// hold it.
 pub fn patch(dex: Dex) -> Result<Option<Vec<u8>>, Error> {
-   let methods = loading(&dex, |text| text.starts_with(ANCHOR))?;
+   let methods = loading(&dex, |text| text == ANCHOR)?
+      .into_iter()
+      .filter(|method| {
+         method.class() == "Lcom/discord/phoenix_launch/PhoenixLaunch;"
+            && LAUNCHER_PROTOTYPES.contains(&method.prototype())
+      })
+      .collect::<Vec<_>>();
    let method = match &methods[..] {
       [] => return Ok(None),
       [method] => method,

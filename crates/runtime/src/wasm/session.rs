@@ -92,6 +92,10 @@ const IO_PER_PLUGIN: usize = 8;
 /// How long an I/O thread waits for work before it exits.
 const IDLE: Duration = Duration::from_secs(30);
 
+/// Another step held a plugin's store past the wait, so the call never ran.
+#[derive(Debug)]
+pub struct Busy;
+
 pub(crate) struct Live {
    pub(crate) store:    Store<Guest>,
    pub(crate) instance: Arc<Exports>,
@@ -133,6 +137,10 @@ impl Session {
       lock(&self.jobs).clear();
       let dead = lock(&self.live).take();
       drop(dead);
+      // A recording the plugin started still takes the next key otherwise.
+      if let Some(platform) = crate::platform() {
+         platform.cancel_shortcut_recording(&self.shared.name);
+      }
    }
 
    /// Queues async work, run by the executor.
@@ -169,25 +177,34 @@ impl Session {
    /// when the store is gone, busy past [`LOCK_WAIT`], or trapped.
    pub(crate) fn blocking<R>(
       self: &Arc<Self>,
+      hook: &str,
       call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
    ) -> Option<R> {
-      let live = self.hold(Some(LOCK_WAIT))?;
-      self.run_held(live, call)
+      self.blocking_or_busy(true, hook, call).ok().flatten()
    }
 
-   /// Like [`Self::blocking`], returning `None` immediately when the session
-   /// lock is held so UI threads never wait on plugins.
-   pub(crate) fn try_blocking<R>(
+   /// Like [`Self::blocking`], telling a store another step still holds apart
+   /// from one that is gone or trapped. Without `wait`, a held store is busy
+   /// at once, so UI threads never wait on plugins.
+   pub(crate) fn blocking_or_busy<R>(
       self: &Arc<Self>,
+      wait: bool,
+      hook: impl std::fmt::Display,
       call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
-   ) -> Option<R> {
-      let live = self.try_hold()?;
-      self.run_held(live, call)
+   ) -> Result<Option<R>, Busy> {
+      let live = if wait {
+         self.hold(Some(LOCK_WAIT))
+      } else {
+         self.try_hold()
+      }
+      .ok_or(Busy)?;
+      Ok(self.run_held(live, hook, call))
    }
 
    fn run_held<R>(
       self: &Arc<Self>,
       mut live: Held<'_>,
+      hook: impl std::fmt::Display,
       call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
    ) -> Option<R> {
       let host = host()?;
@@ -197,14 +214,21 @@ impl Session {
       arm(store, BLOCKING_BUDGET);
       host.clock.enter();
       let started = Instant::now();
-      let (outcome, woken) = Caller::block_on(
+      let (outcome, woken, parked) = Caller::block_on(
          self,
          store.run_concurrent(async |accessor| call(accessor, &instance).await),
       );
       host.clock.leave();
       let took = started.elapsed();
       if took > BLOCKING_SLOW {
-         log::warn!("[{}] a blocking hook took {took:?}", self.shared.name);
+         let cpu = thread_cpu().map_or_else(
+            || "unavailable".to_owned(),
+            |now| format!("{:?}", now.saturating_sub(store.data().cpu_at)),
+         );
+         log::warn!(
+            "[{}] blocking {hook} took {took:?} (thread CPU {cpu}, parked {parked:?})",
+            self.shared.name
+         );
       }
       store.data_mut().blocking = false;
       let (value, failed) = match outcome {
@@ -284,6 +308,7 @@ impl Session {
       let dead = (failed.is_some() || refused.is_some())
          .then(|| live.take())
          .flatten();
+      super::pages::flush(self);
       drop(live);
       drop(dead);
       if let Some(err) = failed {
@@ -473,9 +498,8 @@ struct Caller {
 }
 
 impl Caller {
-   /// Polls `future` on this thread, and whether a wake came in its last poll
-   /// or after it.
-   fn block_on<T>(session: &Arc<Session>, future: impl Future<Output = T>) -> (T, bool) {
+   /// Returns the output, whether a wake came in, and time waiting for wakes.
+   fn block_on<T>(session: &Arc<Session>, future: impl Future<Output = T>) -> (T, bool, Duration) {
       let caller = Arc::new(Self {
          session: Arc::downgrade(session),
          thread:  thread::current(),
@@ -486,16 +510,23 @@ impl Caller {
       // `run_concurrent` polls the call before the other tasks, so a wake from
       // an earlier poll may be for a task the last poll never reached.
       let mut woken = false;
+      let mut parked = Duration::ZERO;
       let output = loop {
          woken |= caller.state.swap(POLLING, Ordering::AcqRel) == WOKEN;
          if let Poll::Ready(output) = future.as_mut().poll(&mut Context::from_waker(&waker)) {
             break output;
          }
          while caller.state.load(Ordering::Acquire) == POLLING {
+            let at = Instant::now();
             thread::park();
+            parked += at.elapsed();
          }
       };
-      (output, caller.state.swap(DONE, Ordering::AcqRel) == WOKEN || woken)
+      (
+         output,
+         caller.state.swap(DONE, Ordering::AcqRel) == WOKEN || woken,
+         parked,
+      )
    }
 }
 

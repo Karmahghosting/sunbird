@@ -28,9 +28,43 @@ pub use slots::{
 };
 
 use crate::{
+   ThemeSpec,
    color::Color,
    css::ThemeMode,
+   elements::props::Len,
 };
+
+/// Mobile's radius slider runs from 0 to 200 percent in steps of five.
+pub const RADIUS_STEP: u16 = 5;
+pub const MAX_RADIUS: u16 = 200;
+
+/// The saved override or the theme's resolved scale, in dark and light mode.
+#[must_use]
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   reason = "bounded to 0..=200"
+)]
+pub fn radii(theme: Option<&ThemeSpec>, saved: Option<u16>) -> [u8; 2] {
+   let grid = |percent: u16| {
+      (((percent.min(MAX_RADIUS) + RADIUS_STEP / 2) / RADIUS_STEP) * RADIUS_STEP) as u8
+   };
+   if let Some(percent) = saved {
+      return [grid(percent); 2];
+   }
+   let Some(spec) = theme else { return [100; 2] };
+   let elements = std::cell::LazyCell::new(|| spec.elements());
+   [ThemeMode::Dark, ThemeMode::Light].map(|mode| {
+      let resolved = spec.resolve(mode);
+      if let Some(scale) = resolved.radius_scale {
+         grid((scale * 100.0).round() as u16)
+      } else if elements.get(resolved.mode).root_radius() == Some(Len::Px(0.0)) {
+         0
+      } else {
+         100
+      }
+   })
+}
 
 /// One color slot as Phoenix stores it: red, green, blue, alpha in `0.0..=1.0`.
 pub type Rgba = [f32; 4];
@@ -84,4 +118,32 @@ pub fn from_rgba(rgba: Rgba) -> Color {
       byte
    });
    Color::rgba(r, g, b, a)
+}
+
+#[test]
+fn radius_respects_mode_variables_and_final_corners() {
+   let scales = |css| radii(Some(&ThemeSpec::parse_css(css)), None);
+   assert_eq!(
+      scales(":root { --n: 75%; --radius-scale: var(--n) }"),
+      [75; 2]
+   );
+   assert_eq!(
+      scales("@media (prefers-color-scheme: light) { #root::box { border-radius: 0 } }"),
+      [100, 0]
+   );
+   assert_eq!(scales("#root::box { border-top-left-radius: 0 }"), [100; 2]);
+   assert_eq!(
+      scales("#root::box { border-radius: 0; border-top-left-radius: 0dpx }"),
+      [0; 2]
+   );
+   assert_eq!(
+      scales("#root::box { border-radius: 0; border-top-right-radius: 2px }"),
+      [100; 2]
+   );
+   assert_eq!(
+      scales("#root::box { border-radius: 4px } #root::box { border-radius: 0 }"),
+      [0; 2]
+   );
+   assert_eq!(scales("#root > *::box { border-radius: 0 }"), [100; 2]);
+   assert_eq!(radii(None, Some(214)), [200; 2]);
 }

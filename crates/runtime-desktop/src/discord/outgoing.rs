@@ -1250,7 +1250,7 @@ fn start(runtime: &Runtime, job: Job) -> Option<Flight> {
    };
    let method = STANDARD_METHODS[usize::from(request.method)];
    let logged = matches!(trace, Trace::Full)
-      .then(|| traffic::start(method, &request.path, &request.headers, &request.body)).flatten();
+      .then(|| traffic::start(method, &request.url, &request.headers, &request.body)).flatten();
    if let Some(logged) = logged {
       traffic::sent_for_plugin(logged);
    }

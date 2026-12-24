@@ -438,12 +438,15 @@ fn picked_fields(ix: &Index<'_>, render: usize, menu_name: usize) -> Found<Field
    let regs = regs_of(ix, &steps);
    let mut loads = Vec::new();
    let mut lent = Vec::new();
-   for (step, regs) in steps.iter().zip(&regs) {
+   // On Intel macOS the picker reloads the GIF from its frame before cloning
+   // the URL and copying the dimensions.
+   for (at, step) in steps.iter().enumerate() {
+      let field = |reg| arg_offset(unspilled(&steps, &regs, at, val(&regs[at], reg)));
       match step.op {
          Op::Load {
             base, offset, size, ..
-         } => loads.extend(arg_offset(val(regs, base)).map(|field| (field + offset, size))),
-         Op::Call(_) => lent.extend(arg_offset(val(regs, second)).filter(|&field| field > 0)),
+         } => loads.extend(field(base).map(|field| (field + offset, size))),
+         Op::Call(_) => lent.extend(field(second).filter(|&field| field > 0)),
          _ => {},
       }
    }

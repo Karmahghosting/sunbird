@@ -72,6 +72,9 @@ pub struct ChannelSidebar {
    pub publish_site: Option<usize>,
    /// `f32 rail()`, the server rail's width.
    pub rail:         usize,
+   /// `f32 left(f32 width)`, where the render puts the resize handle:
+   /// `width - rail() - 4`. `None` on builds that inline it.
+   pub handle:       Option<usize>,
    pub gate:         HandleGate,
 }
 
@@ -157,6 +160,7 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
       return Err(format!("sidebar rail width {rail:#x} is no small function"));
    }
    let (gate, publish_site) = covered(ix, &publish, width.start)?;
+   let handle = handle_left(ix, rail)?;
    Ok(ChannelSidebar {
       width: width.start,
       column: column.start,
@@ -164,8 +168,43 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
       publish: publish.start,
       publish_site,
       rail,
+      handle,
       gate,
    })
+}
+
+/// The small function calling only `rail` that nothing but the function
+/// loading the resize handle's id calls.
+fn handle_left(ix: &Index<'_>, rail: usize) -> Found<Option<usize>> {
+   let (load, _) = exact_load(ix, SIDEBAR_HANDLE_ID)?;
+   let render = ix
+      .function(load)
+      .ok_or_else(|| format!("the sidebar handle id load at {load:#x} is in no function"))?;
+   let mut found = ix
+      .func(rail)?
+      .flat_callers()
+      .filter(|func| func.size() <= SMALL)
+      .into_iter()
+      .filter(|func| {
+         let callers = func.callers();
+         matches!(flat_calls(func)[..], [(_, callee)] if callee == rail)
+            && !callers.is_empty()
+            && callers.iter().all(|caller| caller.start == render.start)
+      })
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   match found[..] {
+      [] => Ok(None),
+      [handle] => Ok(Some(handle)),
+      _ => {
+         Err(format!(
+            "{} functions place the sidebar handle in {render:?}",
+            found.len()
+         ))
+      },
+   }
 }
 
 /// Whether `func` runs to its one `ret` without branching, as the width
@@ -270,56 +309,41 @@ pub struct PublishedColumn {
    pub edges: Vec<usize>,
 }
 
-/// [`PublishedColumn`]: the one small function besides `column` calling a
-/// small reader and then `rail()`, and its calls that follow a `rail()` call.
+/// Finds the published column by its use in computing the sidebar's right edge.
 ///
-/// arm64 builds end it in a jump to an outlined epilogue, which calls nothing.
+/// Both the column and a padded variant subtract the rail from a width read.
+/// Only the column itself has callers adding the rail back. The reader may
+/// inline a state copy on Intel Macs.
 pub fn published_column(ix: &Index<'_>, sidebar: &ChannelSidebar) -> Found<PublishedColumn> {
-   let small = |func: usize| ix.func(func).is_ok_and(|func| func.size() <= SMALL);
-   let mut found = ix
-      .func(sidebar.rail)?
-      .flat_callers()
-      .filter(|func| func.size() <= SMALL && func.start != sidebar.column)
-      .into_iter()
-      .filter(|func| {
-         matches!(
-            flat_calls(func)[..],
-            [(_, read), (_, rail)]
-               if rail == sidebar.rail && ![sidebar.width, rail].contains(&read) && small(read)
-         )
-      })
-      .collect::<Vec<_>>();
-   found.sort_unstable_by_key(|func| func.start);
-   found.dedup_by_key(|func| func.start);
-   let func = one("published channel column width", &found)?;
-   let mut edges = Vec::new();
-   for site in func.flat_call_sites() {
-      let caller = ix
-         .function(site)
-         .ok_or_else(|| format!("the published column call {site:#x} is in no function"))?;
-      let calls = caller.calls_at();
-      let Some(at) = calls.iter().position(|&(at, _)| at == site) else {
+   let mut found = None;
+   for func in ix.func(sidebar.rail)?.flat_callers() {
+      if func.size() > SMALL || func.start == sidebar.column {
          continue;
-      };
-      let direct = caller
-         .steps()
-         .iter()
-         .any(|step| step.at == site && matches!(step.op, Op::Call(_)));
-      if direct && at > 0 && calls[at - 1].1 == sidebar.rail {
-         edges.push(site);
+      }
+      let [(_, read), (_, rail)] = flat_calls(&func)[..] else { continue };
+      if rail != sidebar.rail || [sidebar.width, rail].contains(&read) || ix.func(read).is_err() {
+         continue;
+      }
+      let mut edges = Vec::new();
+      for caller in func.flat_callers() {
+         let mut previous = None;
+         for step in caller.steps() {
+            if let Some(target) = caller.callee(&step) {
+               if target == func.start && previous == Some(rail) && matches!(step.op, Op::Call(_)) {
+                  edges.push(step.at);
+               }
+               previous = Some(target);
+            }
+         }
+      }
+      if !edges.is_empty() {
+         if found.is_some() {
+            return Err("ambiguous published channel width".to_owned());
+         }
+         found = Some(PublishedColumn { func: func.start, edges });
       }
    }
-   edges.sort_unstable();
-   edges.dedup();
-   if edges.is_empty() {
-      return Err(format!(
-         "no call to the published column {func:?} adds the rail back"
-      ));
-   }
-   Ok(PublishedColumn {
-      func: func.start,
-      edges,
-   })
+   found.ok_or_else(|| "no published column adds the rail back".to_owned())
 }
 
 /// Whether `func` branches on its third argument past the return slot before
@@ -593,6 +617,8 @@ pub struct ChannelToolbar {
    /// `button(out, id, id_len, icon: u16, tooltip: &mut SharedString,
    /// selected, _, cx) -> out`, the toolbar icon button builder.
    pub button:       usize,
+   /// Windows 2.0.101989 passes the app immediately after the selected flag.
+   pub short_button: bool,
    /// `append(out, &mut toolbar, &mut button) -> out`, which pushes the button
    /// into the toolbar in place and then moves the toolbar to `out`.
    pub append:       usize,
@@ -612,7 +638,21 @@ pub struct ChannelToolbar {
 /// takes the id, sets its click handler, and appends it to the toolbar it
 /// returns with the last call before its first return past the build.
 pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
-   let (load, members_id) = exact_load(ix, TOOLBAR_MEMBERS_ID)?;
+   if ix.isa != (Isa::X86_64 { win64: true }) {
+      let (load, id) = exact_load(ix, TOOLBAR_MEMBERS_ID)?;
+      return toolbar_at(ix, load, id);
+   }
+   // Windows 2.0.101989 reuses the member list id in other views.
+   let loads = ix
+      .text(TOOLBAR_MEMBERS_ID)
+      .into_iter()
+      .flat_map(|at| ix.loads_of(at..at + 1));
+   super::one_decoded("members toolbar", loads, |(load, id)| {
+      toolbar_at(ix, load, id)
+   })
+}
+
+fn toolbar_at(ix: &Index<'_>, load: usize, members_id: usize) -> Found<ChannelToolbar> {
    let toolbar = ix
       .function(load)
       .ok_or_else(|| format!("the members button id load at {load:#x} is in no function"))?;
@@ -702,13 +742,45 @@ pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
           scratch buffers"
       ));
    }
+   let short_button = short_toolbar_button(ix, button)?;
    Ok(ChannelToolbar {
       button,
+      short_button,
       append,
       members_id,
       button_size,
       toolbar_size,
       on_click,
+   })
+}
+
+/// Distinguish the Windows builders by their complete trailing argument layout.
+fn short_toolbar_button(ix: &Index<'_>, button: usize) -> Found<bool> {
+   Ok(if ix.isa == (Isa::X86_64 { win64: true }) {
+      let func = ix.func(button)?;
+      match super::stack_arity(ix, &func) {
+         Some(8) => false,
+         Some(7) => {
+            let mut sizes = [0; 3];
+            flow::walk(ix.isa, &super::framed_steps(&func), |_, step, vals| {
+               if let Op::Load {
+                  base, offset, size, ..
+               } = step.op
+                  && let Val::Stack(at) = vals[usize::from(base)]
+                  && let Some(arg @ 4..=6) = super::stack_arg(ix, at + offset)
+               {
+                  sizes[arg - 4] = sizes[arg - 4].max(size);
+               }
+            });
+            if sizes != [8, 1, 8] {
+               return Err("unrecognized toolbar button arguments".into());
+            }
+            true
+         },
+         _ => return Err("unknown toolbar button signature".into()),
+      }
+   } else {
+      false
    })
 }
 
@@ -1502,4 +1574,44 @@ fn item_field(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
    fields.sort_unstable();
    fields.dedup();
    one("list item label field", &fields).ok()
+}
+
+#[test]
+fn only_the_published_column_has_a_caller_adding_the_rail_back() {
+   use crate::index::test_image::{BASE, macho};
+
+   let find = |second_edge: u32| {
+      // Two column functions make identical calls. Only one is used to
+      // compute the right edge unless the second caller also reads the rail.
+      const RET: u32 = 0xD65F_03C0;
+      let code = [
+         0x9100_03FD, RET, // rail
+         0x9100_03FD, RET, // reader
+         0x97FF_FFFE, 0x97FF_FFFB, RET, // reader, rail
+         0x97FF_FFFB, 0x97FF_FFF8, RET, // reader, rail
+         0x97FF_FFF6, 0x97FF_FFF9, RET, // rail, column
+         second_edge, 0x97FF_FFF9, RET, // optional rail, padded column
+      ];
+      let bytes = code.into_iter().flat_map(u32::to_le_bytes).collect();
+      let image = macho(bytes, &[1, 8, 8, 12, 12, 12]);
+      let ix = Index::new(&image, Isa::Aarch64);
+      let sidebar = ChannelSidebar {
+         rail:         BASE,
+         width:        0,
+         column:       0,
+         column_site:  0,
+         publish:      0,
+         publish_site: None,
+         handle:       None,
+         gate:         HandleGate::Call {
+            covered: 0,
+            site:    0,
+         },
+      };
+      published_column(&ix, &sidebar)
+   };
+   let column = find(0xD503_201F).unwrap(); // nop
+   assert_eq!(column.func, BASE + 16);
+   assert_eq!(column.edges, [BASE + 44]);
+   assert!(find(0x97FF_FFF3).is_err()); // bl rail
 }

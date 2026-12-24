@@ -379,12 +379,18 @@ if [ -n "\$crc" ] && [ "\${1:-}" != --update ] && [ -z "\${SUNBIRD_SELF_UPDATED:
    rm -f "\$tmp"
 fi
 unset SUNBIRD_SELF_UPDATED
+# An explicit build choice in install-discord.sh takes precedence over
+# an update in the copy until the chosen app has been copied successfully.
+newer_copy() {
+   [ -d "\$copy" ] && ! grep -qx reinstall "\$home/stamp" 2>/dev/null &&
+      version_gt "\$(bundle_build "\$copy")" "\$(bundle_build "\$discord")"
+}
 # The Discord build this start runs: the copy, when Discord's updater left a
 # newer build in it than Discord Phoenix has (the rebuild below keeps it), else
 # Discord Phoenix's. One the newest loader no longer runs on gets the last
 # loader that did, which the site keeps at its root for every channel.
 build=\$(bundle_build "\$discord")
-if [ -d "\$copy" ] && version_gt "\$(bundle_build "\$copy")" "\$(bundle_build "\$discord")"; then
+if newer_copy; then
    build=\$(bundle_build "\$copy")
 fi
 case \$build in *[!0-9.]* | .* | *.) build= ;; esac
@@ -445,7 +451,7 @@ if needs_rebuild; then
    done
    if [ -n "\$locked" ] && needs_rebuild; then
       source=\$discord
-      if [ -d "\$copy" ] && version_gt "\$(bundle_build "\$copy")" "\$(bundle_build "\$discord")"; then
+      if newer_copy; then
          source=\$copy
       fi
       tmp=\$(mktemp -d "\$home/Sunbird.XXXXXX")
@@ -598,6 +604,9 @@ fi
 # Discord without Sunbird.
 echo "Downloading Sunbird${channel:+ ($channel)}..."
 rm -f "$home/version"
+if [ -n "${SUNBIRD_SELECTED_BUILD:-}" ]; then
+   echo reinstall >"$home/stamp"
+fi
 SUNBIRD_CHANNEL=$channel "$app/Contents/MacOS/sunbird" --update
 if [ -f "$home/libphoenix.dylib" ]; then
    echo "Sunbird is installed at $app. Quit Discord, then open Sunbird from there or Spotlight."

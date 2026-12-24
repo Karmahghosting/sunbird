@@ -104,6 +104,8 @@ impl Repo {
 struct Entry {
    name:        String,
    #[serde(default)]
+   version:     Option<String>,
+   #[serde(default)]
    description: String,
    #[serde(default)]
    warning:     Option<String>,
@@ -151,6 +153,7 @@ impl Entry {
          .transpose()?;
       Ok(Listed {
          name: self.name,
+         version: self.version,
          description: self.description,
          warning: self.warning.filter(|warning| !warning.is_empty()),
          platform: self.platform,
@@ -654,12 +657,14 @@ mod tests {
    #[test]
    fn reads_site_and_release_indexes() {
       let site = br#"[
-         {"name": "translate", "description": "Translates", "warning": ""},
+         {"name": "translate", "description": "Translates", "warning": "", "version": "1.2.3"},
          {"name": "shader", "description": "Shades", "format": "wasm",
           "platform": ["linux-x86_64"]}
       ]"#;
       let listed = parse_index(INDEX, site).unwrap();
       assert_eq!(listed.len(), 2);
+      assert_eq!(listed[0].version.as_deref(), Some("1.2.3"));
+      assert_eq!(listed[1].version, None);
       assert_eq!(listed[0].warning, None);
       assert_eq!(listed[0].repo.as_deref(), Some(INDEX));
       assert_eq!(

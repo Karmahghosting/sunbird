@@ -121,8 +121,8 @@ const SETUP: usize = 8;
 pub const MOST_ARGS: usize = 8;
 
 /// The one call that takes the render's return slot and two of the render's
-/// locals, the stack `Div` and the `Rc`, as its arguments, set up by the steps
-/// just before it.
+/// locals, the stack `Div` and the `Rc` (from 2.0.101989 the element made from
+/// it), as its arguments, set up by the steps just before it.
 fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
    let (Some(slot_reg), Some(div_reg), Some(rc_reg)) =
       (isa.slot(), isa.slot_arg(0), isa.slot_arg(1))
@@ -151,14 +151,14 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
       held[at] = holds(slot_reg);
       at += 1;
    });
-   // The steps setting up the call at `at`: those after the previous call.
+   // Where the steps setting up the call at `at` start: after the previous
+   // call.
    let setup = |at: usize| {
       let from = at.saturating_sub(SETUP);
-      let after = steps[from..at]
+      steps[from..at]
          .iter()
          .rposition(|step| matches!(step.op, Op::Call(_)))
-         .map_or(from, |call| from + call + 1);
-      &steps[after..at]
+         .map_or(from, |call| from + call + 1)
    };
    // What last wrote `reg` among `steps`.
    let last_write = |steps: &[Step], reg: Reg| {
@@ -167,14 +167,20 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
          .rposition(|step| step.writes & 1 << reg != 0)
          .map(|at| (at, steps[at].op))
    };
-   // Whether `reg` holds the address of one of the frame's locals, which
-   // arm64 forms in two adds past 4 KB.
-   let local = |steps: &[Step], reg: Reg| {
-      let mut steps = steps;
+   // Whether `reg` holds the address of one of the frame's locals when the
+   // call at `at` runs, which arm64 forms in two adds past 4 KB. From
+   // 2.0.101989 the stack `Div`'s address comes from a callee-saved register
+   // set before earlier calls.
+   let local = |at: usize, mut reg: Reg| {
+      let (mut from, mut to) = (setup(at), at);
       loop {
-         match last_write(steps, reg) {
+         match last_write(&steps[from..to], reg) {
             Some((_, Op::Offset { base, .. })) if frames.contains(&Some(base)) => return true,
-            Some((at, Op::Offset { base, .. })) if base == reg => steps = &steps[..at],
+            Some((at, Op::Offset { base, .. })) if base == reg => to = from + at,
+            Some((at, Op::Move { src, .. })) if isa.caller_saved() & 1 << src == 0 => {
+               (from, to) = (0, from + at);
+               reg = src;
+            },
             _ => return false,
          }
       }
@@ -183,12 +189,11 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
       .iter()
       .enumerate()
       .filter(|&(at, call)| {
-         let setup = setup(at);
          matches!(call.op, Op::Call(_))
             && (isa == Isa::Aarch64 || CALL_LENS.contains(&call.len))
             && held[at]
-            && local(setup, div_reg)
-            && local(setup, rc_reg)
+            && local(at, div_reg)
+            && local(at, rc_reg)
       })
       .filter_map(|(_, call)| {
          match call.op {

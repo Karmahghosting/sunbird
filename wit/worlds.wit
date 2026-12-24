@@ -17,6 +17,7 @@ world base {
    import ui;
    import tweaks;
    import appearance;
+   import sounds;
    import commands;
    import regex;
    import json;
@@ -57,6 +58,14 @@ world with-soundboard-preview {
    import soundboard-preview;
 }
 
+world with-database {
+   import database;
+}
+
+world with-files {
+   import files;
+}
+
 world with-messages {
    import messages;
 }
@@ -69,6 +78,10 @@ world with-gateway-send {
    import gateway-send;
 }
 
+world with-global-shortcuts {
+   import global-shortcuts;
+}
+
 /// Everything a plugin can import or export. A plugin's own world exports only the handlers it
 /// implements; the host takes each one but `lifecycle` as optional.
 world plugin {
@@ -78,12 +91,18 @@ world plugin {
    include with-http;
    include with-soundboard-media;
    include with-soundboard-preview;
+   include with-database;
+   include with-files;
    include with-messages;
    include with-native;
    include with-gateway-send;
+   include with-global-shortcuts;
    export settings-handler;
    export ui-handler;
    export menu-handler;
+   export click-handler;
+   export edited-handler;
+   export lens-handler;
    export commands-handler;
    export arguments-handler;
    export suggestions-handler;
@@ -98,4 +117,5 @@ world plugin {
    export voice-join-handler;
    export account-handler;
    export gateway-send-handler;
+   export dm-list-handler;
 }

@@ -39,6 +39,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 struct Exchange {
    id:               u64,
    method:           String,
+   api_base:         String,
    /// Under the API base, with the query.
    path:             String,
    /// Unix milliseconds.
@@ -143,10 +144,10 @@ fn log() -> MutexGuard<'static, VecDeque<Exchange>> {
    LOG.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Logs a request to `path` while the debug shell listens, returning its id
+/// Logs a request to `url` while the debug shell listens, returning its id
 /// for [`finish`].
-pub fn start(method: &str, path: &str, sent: &[(String, String)], body: &[u8]) -> Option<u64> {
-   start_exchange(method, path, body.len(), Some((sent, body)))
+pub fn start(method: &str, url: &str, sent: &[(String, String)], body: &[u8]) -> Option<u64> {
+   start_exchange(method, url, body.len(), Some((sent, body)))
 }
 
 /// Records timings and body lengths for a scoped media upload, without headers or payloads.
@@ -154,10 +155,21 @@ pub fn start_metadata(method: &str, path: &str, size: usize) -> Option<u64> {
    start_exchange(method, path, size, None)
 }
 
-fn start_exchange(method: &str, path: &str, size: usize, payload: Option<(&[(String, String)], &[u8])>) -> Option<u64> {
+fn start_exchange(method: &str, url: &str, size: usize, payload: Option<(&[(String, String)], &[u8])>) -> Option<u64> {
    if !remote::listening() {
       return None;
    }
+   let (base, path) = if payload.is_none() && url.starts_with('/') && !url.starts_with("//") {
+      ("", url)
+   } else {
+      let path = crate::discord::api_path(url)?;
+      let base = url.strip_suffix(path)?;
+      // Never retain URL credentials or a query containing an API-looking path.
+      if base.contains(['@', '?', '#']) {
+         return None;
+      }
+      (base, path)
+   };
    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
    let time = SystemTime::now()
       .duration_since(UNIX_EPOCH)
@@ -167,6 +179,7 @@ fn start_exchange(method: &str, path: &str, size: usize, payload: Option<(&[(Str
    let entry = Exchange {
       id,
       method: method.to_owned(),
+      api_base: base.to_owned(),
       path: path.to_owned(),
       time,
       request: payload.map_or_else(|| Body::withheld(size), |(_, body)| Body::of(path, body)),
@@ -241,9 +254,10 @@ pub fn list() -> Reply {
    )
 }
 
-/// One logged request with its bodies.
+/// One logged request. Credential values were discarded before storage, so
+/// the remote protocol’s unredact flag cannot reveal them.
 #[must_use]
-pub fn entry(id: &str) -> Reply {
+pub fn entry(id: &str, _unredact: bool) -> Reply {
    let log = log();
    id.parse::<u64>()
       .ok()
@@ -270,6 +284,12 @@ mod tests {
       let _shell = remote::testing::hold();
       remote::set_flag(true);
       remote::testing::listen();
+      for url in [
+         "https://user:pass@example.org/api/v9/test",
+         "https://example.org/?next=/api/v9/test",
+      ] {
+         assert!(start("GET", url, &[], b"").is_none());
+      }
       let headers = vec![
          ("Authorization".to_owned(), TOKEN.to_owned()),
          ("X-Super-Properties".to_owned(), "props".to_owned()),
@@ -291,8 +311,10 @@ mod tests {
       let id = serde_json::from_str::<serde_json::Value>(&listed).unwrap()[0]["id"]
          .as_u64()
          .unwrap();
-      let detail = text(&entry(&id.to_string()));
+      let detail = text(&entry(&id.to_string(), false));
       let parsed = serde_json::from_str::<serde_json::Value>(&detail).unwrap();
+      assert_eq!(parsed["api_base"], "https://discord.com/api/v9");
+      assert_eq!(parsed["path"], "/channels/1/messages?limit=50");
       assert_eq!(parsed["request"]["text"], "{\"q\":1}");
       assert_eq!(parsed["response"]["status"], 200);
       assert_eq!(parsed["response"]["body"]["text"], "[{\"id\":\"2\"}]");
@@ -307,6 +329,7 @@ mod tests {
       for reply in [listed, detail] {
          assert!(!reply.contains(TOKEN));
       }
+      assert!(!text(&entry(&id.to_string(), true)).contains(TOKEN));
    }
 
    #[test]
@@ -341,7 +364,7 @@ mod tests {
       sent_for_plugin(id);
       response_headers(id, &[("x-private-example".to_owned(), "header-fixture".to_owned())]);
       finish(id, 201, b"response-fixture", Duration::from_millis(12));
-      let detail = text(&entry(&id.to_string()));
+      let detail = text(&entry(&id.to_string(), true));
       let parsed: serde_json::Value = serde_json::from_str(&detail).unwrap();
       assert_eq!(parsed["method"], "POST");
       assert_eq!(parsed["request"]["size"], 123);

@@ -3,7 +3,7 @@ param($disk)
 $names = "discord.com", "gateway.discord.gg", "remote-auth-gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net", "status.discord.com", "latency.discord.media"
 Add-Content -Path "$env:windir\System32\drivers\etc\hosts" -Value ($names | ForEach-Object { "10.0.2.100 $_" })
 
-$authority = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2("$disk\fake\ca.pem")
+$authority = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2("$disk\profile\ca.pem")
 $roots = New-Object System.Security.Cryptography.X509Certificates.X509Store("Root", "LocalMachine")
 $roots.Open("ReadWrite")
 $roots.Add($authority)
@@ -45,8 +45,10 @@ public class Credentials {
 }
 "@
 
+$account = (Get-Content -Raw "$disk\profile\session.json" | ConvertFrom-Json).user_id
+$token = (Get-Content -Raw "$disk\profile\microcord.json" | ConvertFrom-Json).me
 foreach ($service in "com.discord.libdiscord.storage", "com.discord.libdiscord.storage.integrated") {
-   foreach ($name in "1:token", "multi:1:token") {
-      [Credentials]::Put("$name.$service", $name, ("0" * 70))
+   foreach ($name in "${account}:token", "multi:${account}:token") {
+      [Credentials]::Put("$name.$service", $name, $token)
    }
 }

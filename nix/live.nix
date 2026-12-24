@@ -1,9 +1,8 @@
-# Starts the pinned Discord for Linux with Sunbird's loader in a VM, signed into the account of
-# plugin-harness's Discord (`plugin-harness serve`), and runs the harness's probe against it. The
-# VM has no network: Discord's own names resolve to a TLS proxy in front of the harness.
+# Phoenix and the harness share a Microcord instance in an isolated NixOS VM.
 {
   pkgs,
   harness,
+  backend,
   loader,
   plugins,
   tls,
@@ -89,6 +88,7 @@ pkgs.testers.runNixOSTest {
       uid = 1000;
     };
     environment.systemPackages = [
+      pkgs.jq
       pkgs.curl
       pkgs.libsecret
       pkgs.sway
@@ -104,8 +104,6 @@ pkgs.testers.runNixOSTest {
   testScript = ''
 
     machine.wait_for_unit("multi-user.target")
-    machine.succeed("systemd-run --unit=harness-discord ${plugin-harness} serve 127.0.0.1:8080")
-    machine.wait_for_open_port(8080)
     machine.wait_for_open_port(443)
     machine.succeed("loginctl enable-linger alice")
     machine.wait_for_file("/run/user/1000/bus")
@@ -117,15 +115,17 @@ pkgs.testers.runNixOSTest {
         " 'printf check | ${keyring}/bin/gnome-keyring-daemon --replace --foreground --unlock --components=secrets'"
     )
     machine.wait_until_succeeds("${as} busctl --user status org.freedesktop.secrets", timeout=60)
+    machine.succeed(
+        "${as} systemd-run --user --unit=microcord --working-directory=/home/alice ${pkgs.runtimeShell} -ec"
+        " 'source ${backend} discord 8080; wait'"
+    )
+    machine.wait_for_file("/home/alice/discord/microcord.json", timeout=90)
+    account = machine.succeed("jq -r .user_id /home/alice/discord/session.json").strip()
     for service in ["com.discord.libdiscord.storage", "com.discord.libdiscord.storage.integrated"]:
-        for name in ["1:token", "multi:1:token"]:
+        for name in [f"{account}:token", f"multi:{account}:token"]:
             machine.succeed(
-                f"${as} sh -c 'printf %070d 0 | secret-tool store --label={name} application rust-keyring service {service} target default username {name}'"
+                f"${as} sh -c 'jq -jr .me /home/alice/discord/microcord.json | secret-tool store --label={name} application rust-keyring service {service} target default username {name}'"
             )
-    held = "${as} secret-tool lookup application rust-keyring service com.discord.libdiscord.storage target default username 1:token"
-    machine.succeed(f"{held} | grep -q 0")
-    machine.succeed("${as} mkdir /home/alice/discord")
-    machine.succeed("${as} ${plugin-harness} sign-in /home/alice/discord")
     machine.succeed("${as} mkdir -p /home/alice/discord/sunbird/plugins")
     machine.succeed("${as} sh -c 'cp ${plugins}/plugins/*.wasm /home/alice/discord/sunbird/plugins/'")
     # The probe installs the canary itself, and a first start would open Sunbird's welcome dialog
@@ -137,7 +137,6 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_file("/run/user/1000/wayland-1")
     machine.succeed("${as} sh -c 'discord-with-sunbird > /home/alice/discord.log 2>&1 &'")
 
-    machine.succeed(f"{held} | grep -q 0")
     print(
         machine.succeed(
             "${as} ${plugin-harness} live 127.0.0.1:4242 /home/alice/discord 127.0.0.1:8080 discord-with-sunbird ${plugins}/plugins/canary.wasm"

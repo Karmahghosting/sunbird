@@ -73,6 +73,11 @@ interface stores {
    /// Message `id` as Discord last drew it in chat, which holds messages the cache never stored,
    /// else as the cache holds it. Desktop keeps drawn messages while a plugin decorates them.
    find-message: async func(id: snowflake) -> option<message>;
+   /// Only the copy Desktop last drew, without a cache search when it hasn't drawn one.
+   drawn-message: func(id: snowflake) -> option<message>;
+   /// The messages among `ids` that the cache of any account on this device holds, signed in or
+   /// not, where `sql` reads only the account in front.
+   held: async func(ids: list<snowflake>) -> result<list<snowflake>, string>;
 }
 
 interface gateway-handler {
@@ -91,10 +96,38 @@ interface rewrite {
    /// Only during `rewrite-handler.on-event`, else `too-late`.
    set-content: func(payload: borrow<payload>, text: string) -> result<_, gateway-error>;
    set-raw-json: func(payload: borrow<payload>, json: string) -> result<_, gateway-error>;
+   /// The account in front and, with parallel clients, the source store of
+   /// an observed gateway event. The store id is opaque and process-local.
+   record destination {
+      front: u64,
+      store: option<u64>,
+   }
+   /// Without a source (for history), none unless there is just one account.
+   destination-for: func(source: option<borrow<payload>>) -> option<destination>;
+   /// Like enqueue, limited to this destination while the same user stays in front.
+   enqueue-for: func(target: destination, event: string, json: string) -> result<_, gateway-error>;
+
    /// Feeds Discord's handler a payload no plugin sees, before its next event.
    enqueue: func(event: string, json: string) -> result<_, gateway-error>;
    /// Feeds Discord's handler a MESSAGE_UPDATE carrying `message` as it is now, edits included.
    enqueue-update: func(message: borrow<message>) -> result<_, gateway-error>;
+
+   /// Why `apply` left a payload out of Discord's store.
+   enum apply-error {
+      not-in-this-build,
+      bad-json,
+      /// It would point Discord at a host the plugin has no grant for.
+      refused,
+      /// Every store that ran the handler refused it.
+      rejected,
+      /// No signed-in account's store ran it within a minute.
+      expired,
+   }
+
+   /// `enqueue` for each of `payloads`, answered in the same order. A payload succeeds as soon
+   /// as any store takes it. After a minute no new store can try it, but running handlers
+   /// still get to answer before it is reported rejected or expired.
+   apply: async func(event: string, payloads: list<string>) -> list<result<_, apply-error>>;
 }
 
 interface rewrite-handler {

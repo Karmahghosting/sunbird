@@ -52,10 +52,12 @@ pub struct Release {
 
 #[derive(Default)]
 pub struct Releases {
-   pub available: BTreeMap<String, Release>,
+   pub available:   BTreeMap<String, Release>,
+   /// Only for the Android catalog, and only if no release explicitly matches.
+   pub unconfirmed: BTreeMap<String, Release>,
    // Old site archives can also list registry plugins. An incompatible
    // release must not make the installer fall back to that older copy.
-   pub names:     BTreeSet<String>,
+   pub names:       BTreeSet<String>,
 }
 
 fn parse(bytes: &[u8], origin: &str, loader: &str) -> Option<Releases> {
@@ -86,24 +88,30 @@ fn parse(bytes: &[u8], origin: &str, loader: &str) -> Option<Releases> {
          return None;
       }
       releases.names.insert(name.clone());
-      if !item.platform.supported()
-         || loader < index.minimum.as_str()
+      let candidates = if item.platform.supported() {
+         &mut releases.available
+      } else if item.platform.catalog_candidate() {
+         &mut releases.unconfirmed
+      } else {
+         continue;
+      };
+      if loader < index.minimum.as_str()
          || minimum.as_deref().is_some_and(|min| loader < min)
          || discord
             .as_deref()
             .is_some_and(crate::update::discord_outdated)
-         || releases
-            .available
+         || candidates
             .get(&name)
             .is_some_and(|old| !version.cmp_precedence(&old.version).is_gt())
       {
          continue;
       }
+      item.version = Some(version.to_string());
       item.download = Some(Download {
          url:    format!("{origin}/{name}/{version}/plugin.wasm"),
          sha256: Some(sha256),
       });
-      releases.available.insert(name, Release {
+      candidates.insert(name, Release {
          item,
          version,
          crc: crc32,
@@ -144,6 +152,10 @@ mod tests {
       let loader = "2026.12.06.2239-ad03d8db";
       let releases = parse(valid.as_bytes(), ORIGINS[0], loader).expect("valid index");
       assert_eq!(releases.available["test"].version, Version::new(1, 10, 0));
+      assert_eq!(
+         releases.available["test"].item.version.as_deref(),
+         Some("1.10.0")
+      );
       let prerelease = valid.replace("1.9.0", "1.10.0-rc.1");
       let selected = parse(prerelease.as_bytes(), ORIGINS[0], loader).expect("prerelease");
       assert_eq!(selected.available["test"].version, Version::new(1, 10, 0));

@@ -23,6 +23,15 @@ type Seen = (usize, Option<Arc<str>>);
 static LIVE: LazyLock<RwLock<BoundedCache<Seen>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_MESSAGES)));
 
+// TapTap needs the author even when no plugin decorates messages.
+fn needs_message() -> bool {
+   #[cfg(x86_desktop)]
+   if crate::role_colors::reads_rows() {
+      return true;
+   }
+   crate::double_click::active() || crate::accessories::active() || crate::members::HEADERS.active()
+}
+
 /// Notes the message a row is about to render. It is serialized once per
 /// allocation: an edit replaces the shared `Message`, so a new address means
 /// new content.
@@ -31,7 +40,7 @@ static LIVE: LazyLock<RwLock<BoundedCache<Seen>>> =
 ///
 /// `message` points to the live `Message` the row renders, for the call.
 pub unsafe fn rendering(message: *const u8, id: u64) {
-   if !crate::accessories::active() && !crate::members::HEADERS.active() {
+   if !needs_message() {
       return;
    }
    let at = message.addr();
@@ -49,7 +58,33 @@ pub unsafe fn rendering(message: *const u8, id: u64) {
    crate::headers::rendered(id, json.as_deref());
 }
 
+/// The channel of message `id`, whose row renders or did.
+#[cfg(x86_desktop)]
+pub fn channel(id: u64) -> Option<u64> {
+   #[derive(serde::Deserialize)]
+   struct Placed {
+      channel_id: String,
+   }
+   serde_json::from_str::<Placed>(&json(id)?)
+      .ok()?
+      .channel_id
+      .parse()
+      .ok()
+}
+
 /// The JSON of message `id` as its row last rendered it.
 pub fn json(id: u64) -> Option<Arc<str>> {
    LIVE.read().ok()?.get(id)?.1.clone()
+}
+
+#[cfg(test)]
+mod tests {
+   #[test]
+   fn double_taps_alone_need_the_message() {
+      assert!(!super::needs_message());
+      crate::double_click::set_wasm_active(true);
+      let needed = super::needs_message();
+      crate::double_click::set_wasm_active(false);
+      assert!(needed);
+   }
 }

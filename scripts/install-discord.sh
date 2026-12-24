@@ -540,9 +540,16 @@ $1"
    if [ -n "$pin" ]; then
       url=$(echo "$pin" | field url)
       version=$(echo "$pin" | field version)
-      allowed "$url" && pinned=1 &&
+      allowed "$url" && pinned=$version &&
          echo "$version (recommended, Sunbird supported)|$version|$url|$(echo "$pin" | field sha256)|$(echo "$pin" | field size)" >>"$list"
    fi
+   previous=$(printf '%s' "$pins" | tr -d '\n' |
+      sed -n "s/.*\"$os-$arch\": *{[^}]*\"previous\": *{\([^}]*\)}.*/\1/p" | field version)
+   unsupported() {
+      case $1 in '' | *[!0-9.]*) return 1 ;; esac
+      [ -n "$pinned" ] && [ "$1" != "$pinned" ] && [ "$1" != "$previous" ] &&
+         ! printf '%s\n' "$pins" | grep -Fq "\"$1\":"
+   }
    # Discord's release channels, kept apart from the Sunbird `channel`.
    for release in stable ptb canary development; do
       manifest=$(curl -fsS "https://discord.com/api/updates/distributions/phoenix/manifests/latest?channel=$release&platform=$platform&arch=$cdn_arch" 2>/dev/null) || continue
@@ -557,11 +564,18 @@ $1"
       awk -F'|' -v OFS='|' -v v="$installed" '$2 == v { $1 = $1 " [installed]" } 1' "$list" >"$list.new" && mv "$list.new" "$list"
       echo "Discord $installed is installed in $dir${installed_app:+/$installed_app}"
    fi
+   if [ -n "$sunbird" ] && unsupported "$installed"; then
+      echo "Sunbird doesn't support Discord $installed. Install Discord $pinned for Sunbird $channel." >&2
+      if ! (true 2>/dev/null 3<>/dev/tty); then
+         echo "Run the installer in a terminal to confirm the replacement." >&2
+         exit 1
+      fi
+   fi
    if [ -n "$update" ]; then
       # --update means the supported build only, never whatever leads the
       # list when the pin couldn't be fetched.
       [ -n "$pinned" ] || { echo "Couldn't fetch the build Sunbird supports from $builds" >&2; exit 1; }
-      version=$(sed -n '1p' "$list" | cut -d'|' -f2)
+      version=$pinned
       # Like the launchers, never downgrade a build picked from the menu.
       if [ -n "$installed" ] && awk -v a="$installed" -v b="$version" 'BEGIN {
          n = split(a, x, "."); m = split(b, y, ".")
@@ -652,6 +666,20 @@ $1"
    elif [ -z "$pinned" ]; then
       echo "Couldn't fetch the build Sunbird supports from $builds" >&2
       exit 1
+   fi
+   if [ -n "$sunbird" ] && [ "$pick" != 1 ]; then
+      selected=$(sed -n "${pick}p" "$list" | cut -d'|' -f2)
+      if unsupported "$selected"; then
+         echo "Sunbird doesn't support Discord $selected. Discord may crash or plugins may not work." >&3
+         printf 'Install Discord %s instead? [y] recommended, [n] keep %s, [Esc] cancel ' "$pinned" "$selected" >&3
+         answer=$(dd bs=1 count=1 <&3 2>/dev/null)
+         printf '\n' >&3
+         case $answer in
+            y | Y) pick=1 ;;
+            n | N) ;;
+            *) exit 1 ;;
+         esac
+      fi
    fi
    build=$(sed -n "${pick}p" "$list")
    [ -n "$build" ] || { echo "No build $pick" >&2; exit 1; }
@@ -760,7 +788,7 @@ EOF
       exit 0
    fi
    echo "Installing Sunbird..."
-   sunbird_sh "$app"
+   SUNBIRD_SELECTED_BUILD=$version sunbird_sh "$app"
    clear_pending_app
 }
 

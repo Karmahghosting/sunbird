@@ -23,6 +23,13 @@ scenario!(spoilers_text_and_files_while_on, |app| {
    assert_eq!(sent.attachments(), ["SPOILER_cat.png"]);
 });
 
+scenario!(a_rehearsed_message_is_spoilered_and_not_sent, |app| {
+   app.setting("enabled").switch(true);
+
+   assert_eq!(app.rehearse("secret").as_deref(), Some("||secret||"));
+   assert!(app.requests().is_empty());
+});
+
 scenario!(keeps_spoilers_the_user_wrote, |app| {
    app.setting("enabled").switch(true);
 

@@ -2,7 +2,11 @@ package sunbird:plugin@0.1.0;
 
 /// Needs the `messages` grant.
 interface messages {
+   use types.{place};
+
    resource send-hook;
+   /// A message only this device has. Dropping it takes it out of the chat.
+   resource local-message;
 
    /// Dropping it gives the picker back to Discord.
    resource pick-hook;
@@ -15,6 +19,19 @@ interface messages {
    /// Sticker sends from the picker ask `on-sticker-pick` first, and stickers that need Nitro
    /// reach it in place of the Nitro ad.
    hook-sticker-picks: func(tag: u32) -> pick-hook;
+   /// What the open channel's message box holds and nothing has sent yet, as the user typed it.
+   /// None while no message box is on screen, and where this build can't read one.
+   composer-text: func() -> option<string>;
+   /// True inside a send or request hook run by sent-as. Keep one-shot state for a real send.
+   is-preview: func() -> bool;
+   /// What sending `text` from the message box at `place` would post: the text past every
+   /// plugin's send hook, then the message past their request hooks, the way one goes out.
+   /// Nothing is sent. None when a plugin would keep it from going out, and without a channel.
+   sent-as: async func(place: place, text: string) -> option<string>;
+   /// Shows `text` in the channel at `place` as a message from a bot named `author`, drawn like
+   /// any other and seen on this device only. Nothing is sent. None without a channel, and where
+   /// this build can't add one.
+   show-local: func(place: place, text: string, author: string) -> option<local-message>;
 }
 
 interface messages-handler {

@@ -79,6 +79,8 @@ const WORD: usize = size_of::<usize>();
 type CollectFn = unsafe extern "C" fn(*mut u8, *mut usize) -> *mut u8;
 type ConvertFn = unsafe extern "C" fn(*mut u8, Word, *const u8, Word, Word) -> *mut u8;
 type LookupFn = unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word) -> *mut u8;
+type WideMatcherFn =
+   unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word, Word, Word) -> *mut u8;
 type SubmitFn = unsafe extern "C" fn(*mut u8, Word, u64, *const u8, usize, Word) -> *mut u8;
 type ExecuteFn =
    unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, *mut u8) -> *mut u8;
@@ -145,6 +147,7 @@ static IDS_FIT: AtomicU8 = AtomicU8::new(UNSURE);
 
 static COLLECT: OnceLock<CollectFn> = OnceLock::new();
 static MATCHER: OnceLock<LookupFn> = OnceLock::new();
+static WIDE_MATCHER: OnceLock<WideMatcherFn> = OnceLock::new();
 static BY_ID: OnceLock<LookupFn> = OnceLock::new();
 static SUBMIT: OnceLock<SubmitFn> = OnceLock::new();
 static EXECUTE: OnceLock<ExecuteFn> = OnceLock::new();
@@ -317,11 +320,21 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let sections = crate::located::BUILTIN_SECTIONS
       .get(ix)
       .inspect_err(|err| log::warn!("built-in commands: {err}, so they list as Built-In"))
-      .ok();
-   let convert = if code.convert.slot_x8 {
-      crate::sret_wrap(code.convert.func)
+      .ok()
+      .filter(|sections| {
+         let valid = sections_fit(&code, sections);
+         if !valid {
+            log::warn!(
+               "built-in commands: section layout doesn't fit ({sections:x?}), so they list as \
+                Built-In"
+            );
+         }
+         valid
+      });
+   let convert = if code.make.slot_x8 {
+      crate::sret_wrap(code.make.func)
    } else {
-      Ok(code.convert.func)
+      Ok(code.make.func)
    };
    let convert = match convert {
       Ok(convert) => convert,
@@ -367,6 +380,17 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       ok_tag,
       shrug: format!("-{kind}"),
    });
+}
+
+/// Whether located section offsets and sizes fit before hooking the `/` list.
+const fn sections_fit(code: &BuiltinCode, sections: &BuiltinSections) -> bool {
+   const MAX_SECTION: usize = 0x200;
+   sections.section_size <= MAX_SECTION
+      && sections.section_size.is_multiple_of(WORD)
+      && sections.commands_at + 4 * WORD <= sections.section_size
+      && sections.name_at + 3 * WORD <= sections.section_size
+      && sections.app_id_at + WORD <= sections.section_size
+      && sections.item_size >= code.command_size + 3 * WORD
 }
 
 /// Why the located layouts don't hold together: every field written or read
@@ -524,7 +548,11 @@ unsafe fn hook_runs(
    let hooked = unsafe {
       [
          hook!(image, code.collect => collect, &COLLECT),
-         hook!(image, code.matcher => matcher, &MATCHER),
+         if code.wide_matcher {
+            hook!(image, code.matcher => wide_matcher, &WIDE_MATCHER)
+         } else {
+            hook!(image, code.matcher => matcher, &MATCHER)
+         },
          hook!(image, code.by_id => by_id, &BY_ID),
          hook!(image, submit => submit_detour, &SUBMIT),
          hook!(image, run.execute => execute, &EXECUTE),
@@ -790,7 +818,7 @@ const unsafe fn write_word(base: *mut u8, at: usize, value: usize) {
 }
 
 /// `text` as a `String` on Discord's heap, as `(cap, ptr, len)`.
-fn host_string(text: &str) -> Option<[usize; 3]> {
+pub fn host_string(text: &str) -> Option<[usize; 3]> {
    let (Some(alloc), _) = crate::discord::host_allocator() else {
       return None;
    };
@@ -812,7 +840,7 @@ fn host_string(text: &str) -> Option<[usize; 3]> {
 /// # Safety
 ///
 /// `at` is a live `String` of Discord's.
-unsafe fn replace_string(at: *mut u8, text: &str) -> bool {
+pub unsafe fn replace_string(at: *mut u8, text: &str) -> bool {
    let (_, Some(dealloc)) = crate::discord::host_allocator() else {
       return false;
    };
@@ -1356,8 +1384,6 @@ unsafe fn text_at<'a>(text: *const u8, len: usize) -> Option<&'a str> {
    std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, len) }).ok()
 }
 
-/// Matches the composer's text to a plugin command, so it shows its options,
-/// and asks for fresh suggestions as an option is typed.
 unsafe extern "C" fn matcher(
    out: *mut u8,
    state: Word,
@@ -1367,7 +1393,61 @@ unsafe extern "C" fn matcher(
    intl: Word,
    intl_vtable: Word,
 ) -> *mut u8 {
-   let orig = orig(&MATCHER);
+   // SAFETY: both paths use the matcher's original arguments.
+   unsafe {
+      if match_command(out, state, text, len, intl, intl_vtable) {
+         return out;
+      }
+      orig(&MATCHER)(out, state, channel, text, len, intl, intl_vtable)
+   }
+}
+
+/// Windows 2.0.101989 added visibility arguments only to the matcher.
+unsafe extern "C" fn wide_matcher(
+   out: *mut u8,
+   state: Word,
+   channel: Word,
+   text: *const u8,
+   len: usize,
+   context: Word,
+   flag: Word,
+   intl: Word,
+   intl_vtable: Word,
+) -> *mut u8 {
+   // SAFETY: the locator checked the text and intl pairs. Forward both
+   // visibility arguments unchanged for Discord's own commands.
+   unsafe {
+      if match_command(out, state, text, len, intl, intl_vtable) {
+         return out;
+      }
+      orig(&WIDE_MATCHER)(
+         out,
+         state,
+         channel,
+         text,
+         len,
+         context,
+         flag,
+         intl,
+         intl_vtable,
+      )
+   }
+}
+
+/// Matches the composer's text to a plugin command, so it shows its options,
+/// and asks for fresh suggestions as an option is typed.
+///
+/// # Safety
+///
+/// The result slot, state, text slice and intl pair come from a matcher.
+unsafe fn match_command(
+   out: *mut u8,
+   state: Word,
+   text: *const u8,
+   len: usize,
+   intl: Word,
+   intl_vtable: Word,
+) -> bool {
    // SAFETY: the composer's text, `len` bytes.
    let typed = unsafe { text_at(text, len) };
    let found = std::panic::catch_unwind(|| {
@@ -1389,8 +1469,7 @@ unsafe extern "C" fn matcher(
       Some((located, entry, command, rest, section))
    });
    let Ok(Some((located, entry, command, rest, section))) = found else {
-      // SAFETY: forwards the matcher's arguments.
-      return unsafe { orig(out, state, channel, text, len, intl, intl_vtable) };
+      return false;
    };
    let tail = located.code.command_size;
    // SAFETY: `out` holds a whole match: the command, the section's `String`
@@ -1404,7 +1483,7 @@ unsafe extern "C" fn matcher(
       write_word(out, tail + 4 * WORD, rest.as_ptr() as usize);
       write_word(out, tail + 5 * WORD, rest.len());
    }
-   out
+   true
 }
 
 /// What is typed for option `name`: Discord writes `name:value` pills, so the
@@ -2190,6 +2269,68 @@ fn label_typed(listed: Pair) -> Pair {
 mod tests {
    use super::*;
 
+   #[test]
+   fn wide_matcher_forwards_the_extra_arguments_before_intl() {
+      unsafe extern "C" fn original(
+         out: *mut u8,
+         state: Word,
+         channel: Word,
+         text: *const u8,
+         len: usize,
+         context: Word,
+         flag: Word,
+         intl: Word,
+         vtable: Word,
+      ) -> *mut u8 {
+         let args = [
+            state,
+            channel,
+            Word::new(text as usize),
+            Word::new(len),
+            context,
+            flag,
+            intl,
+            vtable,
+         ];
+         // SAFETY: the test supplies a separate buffer large enough for all
+         // eight words. Copying bytes requires only byte alignment.
+         unsafe {
+            std::ptr::copy_nonoverlapping(args.as_ptr().cast::<u8>(), out, size_of_val(&args));
+         }
+         out
+      }
+      let text = "shrug";
+      let mut words = [0_usize; 8];
+      let out = words.as_mut_ptr().cast();
+      WIDE_MATCHER.set(original).unwrap();
+      // SAFETY: the matcher forwards the initialized arguments to the test
+      // function above when there is no plugin state.
+      let result = unsafe {
+         wide_matcher(
+            out,
+            Word::new(2),
+            Word::new(3),
+            text.as_ptr(),
+            text.len(),
+            Word::new(6),
+            Word::new(1),
+            Word::new(8),
+            Word::new(9),
+         )
+      };
+      assert_eq!(result, out);
+      assert_eq!(words, [
+         2,
+         3,
+         text.as_ptr() as usize,
+         text.len(),
+         6,
+         1,
+         8,
+         9
+      ]);
+   }
+
    /// One parsed option: a name `String`, then its value's three words.
    fn item(name: &'static str, value: [usize; 3]) -> [usize; 6] {
       [
@@ -2478,7 +2619,9 @@ mod tests {
       let code = BuiltinCode {
          collect:      callee,
          convert:      callee,
+         make:         callee,
          matcher:      callee,
+         wide_matcher: false,
          by_id:        callee,
          command_size: 0x238,
          id_at:        0x190,
@@ -2532,6 +2675,26 @@ mod tests {
          ..layout
       };
       assert!(fits(&table, &code, &run, Some(&wide), Some(&choices)).is_err());
+
+      let valid_sections = BuiltinSections {
+         browse:       callee,
+         typed:        0,
+         typed_args:   1,
+         item_size:    code.command_size + 0x20,
+         section_size: 0x58,
+         builtin_tag:  2,
+         app_tag:      1,
+         app_id_at:    8,
+         name_at:      0x10,
+         commands_at:  0x28,
+      };
+      assert!(sections_fit(&code, &valid_sections));
+      for bad_size in [0x40, 0x54, usize::MAX] {
+         assert!(!sections_fit(&code, &BuiltinSections {
+            section_size: bad_size,
+            ..valid_sections
+         }));
+      }
    }
 
    #[test]

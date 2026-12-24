@@ -38,6 +38,10 @@ let
   }
   // lib.optionalAttrs prerelease { SUNBIRD_PRERELEASE = toString commit.lastModified; };
 
+  # Panic locations carry each crate's source path, so the loaders kept the vendor dir as a runtime
+  # reference that the cache refuses to sign.
+  remap = vendorDir: "--remap-path-prefix=${vendorDir}=/vendor";
+
   release =
     craneLib: args: install:
     let
@@ -95,7 +99,7 @@ let
     release cargo.craneStable
       (
         cargo.common
-        // cargo.windows arch cargo.crtStatic
+        // cargo.windows arch (cargo.crtStatic ++ [ (remap cargo.common.cargoVendorDir) ])
         // {
           pname = "sunbird-windows-${arch}";
           cargoExtraArgs = "--locked ${members.flags cargo.windowsApps}";
@@ -121,6 +125,7 @@ let
         )
       );
       target = "${arch}-unknown-linux-gnu.2.35";
+      vendorDir = cargo.vendor craneLib;
       # sunhook-sys compiles with `clang` by name, and nixpkgs' clang declares the store's newer
       # glibc, whose symbols (`__isoc23_sscanf`) 2.35 lacks, so the target's C goes to zig.
       clang = pkgs.writeShellScriptBin "clang" ''
@@ -141,7 +146,8 @@ let
     release craneLib
       {
         inherit (cargo.common) src version;
-        cargoVendorDir = cargo.vendor craneLib;
+        cargoVendorDir = vendorDir;
+        RUSTFLAGS = remap vendorDir;
         pname = "sunbird-linux-${arch}";
         strictDeps = true;
         # sunhook-sys compiles with `clang` by name, and zig links.

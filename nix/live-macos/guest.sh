@@ -17,7 +17,7 @@ trust)
    # Discord takes its roots from macOS alone, and macOS 26 asks for the password in a dialog
    # on the desktop before it trusts one. The builder types it.
    exec sudo launchctl asuser "$(id -u)" sudo security add-trusted-cert -d -r trustRoot \
-      -k /Library/Keychains/System.keychain fake/ca.pem
+      -k /Library/Keychains/System.keychain profile/ca.pem
    ;;
 desktop) ;;
 # A keychain unlocked from ssh stays locked for the desktop's programs.
@@ -25,7 +25,7 @@ desktop) ;;
 esac
 
 mkdir -p "$data/sunbird/plugins"
-cp fake/*.json "$data/"
+cp profile/*.json "$data/"
 cp plugins/*.wasm "$data/sunbird/plugins/"
 # The probe installs the canary itself, and a first start would open Sunbird's welcome dialog.
 rm "$data/sunbird/plugins/canary.wasm"
@@ -44,8 +44,9 @@ codesign --force --sign - "$app" 2> /dev/null
 # Discord reads the default keychain, and macOS asks for a keychain's password before it hands
 # an item to a program that is neither on the item's list nor in its partitions.
 keychain=$HOME/Library/Keychains/sunbird-live.keychain-db
-token=$(printf '%070d' 0)
-secrets="{\"v\":1,\"entries\":{\"1\":{\"token\":\"$token\"},\"multi:1\":{\"token\":\"$token\"}}}"
+account=$(plutil -extract user_id raw profile/session.json)
+token=$(plutil -extract me raw profile/microcord.json)
+secrets="{\"v\":1,\"entries\":{\"$account\":{\"token\":\"$token\"},\"multi:$account\":{\"token\":\"$token\"}}}"
 hash=$(codesign -dvvv "$app" 2>&1 | sed -n 's/^CDHash=//p')
 security create-keychain -p live "$keychain"
 security set-keychain-settings "$keychain"

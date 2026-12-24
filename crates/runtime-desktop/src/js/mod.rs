@@ -38,7 +38,6 @@ use rquickjs::{
 use crate::{
    accessories,
    context_menu,
-   double_click,
    emoji,
    holds,
    js::{
@@ -56,7 +55,6 @@ use crate::{
    },
    members::Place,
    server_tooltip,
-   shortcuts,
    sticker,
    toolbar,
 };
@@ -111,6 +109,8 @@ pub struct HeaderPress<'js> {
    pub header: u64,
 }
 
+type ShortcutHandler<'js> = (u64, String, Option<Shortcut>, Function<'js>);
+
 /// What plugins registered with the desktop UI, kept in the runtime's userdata
 /// next to the core's registry.
 #[derive(Default)]
@@ -157,14 +157,16 @@ pub struct Desktop<'js> {
    pub sticker_pickers:  RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.onEvent("rowDoubleTap")` handlers by id and plugin.
    pub double_taps:      RefCell<Vec<(u64, String, Function<'js>)>>,
+   /// `phoenix.ui.onEvent("rowClick")` handlers by id and plugin.
+   pub row_clicks:       RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
    pub header_buttons:   RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addComposerButton` presses by id and plugin.
    pub composer_buttons: RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addServerListButton` presses by id and plugin.
    pub rail_buttons:     RefCell<Vec<(u64, String, Function<'js>)>>,
-   /// `phoenix.ui.addShortcut` handlers by id and plugin.
-   pub shortcuts:        RefCell<Vec<(u64, String, Shortcut, Function<'js>)>>,
+   /// Global bindings are matched by ID on Windows, focused ones by chord.
+   pub shortcuts:        RefCell<Vec<ShortcutHandler<'js>>>,
    /// `phoenix.ui.addUserPanel` panels by id and plugin.
    pub user_panels:      RefCell<Vec<(u64, String)>>,
    /// The presses of those panels' buttons.
@@ -296,10 +298,9 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    registry.sticker_pickers.borrow_mut().retain(|(_, plugin, _)| plugin != name);
    sticker::set_active(!registry.sticker_pickers.borrow().is_empty());
 
-   let mut taps = registry.double_taps.borrow_mut();
-   taps.retain(|(_, plugin, _)| plugin != name);
-   double_click::set_active(!taps.is_empty());
-   drop(taps);
+   registry.double_taps.borrow_mut().retain(|(_, plugin, _)| plugin != name);
+   registry.row_clicks.borrow_mut().retain(|(_, plugin, _)| plugin != name);
+   ui::refresh_row_clicks(&registry);
 
    registry
       .header_buttons
@@ -315,17 +316,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    ui::unload_composer_buttons(&registry, name);
    ui::unload_rail_buttons(&registry, name);
 
-   registry
-      .shortcuts
-      .borrow_mut()
-      .retain(|(_, plugin, shortcut, _)| {
-         let held = plugin == name;
-         if held {
-            shortcuts::release(shortcut);
-         }
-         !held
-      });
-
+   ui::unload_shortcuts(&registry, name);
    ui::unload_user_panels(&registry, name);
    crate::views::remove(None, name);
 

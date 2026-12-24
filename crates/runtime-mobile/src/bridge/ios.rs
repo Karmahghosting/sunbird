@@ -147,8 +147,8 @@ pub fn ready() -> bool {
 }
 
 unsafe extern "C" {
-   static _dispatch_main_q: c_void;
-   fn dispatch_async_f(
+   pub static _dispatch_main_q: c_void;
+   pub fn dispatch_async_f(
       queue: *const c_void,
       context: *mut c_void,
       work: unsafe extern "C" fn(*mut c_void),

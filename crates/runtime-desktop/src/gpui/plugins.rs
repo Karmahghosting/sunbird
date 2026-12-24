@@ -5,8 +5,6 @@ use phoenix_runtime::PluginInfo;
 
 use super::{
    Action,
-   BtnSize,
-   BtnVariant,
    Builder,
    DesktopCompat,
    PluginFilter,
@@ -78,7 +76,27 @@ pub(super) fn render_tab(
    } else {
       "No plugins match the current filters."
    };
-   b.push_div(root, grid(b, "Plugins", cards, empty))
+   b.push_div(root, grid(b, "Plugins", cards, empty, Some(bulk_links(b))))
+}
+
+/// Enable All and Disable All as small green and red chips beside the plugin
+/// count, like the site's All and None.
+fn bulk_links(b: &Builder) -> RawDiv {
+   let mut links = b.h_row(8.0, false);
+   for (label, on, color) in [
+      ("Enable All", true, b.theme.positive),
+      ("Disable All", false, b.theme.danger),
+   ] {
+      if let Some(mut chip) = b.text_line_weighted(label, color, 13.0, Some(600.0)) {
+         b.style_div(&mut chip, |s| {
+            s.pad_xy(10.0, 3.0);
+            s.lengths(&s.at.corner_radii, gpui_px(4.0));
+            s.solid_background(Theme::alpha(color, 0.14));
+         });
+         links = b.push_div(links, b.clickable(chip, Action::SetAllPlugins(on)));
+      }
+   }
+   links
 }
 
 /// Shows Sunbird's plugins folder in the file manager. The opener waits for
@@ -90,51 +108,67 @@ pub(super) fn open_folder() {
    std::thread::spawn(move || crate::gpui_theme::open_dir(&dir));
 }
 
-/// The install buttons, the folder button and the bulk switches beside the
-/// filter.
-fn toolbar_actions(b: &Builder) -> RawDiv {
-   let mut actions = b.h_row(6.0, false);
-   actions = b.push_button(
-      actions,
-      "sunbird-toolbar-install-url",
-      "+ URL",
-      BtnVariant::Primary,
-      BtnSize::Small,
-      Action::OpenInstallUrl,
-   );
-   actions = b.push_button(
-      actions,
-      "sunbird-toolbar-install-file",
-      "+ File",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::InstallFromFile,
-   );
-   actions = b.push_button(
-      actions,
-      "sunbird-plugins-folder",
-      "Open Folder",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::OpenPluginsFolder,
-   );
+/// Copies the plugin list to the clipboard, as there is no save dialog to
+/// write it with.
+pub(super) fn export_list() {
+   let copied = phoenix_runtime::plugin_list::export()
+      .map_err(|err| err.to_string())
+      .and_then(|json| phoenix_ui_desktop::copy(&json).map_err(|err| err.to_string()));
+   match copied {
+      Ok(()) => {
+         phoenix_ui_desktop::toast(&format!(
+            "Copied your plugin list, paste it into {} to share it",
+            phoenix_runtime::plugin_list::FILE_NAME
+         ));
+      },
+      Err(err) => {
+         log::warn!("sunbird settings: export plugin list: {err}");
+         phoenix_ui_desktop::toast(&format!("Export failed: {err}"));
+      },
+   }
+}
 
-   actions = b.push_button(
-      actions,
-      "sunbird-bulk-enable",
-      "Enable All",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::SetAllPlugins(true),
-   );
-   actions = b.push_button(
-      actions,
-      "sunbird-bulk-disable",
-      "Disable All",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::SetAllPlugins(false),
-   );
+/// Applies a plugin list the user picks. The picker and the import's dialog
+/// both wait, so it runs off Discord's UI thread.
+pub(super) fn import_list() {
+   let Some(path) = phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::PLUGIN_LIST) else {
+      return;
+   };
+   let imported = std::fs::read(&path)
+      .map_err(|err| err.to_string())
+      .and_then(|bytes| {
+         phoenix_runtime::plugin_list::import(&bytes).map_err(|err| err.to_string())
+      });
+   match imported {
+      Ok(Some(done)) => {
+         log::info!("sunbird settings: {done}");
+         phoenix_ui_desktop::toast(&done.to_string());
+         crate::settings::refresh();
+      },
+      Ok(None) => {},
+      Err(err) => {
+         log::warn!("sunbird settings: import plugin list: {err}");
+         phoenix_ui_desktop::toast(&format!("Import failed: {err}"));
+      },
+   }
+}
+
+/// Icon buttons beside the filter: install, the folder and plugin lists.
+fn toolbar_actions(b: &Builder) -> RawDiv {
+   let tools = [
+      ("LinkPlus", "Install from URL", Action::OpenInstallUrl),
+      ("FileUp", "Install from File", Action::InstallFromFile),
+      ("Folder", "Open Plugins Folder", Action::OpenPluginsFolder),
+      ("Download", "Import Plugin List", Action::ImportPlugins),
+      ("Upload", "Export Plugin List", Action::ExportPlugins),
+   ];
+   let mut actions = b.h_row(2.0, false);
+   for (icon, label, action) in tools {
+      let id = format!("sunbird-tool-{icon}");
+      if let Some(mut tool) = b.tool_button(&id, icon, label, b.theme.muted, action) {
+         b.push_any(&mut actions, &mut tool);
+      }
+   }
    actions
 }
 
@@ -162,13 +196,19 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
    let text = card_text(b, &plugin.name, &desc, badge);
 
    let mut controls = b.h_row(8.0, false);
-   let (svg, fallback) = if plugin.settings.is_empty() {
-      (INFO_SVG, "i")
+   let (svg, fallback, label) = if plugin.settings.is_empty() {
+      (INFO_SVG, "i", "Info")
    } else {
-      (GEAR_SVG, "\u{2699}")
+      (GEAR_SVG, "\u{2699}", "Settings")
    };
-   if let Some(icon) = b.icon_button(svg, fallback, Action::OpenPlugin(plugin.name.clone())) {
-      controls = b.push_div(controls, icon);
+   if let Some(mut icon) = b.icon_button(
+      &format!("sunbird-plugin-open-{}", plugin.name),
+      svg,
+      fallback,
+      label,
+      Action::OpenPlugin(plugin.name.clone()),
+   ) {
+      b.push_any(&mut controls, &mut icon);
    }
    // A plugin this platform cannot run has nothing to switch.
    if plugin.state.supported() {
@@ -207,19 +247,31 @@ pub(super) fn card_text(b: &Builder, name: &str, desc: &str, badge: Option<RawDi
    }
 }
 
-/// `title` and its count over `cards`, two to a row and as tall as the
-/// tallest in their row, or `empty` when there are none.
-pub(super) fn grid(b: &Builder, title: &str, cards: Vec<RawDiv>, empty: &str) -> RawDiv {
+/// `title` and its count, with any `end` at the far side, over `cards`, two to
+/// a row and as tall as the tallest in their row, or `empty` when there are
+/// none.
+pub(super) fn grid(
+   b: &Builder,
+   title: &str,
+   cards: Vec<RawDiv>,
+   empty: &str,
+   end: Option<RawDiv>,
+) -> RawDiv {
    const ALIGN_STRETCH: u8 = 6;
    let mut body = b.v_stack(10.0);
+   let mut head = b.h_row(12.0, true);
    if let Some(label) = b.text_line_weighted(
       &format!("{title} ({})", cards.len()),
       b.theme.text,
       16.0,
       Some(600.0),
    ) {
-      body = b.push_div(body, label);
+      head = b.push_div(head, label);
    }
+   if let Some(end) = end {
+      head = b.push_div(head, end);
+   }
+   body = b.push_div(body, head);
    if cards.is_empty() {
       let mut message = b.card(8.0, 16.0, 8.0, 0.18);
       message = b.push_div(message, b.text_block("Nothing here", empty));

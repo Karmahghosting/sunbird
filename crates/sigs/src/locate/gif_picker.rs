@@ -49,9 +49,10 @@ const SHARED: usize = 1000;
 /// that never draws). On older builds the input reaches no `Div::child`
 /// before the bar, and the second one after the bar adds the row. macOS arm64
 /// 2.0.100825 adds the input to the bar's own output after the bar and hands
-/// that row to the header's first `Div::child` after it, so on arm64 a row
-/// joining the bar's output with the input counts after the bar too. x86 2498
-/// joins one as well, which Discord draws under the input.
+/// that row to the header's first `Div::child` after it, so a row joining the
+/// bar's output with the input counts after the bar too. x86 2.0.101321 joins
+/// one the same way, and the second `Div::child` after its bar is favorites
+/// mode's header.
 fn header_row(ix: &Index<'_>, render: &Func<'_>, bar: usize) -> Found<usize> {
    const RSI: Reg = 6;
    const RDI: Reg = 7;
@@ -117,7 +118,7 @@ fn header_row(ix: &Index<'_>, render: &Func<'_>, bar: usize) -> Found<usize> {
             && let Some(src) = stack(at, arg)
             && rows.made.contains(&src)
          {
-            return (at < bar_at || (ix.isa == Isa::Aarch64 && rows.joined.contains(&src)))
+            return (at < bar_at || rows.joined.contains(&src))
                .then_some(step.at)
                .filter(|&site| (render.start..render.end).contains(&site));
          }
@@ -383,4 +384,238 @@ pub fn gif_send(ix: &Index<'_>) -> Found<usize> {
       })?;
    let update = span.callers().one("GIF send update")?;
    update.callers().one("GIF send").map(|func| func.start)
+}
+
+/// `fn(out: &mut Option<FrontPage>, client, media_format: u8) -> out`, the
+/// picker's cached categories and trending tile.
+///
+/// Discord keeps them for the session under the locale and media format
+/// alone, and the read writes `u64::MAX` to `out` when nothing is cached. The
+/// picker's constructor and `gif_shared` call it, the only client GIF op with
+/// two callers that writes that miss. Windows 2.0.101989 has a third caller.
+pub fn gif_front_page(ix: &Index<'_>) -> Found<usize> {
+   let reads = ix
+      .source("client/src/ops/gif_picker.rs")
+      .filter(|func| writes_miss(ix, func));
+   let legacy = reads
+      .iter()
+      .filter(|func| func.callers().len() == 2)
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   if !legacy.is_empty() || ix.isa != (crate::index::Isa::X86_64 { win64: true }) {
+      return crate::one("GIF front page cache read", &legacy);
+   }
+   let read = reads
+      .filter(|func| func.callers().len() == 3)
+      .one("GIF front page cache read")?;
+   if super::stack_arity(ix, &read).is_some() {
+      return Err("unexpected GIF front page cache arguments".into());
+   }
+   super::abi::Abi::sret(&[super::abi::Arg::Ptr, super::abi::Arg::Ptr]).check(
+      ix,
+      "GIF front page cache read",
+      read.start,
+   )?;
+   Ok(read.start)
+}
+
+fn writes_miss(ix: &Index<'_>, func: &Func<'_>) -> bool {
+   let mut miss = false;
+   flow::walk(ix.isa, &func.steps(), |_, step, regs| {
+      if let Op::Store {
+         value,
+         offset: 0,
+         size: 8,
+         ..
+      } = step.op
+      {
+         miss |= match value {
+            crate::index::Value::Imm(imm) => imm == u64::MAX,
+            crate::index::Value::Reg(reg) => regs[usize::from(reg)] == Val::Imm(u64::MAX),
+         };
+      }
+   });
+   miss
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GifSearch {
+   /// `GifPicker::search(&mut self, query: String, cx)`, which a category
+   /// click calls with its name.
+   pub search:        usize,
+   /// `fn(picker, window, cx)`, the search field's change handler, which
+   /// reads the field's text and searches for it after a delay, or shows the
+   /// front page again when the field is empty.
+   pub query_changed: usize,
+   /// The task builder both of them spawn a search with,
+   /// `fn(out: &mut Task, delay, query: &String, cx) -> out`.
+   pub spawn:         usize,
+}
+
+/// The picker's searches.
+///
+/// The constructor reading the front page also runs the change handler. It
+/// and `search` share a task builder that loads the vtable of an async block
+/// in the picker's file.
+pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
+   let front = gif_front_page(ix)?;
+   let blocks = ix
+      .source("chat/gif_picker.rs")
+      .iter()
+      .map(|func| func.start)
+      .collect::<BTreeSet<_>>();
+   let width = ix.image.pointer_width;
+   let spawns = |func: &Func<'_>| {
+      func.loads().into_iter().any(|vtable| {
+         (0..6).any(|slot| {
+            ix.image
+               .read_usize(vtable + slot * width)
+               .is_some_and(|entry| blocks.contains(&entry))
+         })
+      })
+   };
+   let callees = |func: &Func<'_>| {
+      func
+         .calls()
+         .into_iter()
+         .filter_map(|callee| ix.function(callee).filter(|func| func.start == callee))
+         .collect::<Vec<_>>()
+   };
+   let mut found = BTreeSet::new();
+   for ctor in ix
+      .function(front)
+      .into_iter()
+      .flat_map(|func| func.flat_callers())
+   {
+      let near = callees(&ctor)
+         .iter()
+         .map(|func| func.start)
+         .collect::<Vec<_>>();
+      for spawn in near
+         .iter()
+         .filter_map(|&at| ix.function(at))
+         .flat_map(|func| callees(&func))
+      {
+         let from = spawn
+            .callers()
+            .iter()
+            .map(|func| func.start)
+            .collect::<Vec<_>>();
+         if let [a, b] = from[..]
+            && near.contains(&a) != near.contains(&b)
+            && spawns(&spawn)
+         {
+            let (query_changed, search) = if near.contains(&a) { (a, b) } else { (b, a) };
+            found.insert((search, query_changed, spawn.start));
+         } else if ix.isa == (Isa::X86_64 { win64: true })
+            && from.len() == 3
+            && spawns(&spawn)
+            && let Some((search, changed)) = win64_searches(ix, &spawn, &from, &near)
+         {
+            found.insert((search, changed, spawn.start));
+         }
+      }
+   }
+   let found = found.into_iter().collect::<Vec<_>>();
+   crate::one("GIF search", &found).map(|(search, query_changed, spawn)| {
+      GifSearch {
+         search,
+         query_changed,
+         spawn,
+      }
+   })
+}
+
+/// Windows 2.0.101989 adds another caller of the delayed search. Only the
+/// field change handler runs from the constructor. The category search has
+/// no delay. All three replace the previous task using the same drop glue.
+fn win64_searches(
+   ix: &Index<'_>,
+   spawn: &Func<'_>,
+   from: &[usize],
+   near: &[usize],
+) -> Option<(usize, usize)> {
+   use super::abi::{
+      Abi,
+      Arg,
+   };
+
+   if super::stack_arity(ix, spawn).is_some() {
+      return None;
+   }
+   Abi::sret(&[Arg::Scalar, Arg::Ptr, Arg::Ptr])
+      .check(ix, "GIF search task", spawn.start)
+      .ok()?;
+   let mut sites = Vec::new();
+   let mut replace = None;
+   let cx = ix.isa.arg(2)?;
+   let task_cx = ix.isa.arg(3)?;
+   for &caller in from {
+      let func = ix.function(caller)?;
+      let steps = func.steps();
+      let at = steps.iter().position(|s| s.op == Op::Call(spawn.start))?;
+      let after = &steps[at + 1..];
+      if after.iter().any(|step| step.op == Op::Call(spawn.start)) {
+         return None;
+      }
+      let Op::Call(drop_task) = after.iter().find(|s| flow::calls(s))?.op else {
+         return None;
+      };
+      if replace
+         .replace(drop_task)
+         .is_some_and(|other| other != drop_task)
+      {
+         return None;
+      }
+      let regs = regs_of(ix, &steps[..=at]);
+      let arg = |n| Some(regs[at][usize::from(ix.isa.arg(n)?)]);
+      let (Val::Stack(out), Val::Imm(delay), Val::Stack(text)) = (arg(0)?, arg(1)?, arg(2)?) else {
+         return None;
+      };
+      if out == text {
+         return None;
+      }
+      let mut forwards = false;
+      flow::follow(ix.isa, &steps[..=at], cx, |step, holds| {
+         if step.at == steps[at].at {
+            forwards = holds(task_cx);
+         }
+      });
+      let compatible = forwards && super::stack_arity(ix, &func).is_none();
+      sites.push((delay, near.contains(&caller), compatible, caller));
+   }
+   search_pair(&mut sites)
+}
+
+/// Delay in nanoseconds, constructor callee, compatible context and address.
+/// The extra delayed caller has an unrelated signature and must never be
+/// used to replay a search.
+fn search_pair(sites: &mut [(u64, bool, bool, usize)]) -> Option<(usize, usize)> {
+   sites.sort_unstable();
+   let [
+      (250_000_000, false, ..),
+      (250_000_000, true, true, field),
+      (0xFFFF_FFFF, false, true, category),
+   ] = sites
+   else {
+      return None;
+   };
+   Some((*category, *field))
+}
+
+#[test]
+fn third_gif_search_caller_is_not_the_field() {
+   let sites = [
+      (0xFFFF_FFFF, false, true, 1),
+      (250_000_000, true, true, 2),
+      (250_000_000, false, false, 3),
+   ];
+   let mut arranged = sites;
+   assert_eq!(search_pair(&mut arranged), Some((1, 2)));
+   let mut ambiguous = sites;
+   ambiguous[2].1 = true;
+   assert_eq!(search_pair(&mut ambiguous), None);
+   let mut incompatible = sites;
+   incompatible[0].2 = false;
+   assert_eq!(search_pair(&mut incompatible), None);
 }

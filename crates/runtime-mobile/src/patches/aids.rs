@@ -5,8 +5,20 @@ pub const SEARCH_ENTRY: &str = "search.entry";
 pub const COMPOSER_EXPRESSIONS: &str = "composer.expressions";
 pub const MESSAGE_ACTIONS: &str = "message.actions.root";
 pub const MESSAGE_DELETE: &str = "message.actions.delete";
+/// The scroll in the question Delete asks, before the message's id.
+pub const DELETE_QUESTION_PREFIX: &str = "alert-scroll:delete-message-";
+/// An alert's buttons, the one that does it first.
+pub const ALERT_ACTION_PREFIX: &str = "alert-action:";
+/// The server's name over its channels, which opens the server's menu.
+pub const SERVER_HEADER: &str = "guild.menu";
+/// A row in the small menu a held server opens, whose last row opens the
+/// server's whole menu.
+pub const POPUP_ROW_PREFIX: &str = "menu-row-";
+/// The round button every server's menu has over its rows.
+pub const SERVER_MENU_BUTTON: &str = "tab-notifications";
 pub const MESSAGE_ROW: &str = "message-row";
 pub const PROFILE_TAB_PAGES: &str = "profile-tab-pages";
+pub const PROFILE_SCROLL: &str = "profile-scroll";
 pub const SUGGESTIONS: &str = "suggestions";
 pub const AVATAR: &str = "Avatar";
 /// The emoji picker under the message box. Reactions open a sheet of their own.
@@ -16,6 +28,10 @@ pub const EXPRESSION_SEARCH: &str = "expression.search";
 /// The expression sheet's GIFs tab, the second of Emoji, GIFs and Stickers.
 pub const GIF_TAB: &str = "xp-tabs-control:segment:1";
 pub const MESSAGE_ROW_PREFIX: &str = "message.actions.";
+/// The first and the last status of the account sheet, where you set your
+/// status: one radio each, in one group.
+pub const STATUS_ONLINE: &str = "Online";
+pub const STATUS_INVISIBLE: &str = "Invisible";
 
 /// The part of a message a `message.<part>:<id>` id names.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,6 +64,13 @@ pub fn message_id(aid: &str) -> Option<&str> {
 pub const MEMBER_ROW_PREFIX: &str = "channel.details.member:";
 /// A row in the DM list, `dm.row:<channel id>`.
 pub const DM_ROW_PREFIX: &str = "dm.row:";
+
+/// A channel in the open server's list.
+pub const CHANNEL_ROW_PREFIX: &str = "navigation.channel:";
+/// A category in the open server's list, which is a channel to Discord.
+pub const CATEGORY_ROW_PREFIX: &str = "navigation.category:";
+/// A server in the server list.
+pub const SERVER_ROW_PREFIX: &str = "navigation.server:";
 
 /// The snowflake in `aid` after `prefix`.
 pub fn snowflake<'a>(aid: &'a str, prefix: &str) -> Option<&'a str> {

@@ -1,4 +1,5 @@
-//! The in-app sound player the `sound-volume-<n>` tweak turns down.
+//! The in-app sound player the `sound-volume-<n>` tweak turns down, and the
+//! bundled sound files the `sounds` interface replaces.
 //!
 //! `discord-desktop-platform/src/sounds.rs` plays notification, call and UI
 //! sounds through its own rodio stream. Every play goes through one function
@@ -7,6 +8,8 @@
 //! sound it plays. The function that logs `notification sound: playing` calls
 //! it through a thunk that passes the volume on untouched, and one other
 //! function, the delayed play, calls it directly.
+
+use phoenix_hook::image::Image;
 
 use crate::{
    Found,
@@ -50,7 +53,9 @@ pub fn play(ix: &Index<'_>) -> Found<usize> {
       let Op::Call(target) = step.op else {
          continue;
       };
-      let Some(Op::Jump(inner)) = ix.outlined(target, 12).and_then(|stub| Some(stub.last()?.op))
+      let Some(Op::Jump(inner)) = ix
+         .outlined(target, 12)
+         .and_then(|stub| Some(stub.last()?.op))
       else {
          continue;
       };
@@ -80,6 +85,164 @@ pub fn play(ix: &Index<'_>) -> Found<usize> {
             found.len()
          ))
       },
+   }
+}
+
+/// The sounds compiled into the executable: a table of `{name, bytes}` entries,
+/// both `(ptr, len)` and sorted by name, and the lookup the app's sound loader
+/// searches it through.
+///
+/// `lookup(out, name, len)` takes `out` in `x8` on arm64 and writes
+/// `{-1, ptr, len}` there for a name it finds, borrowing the entry's bytes, or
+/// `-2` for one it doesn't.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Bundled {
+   pub lookup: usize,
+   pub table:  usize,
+   pub count:  usize,
+}
+
+/// Bytes per table entry.
+const ENTRY: usize = 32;
+
+/// The lookup only loads the table and its length and calls the search: 43
+/// bytes on Windows 2.0.100825, where the search beside it that walks every
+/// bundled table also loads this one and is 162.
+const LOOKUP_MOST: usize = 0x40;
+
+/// The name of the table entry at `entry`, like `sounds/message1.mp3`.
+#[must_use]
+fn entry_name<'img>(image: &'img Image<'_>, entry: usize) -> Option<&'img str> {
+   let ptr = image.read_usize(entry)?;
+   let len = image.read_usize(entry + 8)?;
+   if len > 64 {
+      return None;
+   }
+   let name = std::str::from_utf8(image.read(ptr, len)?).ok()?;
+   let stem = name.strip_prefix("sounds/")?.strip_suffix(".mp3")?;
+   (!stem.is_empty()
+      && stem
+         .bytes()
+         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')))
+   .then_some(name)
+}
+
+/// The table's names in order, when every entry has one and they ascend as
+/// the lookup's binary search needs.
+#[must_use]
+pub fn names<'img>(image: &'img Image<'_>, bundled: &Bundled) -> Option<Vec<&'img str>> {
+   if !(1..=1024).contains(&bundled.count) {
+      return None;
+   }
+   let mut names = Vec::with_capacity(bundled.count);
+   let mut entry = bundled.table;
+   for _ in 0..bundled.count {
+      let name = entry_name(image, entry)?;
+      if names.last().is_some_and(|last| *last >= name) {
+         return None;
+      }
+      let ptr = image.read_usize(entry + 16)?;
+      let len = image.read_usize(entry + 24)?;
+      let audio = image.read(ptr, len)?;
+      if !matches!(audio, [b'I', b'D', b'3', ..] | [0xFF, 0xE0..=0xFF, ..]) {
+         return None;
+      }
+      names.push(name);
+      entry += ENTRY;
+   }
+   if entry_name(image, entry).is_some_and(|next| names.last().is_some_and(|last| *last < next)) {
+      return None;
+   }
+   Some(names)
+}
+
+/// Discord's default message sound.
+const ANCHOR: &[u8] = b"sounds/message1.mp3";
+
+/// Whether the build lists its sounds' names alone: 0.1.0.2498 has them 16
+/// bytes apart with no bytes beside them, and no table or lookup of the shape
+/// [`bundled`] finds.
+#[must_use]
+fn listed(ix: &Index<'_>) -> bool {
+   const NAME: usize = 16;
+   ix.text(ANCHOR).into_iter().any(|at| {
+      ix.strs_over(at).into_iter().any(|slot| {
+         slot.ptr == at
+            && slot.len == ANCHOR.len()
+            && slot
+               .slot
+               .checked_sub(NAME)
+               .is_some_and(|before| entry_name(ix.image, before).is_some())
+            && entry_name(ix.image, slot.slot + NAME).is_some()
+      })
+   })
+}
+
+/// The table holding [`ANCHOR`] and its lookup.
+pub fn bundled(ix: &Index<'_>) -> Found<Option<Bundled>> {
+   let mut found = Vec::new();
+   for at in ix.text(ANCHOR) {
+      for slot in ix.strs_over(at) {
+         if slot.ptr != at || slot.len != ANCHOR.len() {
+            continue;
+         }
+         // The bundled tables beside this one sort on their own, so the walk
+         // stops where the order breaks.
+         let mut table = slot.slot;
+         while let (Some(before), Some(here)) = (
+            table
+               .checked_sub(ENTRY)
+               .and_then(|before| entry_name(ix.image, before)),
+            entry_name(ix.image, table),
+         ) && before < here
+         {
+            table -= ENTRY;
+         }
+         for lookup in ix
+            .loaders(table..table + 1)
+            .filter(|func| func.size() <= LOOKUP_MOST)
+            .iter()
+         {
+            let steps = lookup.steps();
+            let counts = steps
+               .iter()
+               .filter_map(|step| {
+                  match step.op {
+                     Op::Imm { value, .. } => Some(value),
+                     _ => None,
+                  }
+               })
+               .collect::<Vec<_>>();
+            let calls = steps
+               .iter()
+               .any(|step| matches!(step.op, Op::Call(_) | Op::Jump(_)));
+            let ([count], true) = (&counts[..], calls) else {
+               continue;
+            };
+            let Ok(count) = usize::try_from(*count) else {
+               continue;
+            };
+            let bundled = Bundled {
+               lookup: lookup.start,
+               table,
+               count,
+            };
+            if count > (slot.slot - table) / ENTRY
+               && names(ix.image, &bundled).is_some()
+               && !found
+                  .iter()
+                  .any(|known: &Bundled| known.lookup == lookup.start)
+            {
+               found.push(bundled);
+            }
+         }
+      }
+   }
+   match found[..] {
+      [bundled] => Ok(Some(bundled)),
+      [] if listed(ix) => Ok(None),
+      [] => Err("no lookup searches the table holding sounds/message1.mp3".to_owned()),
+      _ => Err(format!("{} lookups search the bundled sounds", found.len())),
    }
 }
 

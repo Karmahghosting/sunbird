@@ -411,6 +411,26 @@ fn spilled_pane(value: &Expr, editor: isize) -> bool {
    matches!(value, Expr::Offset(base, offset) if *offset == editor && matches!(**base, Expr::Arg(_)))
 }
 
+/// Windows arm64 spills the pane and Window together before the mode switch,
+/// then reloads the pane after loading the editor offset.
+fn paired_spill(step: &Step, regs: &Trace, pane: Reg) -> Option<Expr> {
+   let Op::StorePair {
+      values,
+      base,
+      offset,
+      size: 8,
+   } = step.op
+   else {
+      return None;
+   };
+   if !matches!(regs.get(base), Expr::Stack(_)) {
+      return None;
+   }
+   [0, 8].into_iter().zip(values).find_map(|(delta, reg)| {
+      (regs.get(reg) == Expr::Arg(pane)).then(|| Expr::Arg(base).field(offset + delta, 8))
+   })
+}
+
 /// The editable branch clones the editor from the saved pane argument, then
 /// reads that clone as a `RichTextState` entity. The mode switch above it can
 /// be an indirect jump table. x86 builds spill the saved pane to a frame slot
@@ -432,6 +452,9 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
       {
          saved.push(Expr::Arg(dst).offset(offset));
          homes.push(dst);
+      }
+      if let Some(spill) = paired_spill(step, regs, pane) {
+         saved.push(spill.offset(offset));
       }
    });
    let frame = |base: Reg| {
@@ -689,4 +712,38 @@ pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
       insert,
       field,
    })
+}
+
+#[test]
+fn the_editor_must_come_from_the_pane_half_of_a_spill() {
+   use crate::index::test_image::{BASE, arm64};
+
+   let mut code = vec![
+      0x9100_03F3, // mov x19, sp
+      0xAA00_03FA, // mov x26, x0 (pane)
+      0xA90C_5A7A, // stp x26, x22, [x19, #192]
+      0xD61F_0140, // br x10 (mode switch)
+      0x5282_460A, // mov w10, #0x1230
+      0xF940_6269, // ldr x9, [x19, #192]
+      0x9107_6268, // add x8, x19, #472
+      0x8B0A_0120, // add x0, x9, x10
+      0x9400_0040, // bl clone
+      0xB400_0040, // cbz x0, panic
+      0xD65F_03C0, // ret
+      0x1000_0042, // adr x2, RichTextState
+      0xD65F_03C0, // ret
+   ];
+   for chunk in RICH.chunks(4) {
+      let mut word = [0; 4];
+      word[..chunk.len()].copy_from_slice(chunk);
+      code.push(u32::from_le_bytes(word));
+   }
+   let draws = |words: &[u32]| {
+      arm64(words, |ix| {
+         draws_editor(ix, &ix.func(BASE).unwrap(), 0x1230)
+      })
+   };
+   assert!(draws(&code));
+   code[5] = 0xF940_6669; // Reload the other half of the pair.
+   assert!(!draws(&code));
 }

@@ -1,11 +1,15 @@
 {
   pkgs,
   crane,
+  microcord,
   fenix,
+  # A sunbird-tools/plugins checkout, whose plugins the plugin checks start and test too.
+  pluginsRepo,
 }:
 
 let
   inherit (pkgs) lib;
+  backend = import ./microcord.nix { inherit pkgs microcord; };
   cargo = import ./cargo.nix { inherit pkgs crane fenix; };
   inherit (cargo)
     common
@@ -139,11 +143,17 @@ let
     mobileColors
     ;
   pluginChecks = import ./plugin-checks.nix {
+    plugins = pkgs.symlinkJoin {
+      name = "sunbird-tested-plugins";
+      paths = [
+        plugins
+        (plugins.repo pluginsRepo)
+      ];
+    };
     inherit
       pkgs
       craneNightly
       harness
-      plugins
       pins
       standIn
       desktopBuilds
@@ -172,6 +182,7 @@ androidChecks
         loader:
         import ./live.nix {
           inherit
+            backend
             pkgs
             harness
             loader
@@ -186,8 +197,8 @@ androidChecks
     live loader // { dev = live (build "dev-fast" "phoenix-loader"); };
   live-windows-x86_64 = import ./live-windows.nix {
     inherit
+      backend
       pkgs
-      harness
       windowsHarness
       windowsLoader
       plugins

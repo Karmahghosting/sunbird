@@ -29,6 +29,7 @@ The debug shell records the IDs of the containers Discord lays out, and DevTools
 | `#dm-list #dm` | yes | an ID anywhere under another |
 | `#app-body > #sidebar-nav` | yes | directly under: a container or component between them is a level |
 | `#a, #b` | yes | |
+| `#a #\{\}` | yes | a `\` takes the next character as part of the ID, so `#\{\}` is the ID `{}`; a hex escape such as `\7B` is refused |
 | `#chat-row-*`, `#list > * > #row` | yes | `*` in a name is any run of characters, and alone any name; `div` is any container |
 | `Avatar > div`, `mana_gpui::components::avatar::Avatar > div` | yes | a type name by its last part or whole, never the last part |
 | `div`, `div[id]`, `div:not([id])` | yes | any container, one with an ID, one without |

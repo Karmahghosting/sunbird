@@ -31,6 +31,11 @@ interface http {
 
    fetch: async func(request: request) -> result<response, fetch-error>;
 
+   /// Like fetch, but every redirect must go to HTTPS on the default port at
+   /// one of these exact DNS names. An empty list refuses all redirects.
+   /// Fails before sending where the platform cannot disable automatic redirects.
+   fetch-with-redirects: async func(request: request, hosts: list<string>) -> result<response, fetch-error>;
+
    /// Opens a web link in the system browser and retains the HTTP grant for link-only plugins.
    open-url: func(url: string) -> result<_, ui-error>;
 }

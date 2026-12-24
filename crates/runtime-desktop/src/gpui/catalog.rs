@@ -61,23 +61,26 @@ pub(super) fn render_tab(
          })
          .collect(),
    };
-   let mut buttons = b.h_row(6.0, false);
-   buttons = b.push_button(
-      buttons,
-      "sunbird-catalog-add-repo",
-      "+ Repository",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::AddRepository,
-   );
-   buttons = b.push_button(
-      buttons,
-      "sunbird-catalog-refresh",
-      "Refresh",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::RefreshCatalog,
-   );
+   // Icons with tooltips, like the plugins page's.
+   let mut buttons = b.h_row(2.0, false);
+   for (id, icon, label, action) in [
+      (
+         "sunbird-catalog-add-repo",
+         "PlusLarge",
+         "Add Repository",
+         Action::AddRepository,
+      ),
+      (
+         "sunbird-catalog-refresh",
+         "Refresh",
+         "Refresh",
+         Action::RefreshCatalog,
+      ),
+   ] {
+      if let Some(mut tool) = b.tool_button(id, icon, label, b.theme.muted, action) {
+         b.push_any(&mut buttons, &mut tool);
+      }
+   }
    let mut actions = b.h_row(12.0, false);
    actions = hide_installed(b, actions, ui.catalog_installed);
    actions = b.push_div(actions, buttons);
@@ -123,6 +126,7 @@ pub(super) fn render_tab(
          "Plugin Catalog",
          cards,
          "No plugins match the current filters.",
+         None,
       ),
    )
 }
@@ -246,14 +250,15 @@ fn repositories(b: &Builder, added: &[Repo]) -> RawDiv {
       });
       let mut row = b.h_row(12.0, true);
       row = b.push_div(row, text);
-      row = b.push_button(
-         row,
+      if let Some(mut remove) = b.tool_button(
          &format!("sunbird-repo-remove-{index}"),
-         "Remove",
-         BtnVariant::Critical,
-         BtnSize::Small,
+         "Trash",
+         "Remove Repository",
+         b.theme.danger,
          Action::RemoveRepository(repo.url.clone()),
-      );
+      ) {
+         b.push_any(&mut row, &mut remove);
+      }
       card = b.push_div(card, row);
    }
    card

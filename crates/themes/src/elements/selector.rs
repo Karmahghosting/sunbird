@@ -453,7 +453,9 @@ fn head(token: &str) -> (&str, &str) {
    let bytes = token.as_bytes();
    let mut at = 0;
    while at < bytes.len() && bytes[at] != b'[' {
-      if bytes[at] == b':' {
+      if bytes[at] == b'\\' {
+         at += 1;
+      } else if bytes[at] == b':' {
          if bytes.get(at + 1) != Some(&b':') {
             break;
          }
@@ -461,7 +463,7 @@ fn head(token: &str) -> (&str, &str) {
       }
       at += 1;
    }
-   token.split_at(at)
+   token.split_at(at.min(bytes.len()))
 }
 
 /// What a part's head names, or what CSS would read it as instead.
@@ -477,10 +479,9 @@ fn named(word: &str, token: &str) -> Result<Name, String> {
    } else if let Some(ending) = ending {
       format!("`::{ending}` is not an ending here; the endings go last")
    } else if let Some(id) = word.strip_prefix('#').filter(|id| !id.is_empty()) {
-      if id.contains(['#', ':']) {
-         format!("{id:?} is not an ID")
-      } else {
-         return Ok(Name::Pattern(id.as_bytes().into()));
+      match unescape(id) {
+         Some(id) => return Ok(Name::Pattern(id.into_bytes().into())),
+         None => format!("{id:?} is not an ID"),
       }
    } else if let Some((_, id)) = word.rsplit_once('#') {
       format!("an ID stands alone: `#{id}`")
@@ -499,6 +500,22 @@ fn named(word: &str, token: &str) -> Result<Name, String> {
       )
    };
    Err(format!("{token:?}: {why}"))
+}
+
+/// An ID with each `\` taken off the character it escapes (`\{\}` is `{}`),
+/// or `None` if it holds a bare `#` or `:`, a hex escape, which a space
+/// after it would split, or `\*`, since a name's `*` is any run of characters.
+fn unescape(id: &str) -> Option<String> {
+   let mut chars = id.chars();
+   let mut out = String::with_capacity(id.len());
+   while let Some(c) = chars.next() {
+      match c {
+         '#' | ':' => return None,
+         '\\' => out.push(chars.next().filter(|c| !c.is_ascii_hexdigit() && *c != '*')?),
+         _ => out.push(c),
+      }
+   }
+   Some(out)
 }
 
 /// The words of a selector: each element, `>` on its own, and an ending in

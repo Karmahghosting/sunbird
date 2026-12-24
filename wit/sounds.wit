@@ -1,0 +1,19 @@
+package sunbird:plugin@0.1.0;
+
+/// Discord's bundled sounds on Desktop, like `message1`, `call_ringing` and `winter_user_join`.
+/// Discord reads a sound's file once, the first time it plays, so a change to a sound that already
+/// played applies after a restart.
+interface sounds {
+   use ui.{ui-error};
+   use tweaks.{held};
+
+   /// The sounds this Discord build bundles.
+   names: func() -> result<list<string>, ui-error>;
+   /// Plays silence in place of sound `name`.
+   silence: func(name: string) -> result<held, ui-error>;
+   /// Plays the file `import-file` kept for `name` in its place, `failed` when there is none.
+   use-imported: func(name: string) -> result<held, ui-error>;
+   /// Asks for an MP3, Ogg Vorbis, FLAC or WAV file of at most 4 MiB and keeps a copy for sound
+   /// `name`. False when the user cancels, `failed` for any other file.
+   import-file: async func(name: string) -> result<bool, ui-error>;
+}

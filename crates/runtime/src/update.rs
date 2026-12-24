@@ -308,10 +308,13 @@ impl LoaderUpdates {
       Some(path.as_ref().map_or_else(
          || "Development build: loader updates are off".to_owned(),
          |path| {
-            format!(
-               "Development build ({}): loader updates are off",
-               path.display()
-            )
+            let path = path.to_string_lossy();
+            // The Windows launcher passes the path `canonicalize` gives.
+            let path = path
+               .strip_prefix(r"\\?\")
+               .filter(|path| !path.starts_with("UNC"))
+               .unwrap_or(&path);
+            format!("Development build ({path}): loader updates are off")
          },
       ))
    }
@@ -459,6 +462,8 @@ pub struct Update {
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct Listed {
    pub name:        String,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub version:     Option<String>,
    pub description: String,
    #[serde(default)]
    pub warning:     Option<String>,
@@ -637,31 +642,48 @@ pub fn fetch_catalog() {
       }
       *catalog = Catalog::Loading;
    }
-   thread::spawn(|| {
-      let fetched = crate::fetch::get(&format!("{}plugins/index.json", assets()))
-         .map_err(|err| err.to_string())
-         .and_then(|body| {
-            serde_json::from_slice::<Vec<Listed>>(&body).map_err(|err| err.to_string())
-         });
-      let releases = crate::plugin_registry::fetch();
-      let fetched = if releases.names.is_empty() {
-         fetched
-      } else {
-         let mut listed = fetched.unwrap_or_default();
-         listed.retain(|item| !releases.names.contains(&item.name));
-         listed.extend(releases.available.into_values().map(|release| release.item));
-         listed.sort_by(|a, b| a.name.cmp(&b.name));
-         Ok(listed)
-      };
-      *CATALOG.lock().unwrap_or_else(PoisonError::into_inner) = match fetched {
-         Ok(listed) => Catalog::Loaded(listed),
-         Err(err) => {
-            log::info!("plugin list: {err}");
-            Catalog::Failed(err)
-         },
-      };
-      crate::refresh_settings();
-   });
+   thread::spawn(load_catalog);
+}
+
+/// The site's plugin list, fetched now unless it is loaded already.
+#[must_use]
+pub fn catalog_now() -> Catalog {
+   match catalog() {
+      Catalog::Loaded(listed) => Catalog::Loaded(listed),
+      _ => load_catalog(),
+   }
+}
+
+fn load_catalog() -> Catalog {
+   let fetched = crate::fetch::get(&format!("{}plugins/index.json", assets()))
+      .map_err(|err| err.to_string())
+      .and_then(|body| serde_json::from_slice::<Vec<Listed>>(&body).map_err(|err| err.to_string()));
+   let mut releases = crate::plugin_registry::fetch();
+   let fetched = if releases.names.is_empty() {
+      fetched
+   } else {
+      let mut listed = fetched.unwrap_or_default();
+      listed.retain(|item| !releases.names.contains(&item.name));
+      releases.unconfirmed.append(&mut releases.available);
+      listed.extend(
+         releases
+            .unconfirmed
+            .into_values()
+            .map(|release| release.item),
+      );
+      listed.sort_by(|a, b| a.name.cmp(&b.name));
+      Ok(listed)
+   };
+   let catalog = match fetched {
+      Ok(listed) => Catalog::Loaded(listed),
+      Err(err) => {
+         log::info!("plugin list: {err}");
+         Catalog::Failed(err)
+      },
+   };
+   *CATALOG.lock().unwrap_or_else(PoisonError::into_inner) = catalog.clone();
+   crate::refresh_settings();
+   catalog
 }
 
 /// Installs a plugin the site lists. Site plugins can call API an older loader
@@ -744,10 +766,6 @@ fn is_day(date: &str) -> bool {
 
 /// Asks the site what this install lacks, and remembers it for [`found`].
 /// `None` means up to date.
-#[expect(
-   clippy::too_many_lines,
-   reason = "one check per reason a plugin's update waits"
-)]
 fn query() -> Result<Option<Update>, String> {
    let site = Site::fetch()?;
    let kept = crate::platform()
@@ -1013,6 +1031,25 @@ fn announce(update: &Update) {
 
 /// [`check`] on this thread, for callers with more to do once it answers.
 pub fn check_and_notify() {
+   check_and_notify_with(false);
+}
+
+/// Whether `update` is only newer plugins, with no new loader. Plugins
+/// update and reload while Discord runs, so these need no tap; a new loader
+/// still waits for one.
+const fn plugin_only(update: &Update) -> bool {
+   update.loader.is_none() && !update.plugins.is_empty()
+}
+
+/// [`check_and_notify`] for launchers that update plugins on their own.
+///
+/// An update of plugins alone is applied straight away (hot-reloading them);
+/// anything with a newer loader is still offered for the user to take.
+pub fn check_and_apply_plugins() {
+   check_and_notify_with(true);
+}
+
+fn check_and_notify_with(apply_plugins: bool) {
    let Ok(Some(update)) = query_logged() else {
       return;
    };
@@ -1024,7 +1061,13 @@ pub fn check_and_notify() {
          platform.notify(Notice::PluginsUpdated(&restored));
       }
    }
-   if let Some(update) = found() {
+   let Some(update) = found() else {
+      return;
+   };
+   if apply_plugins && plugin_only(&update) {
+      log::info!("updating plugins on launch: {:?}", update.plugins);
+      apply_found(update);
+   } else {
       announce(&update);
    }
 }
@@ -1093,73 +1136,91 @@ pub fn apply() {
          crate::toast("Sunbird is up to date");
          return;
       };
-      // The site's plugins are built against its loader and can call API this
-      // one lacks, so with a loader update they wait in `plugins.next/` for it.
-      if let Some(version) = &update.loader
-         && let Some(platform) = crate::platform()
-      {
-         if platform.loader_updates().in_app() {
-            platform.update_loader(slot, version, &update);
-            return;
-         }
-         let msg = format!(
-            "Sunbird {version} is available, {}.",
-            platform.loader_update_hint()
-         );
-         slot.finish(Some(msg.clone()));
-         crate::toast(&msg);
+      apply_update(slot, &update);
+   });
+}
+
+/// Applies an update that [`check_and_notify_with`] already found, without
+/// querying the site again. The launch path uses this so a loader published
+/// between the two checks does not get staged silently.
+fn apply_found(update: Update) {
+   let Some(slot) = begin("Applying updates...") else {
+      log::info!("update apply: already running");
+      crate::toast("Update already in progress...");
+      return;
+   };
+   thread::spawn(move || {
+      apply_update(slot, &update);
+   });
+}
+
+fn apply_update(slot: Slot, update: &Update) {
+   // The site's plugins are built against its loader and can call API this
+   // one lacks, so with a loader update they wait in `plugins.next/` for it.
+   if let Some(version) = &update.loader
+      && let Some(platform) = crate::platform()
+   {
+      if platform.loader_updates().in_app() {
+         platform.update_loader(slot, version, update);
          return;
       }
-      let mut updated_plugins = Vec::new();
-      let mut failed = Vec::new();
-      let mut declined = Vec::new();
-      if !update.plugins.is_empty() {
-         slot.step(format!(
-            "Updating {} plugin{}...",
-            update.plugins.len(),
-            if update.plugins.len() == 1 { "" } else { "s" }
-         ));
-         for name in &update.plugins {
-            let installed = download(name, &update)
-               .and_then(|fetched| install_update(name, fetched, |adds| allowed(name, adds)));
-            match installed {
-               Ok(Outcome::Installed) => {
-                  log::info!("ota updated plugin {name}");
-                  updated_plugins.push(name.clone());
-               },
-               Ok(Outcome::Declined(_)) => declined.push(name.clone()),
-               Err(err) => {
-                  log::error!("ota update {name} failed: {err}");
-                  failed.push(format!("{name}: {err}"));
-               },
-            }
+      let msg = format!(
+         "Sunbird {version} is available, {}.",
+         platform.loader_update_hint()
+      );
+      slot.finish(Some(msg.clone()));
+      crate::toast(&msg);
+      return;
+   }
+   let mut updated_plugins = Vec::new();
+   let mut failed = Vec::new();
+   let mut declined = Vec::new();
+   if !update.plugins.is_empty() {
+      slot.step(format!(
+         "Updating {} plugin{}...",
+         update.plugins.len(),
+         if update.plugins.len() == 1 { "" } else { "s" }
+      ));
+      for name in &update.plugins {
+         let installed = download(name, update)
+            .and_then(|fetched| install_update(name, fetched, |adds| allowed(name, adds)));
+         match installed {
+            Ok(Outcome::Installed) => {
+               log::info!("ota updated plugin {name}");
+               updated_plugins.push(name.clone());
+            },
+            Ok(Outcome::Declined(_)) => declined.push(name.clone()),
+            Err(err) => {
+               log::error!("ota update {name} failed: {err}");
+               failed.push(format!("{name}: {err}"));
+            },
          }
-         forget_updated(&updated_plugins);
       }
+      forget_updated(&updated_plugins);
+   }
 
-      // A failed plugin used to go unreported whenever the loader update below
-      // still had to run, since only `update.loader.is_none()` printed it.
-      // The slot is released either way, and the failure keeps its line.
-      let mut lines = Vec::new();
-      if !failed.is_empty() {
-         let msg = format!("Plugin update failed: {}", failed.join("; "));
-         log::error!("{msg}");
-         crate::toast(&msg);
-         lines.push(msg);
-      }
-      if !declined.is_empty() {
-         lines.push(format!(
-            "Kept the current {}, Update asks again",
-            declined.join(", ")
-         ));
-      }
-      slot.finish((!lines.is_empty()).then(|| lines.join(". ")));
-      if !updated_plugins.is_empty()
-         && let Some(platform) = crate::platform()
-      {
-         platform.notify(Notice::PluginsUpdated(&updated_plugins));
-      }
-   });
+   // A failed plugin used to go unreported whenever the loader update below
+   // still had to run, since only `update.loader.is_none()` printed it.
+   // The slot is released either way, and the failure keeps its line.
+   let mut lines = Vec::new();
+   if !failed.is_empty() {
+      let msg = format!("Plugin update failed: {}", failed.join("; "));
+      log::error!("{msg}");
+      crate::toast(&msg);
+      lines.push(msg);
+   }
+   if !declined.is_empty() {
+      lines.push(format!(
+         "Kept the current {}, Update asks again",
+         declined.join(", ")
+      ));
+   }
+   slot.finish((!lines.is_empty()).then(|| lines.join(". ")));
+   if !updated_plugins.is_empty()
+      && let Some(platform) = crate::platform()
+   {
+      platform.notify(Notice::PluginsUpdated(&updated_plugins));
+   }
 }
 
 /// Drops `updated` from what [`found`] still offers.
@@ -1905,6 +1966,10 @@ mod tests {
          .development_note()
          .unwrap();
       assert!(note.contains("/src/target/libphoenix.so"), "{note}");
+      let note = LoaderUpdates::Development(Some(PathBuf::from(r"\\?\C:\src\phoenix.dll")))
+         .development_note()
+         .unwrap();
+      assert!(note.contains(r"(C:\src\phoenix.dll)"), "{note}");
    }
 
    #[test]
@@ -1914,6 +1979,20 @@ mod tests {
       assert!(verify_asset("a.sh", b"#!/bin/sh", crc, script).is_ok());
       assert!(verify_asset("a.sh", b"#!/bin/sh", crc ^ 1, script).is_err());
       assert!(verify_asset("a.sh", b"MZ", crc, script).is_err());
+   }
+
+   #[test]
+   fn updates_plugins_alone_without_a_loader() {
+      let plugins = Update {
+         plugins: vec!["permissions-viewer".to_owned()],
+         ..update(&[])
+      };
+      assert!(plugin_only(&plugins));
+      assert!(!plugin_only(&Update {
+         loader: Some("2026.12.20".to_owned()),
+         ..plugins
+      }));
+      assert!(!plugin_only(&update(&[])));
    }
 
    #[test]

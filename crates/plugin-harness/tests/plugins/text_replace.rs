@@ -6,6 +6,16 @@ scenario!(replaces_a_literal, |app| {
    assert_eq!(app.send("brb in 5").as_deref(), Some("be right back in 5"));
 });
 
+scenario!(a_rehearsed_message_is_replaced_too, |app| {
+   app.setting("rules").text("brb=>be right back");
+
+   assert_eq!(
+      app.rehearse("brb in 5").as_deref(),
+      Some("be right back in 5")
+   );
+   assert!(app.requests().is_empty());
+});
+
 scenario!(replaces_by_regex, |app| {
    app.setting("rules").text("/colou?r/gi=>hue");
 

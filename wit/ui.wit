@@ -62,8 +62,12 @@ interface ui {
       input(input),
       scroll(scroll),
       image(image),
+      /// Drawn in the theme's muted color, or an `svg`'s first `fill="#rrggbb"` and first
+      /// `stroke="#rrggbb"` when it has them.
       icon(icon),
       toggle(toggle),
+      /// A line across what holds it. Phones draw one in a `stretch` row down it instead,
+      /// between the row's other children.
       divider,
    }
 
@@ -121,6 +125,15 @@ interface ui {
    record checkbox {
       label: string,
       checked: bool,
+   }
+
+   /// Swatches for `default` and each preset, then a custom one showing `color` when it is
+   /// neither.
+   record color-swatches {
+      color: rgb,
+      default: rgb,
+      /// Up to 256 preset swatches.
+      presets: list<rgb>,
    }
 
    /// Discord's text badge, like a "New" tag. `color` fills it, else the theme's color does.
@@ -197,6 +210,14 @@ interface ui {
       max-width: option<f32>,
    }
 
+   /// Keys held down in Discord's window.
+   record held-keys {
+      backspace: bool,
+      shift: bool,
+      ctrl: bool,
+      alt: bool,
+   }
+
    /// What a double tap on a message starts.
    enum gesture {
       reply,
@@ -211,6 +232,9 @@ interface ui {
       insert: func(child: borrow<node>, before: option<borrow<node>>);
       remove: func(child: borrow<node>);
       set-input: func(text: string);
+      /// The color a mounted button's icon takes while it is `active`, or the theme's accent
+      /// with `none`. `wrong-kind` on a node that is no button.
+      set-active-color: func(color: option<rgb>) -> result<_, ui-error>;
       /// Toggle syntax highlighting on a code text node. Plain code still supports selection.
       set-code-highlight: func(enabled: bool) -> result<_, ui-error>;
       create-select: static func(tag: u32, select: select) -> result<node, ui-error>;
@@ -251,6 +275,44 @@ interface ui {
       create-badge: static func(tag: u32, badge: badge) -> result<node, ui-error>;
       /// `wrong-kind` on a node not made with `create-badge`.
       update-badge: func(badge: badge) -> result<_, ui-error>;
+      /// Discord's color picker at `color`. Picking sends `input` with the color as `#rrggbb`, and
+      /// the pick stays until the plugin sets another color. Refused like `create-segmented` where
+      /// there is none.
+      create-color-picker: static func(tag: u32, color: rgb) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-color-picker`.
+      update-color-picker: func(color: rgb) -> result<_, ui-error>;
+      /// Discord's color swatches, whose custom swatch opens the color picker in a popout. Picking
+      /// sends `input` like `create-color-picker`. Refused like `create-segmented` where there are
+      /// none.
+      create-color-swatches: static func(tag: u32, swatches: color-swatches) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-color-swatches`.
+      update-color-swatches: func(swatches: color-swatches) -> result<_, ui-error>;
+      /// `text` as Discord markup (mentions, emojis, timestamps in the user's time zone and
+      /// markdown) drawn like a message, where a click on a user's mention opens their profile.
+      /// Refused like `create-segmented` where there is none.
+      create-markup: static func(tag: u32, text: string) -> result<node, ui-error>;
+
+      /// Two columns `height` pixels tall at most with a line between them, each scrolling on its
+      /// own: the first child, `width` pixels wide, and the others beside it. Phones refuse with
+      /// `not-on-this-platform`.
+      create-panes: static func(tag: u32, width: u32, height: u32) -> result<node, ui-error>;
+      /// The first child, with a menu on a right click listing the others, which are buttons. What
+      /// a button holds shows in a card beside the menu while the pointer is over it. Phones
+      /// refuse with `not-on-this-platform`.
+      create-context-menu: static func(tag: u32) -> result<node, ui-error>;
+      /// A desktop row. Insert its content first, then the controls to reveal at the upper
+      /// right while the pointer is over the row. Phones refuse with `not-on-this-platform`.
+      create-hover-row: static func(tag: u32) -> result<node, ui-error>;
+      /// Discord's icon for `server`: its picture, or its acronym where it has none, at the
+      /// largest of Discord's icon sizes (16, 20, 24, 30, 40, 50, 64 or 100) up to `size`. Refused
+      /// like `create-segmented` where there is none.
+      create-server-icon: static func(tag: u32, server: snowflake, size: u32) -> result<node, ui-error>;
+      /// A row of text tabs over `select`'s entries, wrapping onto more rows, the picked one in
+      /// the brand color and underlined. A pick sends `input` with its value. Phones refuse with
+      /// `not-on-this-platform`.
+      create-tabs: static func(tag: u32, select: select) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-tabs`.
+      update-tabs: func(select: select) -> result<_, ui-error>;
    }
 
    /// 0xAARRGGBB.
@@ -289,7 +351,9 @@ interface ui {
    record rendered {
       pieces: list<piece>,
       /// Under a message's content, also the color of its author and text. At `message-text`,
-      /// mixed into the body text's own color with its alpha as the share.
+      /// mixed into the body text's own color with its alpha as the share. Up to two additional
+      /// stops can follow as color-only pieces, each mixed by its own alpha. At `message-row`
+      /// washed over the row's background, its alpha the strength.
       tint: option<argb>,
    }
 
@@ -327,7 +391,7 @@ interface ui {
       /// A person, wherever one is right clicked: the member list, a message's author, a voice
       /// channel, a DM.
       user,
-      /// A channel in the server's channel list.
+      /// A channel in the server's channel list, a group DM, or on phones any DM.
       channel,
       /// A server in the server list.
       guild,
@@ -337,8 +401,23 @@ interface ui {
    /// Uses the same shape as `message-action`, with callbacks on `menu-handler`.
    type menu-action = message-action;
 
+   /// Which side of one of Discord's own rows a plugin's row goes.
+   enum menu-side {
+      before,
+      after,
+      /// At the end of the group that row is in.
+      %with,
+   }
+
    /// Dropping it takes the row down.
-   resource action;
+   resource action {
+      /// Moves the row next to Discord's own row named `row`, like `mark-read`, which the SDK's
+      /// `MenuRow` names. Names stay strings so a new one never changes this interface. Where a
+      /// menu lacks that row, like Roles on someone who isn't in the server, ours stays at the
+      /// end. Desktop answers `not-found-in-this-build` for a name it doesn't know, and phones
+      /// take only `before` `first`, the top of the message menu or a channel's.
+      place: func(side: menu-side, row: string) -> result<_, ui-error>;
+   }
 
    /// A GIF in Discord's GIF picker.
    record picked-gif {
@@ -353,6 +432,9 @@ interface ui {
    /// Dropping it takes the row down.
    resource gif-action;
 
+   /// Dropping it takes the button down.
+   resource media-action;
+
    /// A row in the message box's `:` autocomplete.
    record completion {
       /// What the text after `:` matches by prefix, like `jolly`.
@@ -363,6 +445,13 @@ interface ui {
 
    /// Dropping it takes the rows down.
    resource completions;
+
+   /// Messages drawn as Discord draws blocked ones, each run of them as one row that opens on a
+   /// click. Dropping it shows them again.
+   resource message-fold {
+      /// Folds `messages` in place of those folded before, 65536 of them at most.
+      update: func(messages: list<snowflake>);
+   }
 
    /// A bar filled to `value` (0 to 1) in the theme's accent color, with `start` and `end` under
    /// its ends, like a song's elapsed and total time.
@@ -435,14 +524,31 @@ interface ui {
    /// Draws in the place named `where`, like `message-content`, which the SDK's `Decoration` names.
    /// At `message-content-markup`, a piece's text is Discord markup (mentions, emojis, timestamps
    /// and markdown) drawn like a message in the message's server and channel, and phones show it
-   /// as plain text.
+      /// as plain text. At `message-edits` each piece is an earlier version above the message.
    decorate: func(tag: u32, where: string, priority: s32) -> result<decorator, ui-error>;
+   /// A fold of no messages yet, whose rows say `one` for a single message and `other` for more,
+   /// with their number in place of `{count}`. Desktop only.
+   add-message-fold: func(one: string, other: string) -> result<message-fold, ui-error>;
    add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
+   /// A button in the toolbar over a hovered message, ahead of Discord's own buttons. `action` is
+   /// asked about and pressed like a row of `add-message-action`, its label the tooltip. Only Mana
+   /// icons are drawn, and `danger` and `children` are not. Desktop only.
+   add-message-button: func(tag: u32, action: message-action) -> result<action, ui-error>;
    /// A row in the context menu on a person, a channel or a server. Desktop only.
    add-menu-action: func(tag: u32, target: menu-target, action: menu-action) -> result<action, ui-error>;
+   /// A row under the statuses in the menu where you set your status (Online, Idle, Do Not
+   /// Disturb, Invisible), which is the account sheet on a phone. Its callbacks are
+   /// `menu-handler`'s, with `user` and your own id. On Desktop only the x86-64 Windows and Linux
+   /// clients have it.
+   add-status-action: func(tag: u32, action: menu-action) -> result<action, ui-error>;
    /// A row in the menu a right click on a GIF in the GIF picker opens. Its tag gets
    /// `gif-handler.on-gif-action`. Desktop only.
    add-gif-action: func(tag: u32, row: choice) -> result<gif-action, ui-error>;
+   /// A button on the images and videos in messages, beside Discord's favorite star and shown
+   /// with it, drawn as `row`'s icon with its label as a tooltip, else as its label. Its tag gets
+   /// `ui-handler.on-message-action` with the message the media is in, and no `child`. Desktop
+   /// only.
+   add-media-action: func(tag: u32, row: choice) -> result<media-action, ui-error>;
    /// Rows in the message box's `:` autocomplete, matched by name. Desktop only.
    /// Up to 1024 rows per plugin, with nonempty names of at most 256 bytes and inserts
    /// of at most 2048 bytes. The host can also refuse rows when its shared list is full.
@@ -461,6 +567,10 @@ interface ui {
    /// Types `text` at the cursor in the open channel's message box on Desktop, and after its text
    /// on phones.
    insert-composer: func(text: string) -> result<_, ui-error>;
+   /// Starts `gesture` on `message`, as a double tap that returns it does. It runs on the next input
+   /// Discord's window handles, which after a shortcut is its key-up. Desktop only, and `failed`
+   /// for a message Discord hasn't drawn.
+   start-gesture: func(message: snowflake, gesture: gesture) -> result<_, ui-error>;
    /// Sends `press` to `tag` when `shortcut` is pressed while Discord is focused, which Discord then
    /// never sees. Desktop only.
    add-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;
@@ -475,11 +585,112 @@ interface ui {
    /// A user panel showing `panel`, or hidden until its first `update` with `none`. Desktop
    /// only.
    add-user-panel: func(panel: option<panel>) -> result<user-panel, ui-error>;
+
+   enum dm-section-order {
+      /// Preserves Discord's most-recent-message ordering.
+      recent,
+      /// Preserves the order of `channels` supplied by the plugin.
+      custom,
+   }
+
+   /// A collapsible named section in the Home DM list.
+   record dm-section {
+      id: string,
+      name: string,
+      color: option<rgb>,
+      channels: list<snowflake>,
+      collapsed: bool,
+      order: dm-section-order,
+   }
+
+   /// Custom sections shown above the native Direct Messages section.
+   record dm-list-layout {
+      sections: list<dm-section>,
+      /// Whether clicking the native Direct Messages header toggles collapse.
+      dm-section-collapsible: bool,
+      /// Whether the native Direct Messages section is collapsed.
+      dm-section-collapsed: bool,
+   }
+
+   /// Reorder a custom section before or after another section.
+   record dm-section-move {
+      section: string,
+      target: string,
+      after: bool,
+   }
+
+   /// Move or pin a DM channel into a section (optionally before or after a
+   /// sibling channel), or unpin it when `section` is `none`.
+   record dm-channel-move {
+      channel: snowflake,
+      section: option<string>,
+      target: option<snowflake>,
+      after: bool,
+   }
+
+   variant dm-section-event {
+      toggle(string),
+      context-menu(string),
+      toggle-dm-section,
+      move-section(dm-section-move),
+      move-channel(dm-channel-move),
+   }
+
+   /// Owns the Home DM list layout override until dropped.
+   resource dm-list {
+      update: func(layout: dm-list-layout);
+   }
+
    /// Draws the `http` or `https` picture at `url` in place of a server folder's grid of server
    /// icons while the folder is collapsed, until the result is dropped. `folder` is the folder's
    /// id from the user's `guild_folders` settings. The latest picture set for a folder shows, and
    /// until it loads the folder keeps what it drew last. Desktop only.
    set-folder-icon: func(folder: u64, url: string) -> result<mounted, ui-error>;
+   /// Replaces the Home DM list layout with custom sections above the native Direct Messages
+   /// section until the result is dropped. One plugin may own it at a time; returns `refused` if
+   /// already claimed. Desktop only.
+   set-dm-list: func(layout: dm-list-layout) -> result<dm-list, ui-error>;
+   /// Asks `click-handler.message-clicked` on each single left click on a message, which on a
+   /// phone is a tap on it.
+   add-message-click: func(tag: u32) -> result<mounted, ui-error>;
+   /// Where a click on a message landed.
+   enum click-spot {
+      /// On the message itself. Every plugin asking hears the click.
+      message,
+      /// On something this plugin drew on the message with a decorator. Only this plugin hears
+      /// the click.
+      decoration,
+   }
+   /// Where the click that `click-handler.message-clicked` is asked about landed. `message`
+   /// outside that call. A phone tells only a `message-mark` from the row it is on.
+   clicked-on: func() -> click-spot;
+   /// What `add-image-lens` starts each press with.
+   record image-lens {
+      /// How many times as large the lens shows the picture, from 1 to 50.
+      zoom: f64,
+      /// The lens across, in pixels, from 50 to 1000.
+      size: f64,
+      /// Zoom per wheel notch (0.1 to 5). Shift changes the size by 100 times this value.
+      speed: f64,
+      /// Turning the wheel up adds, where it would take away.
+      inverted: bool,
+      square: bool,
+      /// Shows the picture's pixels as they are, unsmoothed, which only Windows can.
+      nearest: bool,
+   }
+
+   /// Shows a lens over the picture open in Discord's media viewer while the left button is down on
+   /// it, with the picture magnified about the pointer, animated ones too. The wheel changes its
+   /// zoom, and its size with Shift held, for that press; `lens-handler.lens-changed` gets where it
+   /// ended. Until the result is dropped the latest lens shows, and the viewer's own zoom is off.
+   /// Windows and Linux x86-64 only.
+   add-image-lens: func(tag: u32, lens: image-lens) -> result<mounted, ui-error>;
+   /// Points over Discord's "(edited)" mark of each message and asks
+   /// `edited-handler.edited-clicked` on a left click on one. Desktop only.
+   add-edited-click: func(tag: u32) -> result<mounted, ui-error>;
+   /// The keys held down in Discord's window right now, read from the OS so a click handler sees
+   /// them. `none` on phones and macOS.
+   keys-held: func() -> option<held-keys>;
    toast: func(text: string);
    /// A banner inside Discord naming the plugin, or a system notification where Discord shows
    /// none. It closes after a few seconds unless `sticky`.
@@ -491,6 +702,33 @@ interface ui {
    notify-picture: func(title: string, body: option<string>, sticky: bool, url: string, shape: picture-shape);
    copy: func(text: string);
    open-url: func(url: string) -> result<_, ui-error>;
+   /// Opens the picture at `url` in Discord's own media viewer. `refused` unless the plugin may
+   /// load images from its host, and `not-on-this-platform` on phones.
+   open-image: func(url: string) -> result<_, ui-error>;
+   /// Discord's own text for each intl key of `asked` (like
+   /// `ROLE_PERMISSIONS_BAN_MEMBERS_DESCRIPTION`) in the language Discord shows, as it is stored,
+   /// with any markdown and `{placeholders}`. Discord keeps no English by key, only each caller's,
+   /// so each key comes with the English Discord shows for it, which is the answer in English, for a
+   /// key Discord has no text for, on phones, and when Discord's UI thread is busy for half a
+   /// second, which it always is while it waits on the plugin: ask from an async handler.
+   discord-texts: func(asked: list<tuple<string, string>>) -> list<string>;
+}
+
+/// Keys pressed in any app, not only while Discord is focused. Needs the `global-shortcuts` grant.
+/// Windows only.
+interface global-shortcuts {
+   use ui.{shortcut, mounted, ui-error};
+
+   /// Sends `ui-handler.press` to `tag` when `shortcut` is pressed in any app, also in a fullscreen
+   /// game, with or without modifiers. The focused app still gets the key. Key names are letters,
+   /// digits, `f1` to `f24`, `numpad0` to `numpad9`, `numpad+` and the like, `space`, `enter`,
+   /// arrows and other named keys, or the character the user's layout types, and any other name is
+   /// `not-found-in-this-build`.
+   add-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;
+   /// Waits for the next key the user presses in any app, with its modifiers, which no app sees,
+   /// for a setting that records a global shortcut. None for Escape or after 30 seconds. Requires
+   /// a fresh button press on the plugin's visible settings page. Otherwise returns `failed`.
+   record-shortcut: async func() -> result<option<shortcut>, ui-error>;
 }
 
 interface gif-handler {
@@ -526,6 +764,28 @@ interface ui-handler {
    double-tapped: func(tag: u32, message: borrow<message>) -> option<gesture>;
 }
 
+/// Apart from `ui-handler` so components built before it keep their UI callbacks.
+interface click-handler {
+   use entities.{message};
+
+   /// Only the owner hears a click on its decoration. Every listener hears a message click.
+   /// Return true to take it from Discord. Defer slow work off the UI thread.
+   message-clicked: func(tag: u32, message: borrow<message>) -> bool;
+}
+
+interface lens-handler {
+   /// The zoom and size a press on the picture ended with, after `add-image-lens`, when the wheel
+   /// changed either.
+   lens-changed: async func(tag: u32, zoom: f64, size: f64);
+}
+
+/// Apart from `ui-handler` so plugins built before it still load.
+interface edited-handler {
+   use types.{snowflake};
+
+   /// A left click on the "(edited)" mark of message `message`, after `add-edited-click`.
+   edited-clicked: async func(tag: u32, message: snowflake);
+}
 /// The handlers for rows in the menus that are about one thing rather than a message, apart from
 /// `ui-handler` so a plugin built before they existed still loads: the host takes an interface a
 /// component does not export as one it never implemented.
@@ -559,4 +819,11 @@ interface voice-join-handler {
    /// The user picked voice channel `channel` to join, and Discord has not connected yet. Runs on
    /// Discord's UI thread, so it answers without waiting on anything.
    on-voice-join-request: func(tag: u32, channel: snowflake) -> verdict;
+}
+
+/// Apart from `ui-handler` so plugins built before it still load.
+interface dm-list-handler {
+   use ui.{dm-section-event};
+
+   on-dm-section: async func(event: dm-section-event);
 }

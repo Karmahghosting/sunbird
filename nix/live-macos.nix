@@ -1,10 +1,8 @@
-# Starts the pinned Discord for macOS with Sunbird's loader in a Tart guest, signed into the
-# account of plugin-harness's Discord, and runs `plugin-harness live` inside the guest. Discord's
-# own names resolve to the guest itself, where ssh forwards them to a TLS proxy in front of the
-# harness on the builder.
+# The Tart guest reaches the builder's Microcord instance over SSH forwards.
 {
   pkgs,
   harness,
+  backend,
   loader,
   plugins,
   tls,
@@ -28,7 +26,6 @@ pkgs.runCommand "sunbird-live-macos-aarch64-${version}"
       pkgs.socat
       pkgs.sshpass
       pkgs.python3Packages.vncdotool
-      harness
     ];
     requiredSystemFeatures = [ "tart-guests" ];
     # The guest is the builder's, as is the folder a build asks for one in.
@@ -36,17 +33,16 @@ pkgs.runCommand "sunbird-live-macos-aarch64-${version}"
   }
   ''
     # Nothing keeps two builds on one Mac apart, so each takes its own ports.
-    fake=$((20000 + RANDOM % 20000))
-    proxy=$((fake + 1))
+    api=$((20000 + RANDOM % 20000))
+    proxy=$((api + 1))
     # A build that leaves a job running never ends.
     trap 'kill $(jobs -p) 2> /dev/null' EXIT
-    plugin-harness serve 127.0.0.1:$fake &
+    source ${backend} live/profile "$api"
     socat OPENSSL-LISTEN:$proxy,bind=127.0.0.1,fork,reuseaddr,cert=${tls}/proxy.pem,verify=0 \
-      TCP:127.0.0.1:$fake 2> /dev/null &
+      TCP:127.0.0.1:$api 2> /dev/null &
 
-    mkdir -p live/fake live/discord
-    plugin-harness sign-in live/fake
-    cp ${tls}/ca.pem live/fake/
+    mkdir -p live/discord
+    cp ${tls}/ca.pem live/profile/
     brotli -dc < ${distro} | tar -x -C live/discord --strip-components=2 --wildcards 'files/*.app'
     cp ${loader}/lib/libphoenix.dylib ${harness}/bin/plugin-harness live/
     cp ${./live-macos/guest.sh} live/guest.sh
@@ -55,10 +51,10 @@ pkgs.runCommand "sunbird-live-macos-aarch64-${version}"
     # nix/live-macos/guests.sh on the builder boots the guest, since no build may.
     ask=/Users/Shared/sunbird-live/asks/$$-$RANDOM
     mkdir -m 777 $ask
-    trap 'touch $ask/done; kill $(jobs -p) 2> /dev/null; ${ssh} -O exit admin@$address 2> /dev/null' EXIT
+    trap 'touch $ask/done; kill $(jobs -p) 2> /dev/null; ${ssh} -O exit admin@$address 2> /dev/null || true' EXIT
     echo ${image} > $ask/image
     until [ -e $ask/address ]; do
-      [ ! -e $ask/failed ]
+      [ ! -e $ask/failed ] || { echo "Tart could not start the macOS guest" >&2; exit 1; }
       sleep 1
     done
     address=$(cat $ask/address)
@@ -82,6 +78,6 @@ pkgs.runCommand "sunbird-live-macos-aarch64-${version}"
     done
     wait $trust
     echo "guest trusts the test certificate"
-    ${ssh} -R 8443:127.0.0.1:$proxy -R 8080:127.0.0.1:$fake admin@$address 'sh live/guest.sh'
+    ${ssh} -R 8443:127.0.0.1:$proxy -R 8080:127.0.0.1:$api admin@$address 'sh live/guest.sh'
     touch $out
   ''

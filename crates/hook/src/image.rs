@@ -247,52 +247,101 @@ static SEARCH_THREADS: LazyLock<usize> =
 #[derive(Default)]
 pub struct DataHits(std::sync::Mutex<HashMap<Box<[u8]>, Vec<usize>>>);
 
-/// Where an image's `LC_FUNCTION_STARTS` data sits, decoded on first use, since
-/// dyld reports hundreds of images and only the target is ever searched.
+/// Where an image's `LC_FUNCTION_STARTS` data sits.
+///
+/// Lookups decode it in place from a sparse index: the full list is 1.2
+/// million addresses for Discord, 10 MB that would otherwise stay resident
+/// for the whole run.
 pub struct FunctionStarts {
    /// Address of the ULEB128 deltas, readable through [`Image::read`].
    pub data: usize,
    pub len:  usize,
    /// `__TEXT`'s address, which the first delta counts from.
    pub text: usize,
-   decoded:  std::sync::OnceLock<Vec<usize>>,
+   /// Every [`Self::STRIDE`]th start with the offset of the delta after it.
+   index:    std::sync::OnceLock<Vec<(usize, usize)>>,
+}
+
+/// Decodes starts from a position in the delta list.
+struct Starts<'a> {
+   bytes: &'a [u8],
+   pos:   usize,
+   at:    usize,
+}
+
+impl Iterator for Starts<'_> {
+   type Item = usize;
+
+   fn next(&mut self) -> Option<usize> {
+      let (mut delta, mut shift) = (0usize, 0u32);
+      loop {
+         let &byte = self.bytes.get(self.pos)?;
+         self.pos += 1;
+         delta |= usize::from(byte & 0x7F).checked_shl(shift).unwrap_or(0);
+         shift += 7;
+         if byte & 0x80 == 0 {
+            break;
+         }
+      }
+      // A zero delta ends the list; the rest is padding.
+      if delta == 0 {
+         self.pos = self.bytes.len();
+         return None;
+      }
+      self.at = self.at.wrapping_add(delta);
+      Some(self.at)
+   }
 }
 
 impl FunctionStarts {
+   /// A lookup decodes at most this many deltas past its index entry.
+   const STRIDE: usize = 64;
+
    #[must_use]
    pub const fn new(data: usize, len: usize, text: usize) -> Self {
       Self {
          data,
          len,
          text,
-         decoded: std::sync::OnceLock::new(),
+         index: std::sync::OnceLock::new(),
       }
    }
 
-   /// The sorted starts, empty when the data is not mapped.
-   fn starts(&self, image: &Image<'_>) -> &[usize] {
-      self.decoded.get_or_init(|| {
-         let Some(bytes) = image.read(self.data, self.len) else {
-            return Vec::new();
-         };
-         let mut starts = Vec::new();
-         let (mut at, mut delta, mut shift) = (self.text, 0usize, 0u32);
-         for &byte in bytes {
-            delta |= usize::from(byte & 0x7F).checked_shl(shift).unwrap_or(0);
-            shift += 7;
-            if byte & 0x80 != 0 {
-               continue;
-            }
-            // A zero delta ends the list; the rest is padding.
-            if delta == 0 {
-               break;
-            }
-            at = at.wrapping_add(delta);
-            starts.push(at);
-            (delta, shift) = (0, 0);
+   /// The sorted starts, none when the data is not mapped.
+   fn all<'a>(&self, image: &'a Image<'_>) -> Starts<'a> {
+      Starts {
+         bytes: image.read(self.data, self.len).unwrap_or_default(),
+         pos:   0,
+         at:    self.text,
+      }
+   }
+
+   /// The last start at or below `addr`, and the start after it.
+   fn around(&self, image: &Image<'_>, addr: usize) -> Option<(usize, Option<usize>)> {
+      let index = self.index.get_or_init(|| {
+         let mut starts = self.all(image);
+         let mut index = Vec::new();
+         while let Some(start) = starts.next() {
+            index.push((start, starts.pos));
+            starts.nth(Self::STRIDE - 2);
          }
-         starts
-      })
+         index
+      });
+      let slot = index
+         .partition_point(|&(start, _)| start <= addr)
+         .checked_sub(1)?;
+      let (mut start, pos) = index[slot];
+      let mut rest = Starts {
+         pos,
+         at: start,
+         ..self.all(image)
+      };
+      loop {
+         match rest.next() {
+            Some(next) if next <= addr => start = next,
+            next => return Some((start, next)),
+         }
+      }
    }
 }
 
@@ -1877,7 +1926,7 @@ impl Image<'_> {
    pub fn functions(&self) -> Vec<(usize, usize)> {
       let mut found = Vec::new();
       let starts: Vec<usize> = if let Some(starts) = &self.function_starts {
-         starts.starts(self).to_vec()
+         starts.all(self).collect()
       } else if let Some(pdata) = self.pdata {
          found.extend((0..pdata.count()).filter_map(|index| pdata.bounds(self, index)));
          found.sort_unstable();
@@ -1970,11 +2019,7 @@ impl Image<'_> {
    #[must_use]
    pub fn function_containing(&self, addr: usize) -> Option<usize> {
       if let Some(starts) = &self.function_starts {
-         let starts = starts.starts(self);
-         let index = starts
-            .partition_point(|&start| start <= addr)
-            .checked_sub(1)?;
-         return Some(starts[index]);
+         return starts.around(self, addr).map(|(start, _)| start);
       }
 
       if let Some(pdata) = self.pdata {
@@ -2001,20 +2046,15 @@ impl Image<'_> {
    pub fn function_bounds(&self, addr: usize) -> Option<(usize, usize)> {
       if let Some(starts) = &self.function_starts {
          // Each function ends where the next starts, or with its section.
-         let starts = starts.starts(self);
-         let index = starts
-            .partition_point(|&start| start <= addr)
-            .checked_sub(1)?;
+         let (start, next) = starts.around(self, addr)?;
          let section = self
             .segments
             .iter()
-            .find(|segment| segment.executable && segment.contains(starts[index]))?;
-         let end = starts
-            .get(index + 1)
-            .copied()
+            .find(|segment| segment.executable && segment.contains(start))?;
+         let end = next
             .unwrap_or(usize::MAX)
             .min(section.addr + section.bytes.len());
-         return (addr < end).then_some((starts[index], end));
+         return (addr < end).then_some((start, end));
       }
       if let Some(pdata) = self.pdata {
          return pdata.containing(self, addr);
@@ -2406,6 +2446,71 @@ mod tests {
          };
          assert_eq!(image.find_bytes(b"anchor"), [0x1002, 0x2002]);
          assert_eq!(image.find_data(b"anchor"), expected);
+      }
+   }
+
+   #[test]
+   fn function_starts_lookups_match_the_decoded_list() {
+      const TEXT: usize = 0x1_0000;
+      const DATA: usize = 0x80_0000;
+      // Deltas of one, two and three ULEB128 bytes, several strides long.
+      let mut state = 0x9E37_79B9_u32;
+      let mut starts = Vec::new();
+      let mut deltas = Vec::new();
+      let mut at = TEXT;
+      for _ in 0..FunctionStarts::STRIDE * 5 + 7 {
+         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+         let mut delta = 4 + (state >> 8) as usize % [100, 10_000, 40_000][state as usize % 3];
+         at += delta;
+         starts.push(at);
+         while delta >= 0x80 {
+            deltas.push(delta.to_le_bytes()[0] | 0x80);
+            delta >>= 7;
+         }
+         deltas.push(delta.to_le_bytes()[0]);
+      }
+      let len = deltas.len();
+      deltas.extend([0; 5]);
+      let end = at + 64;
+      let image = Image {
+         path:            String::new(),
+         format:          Format::MachO,
+         build_id:        None,
+         segments:        vec![
+            Segment {
+               addr:       TEXT,
+               bytes:      Cow::Owned(vec![0; end - TEXT]),
+               executable: true,
+               writable:   false,
+            },
+            Segment {
+               addr:       DATA,
+               bytes:      Cow::Owned(deltas),
+               executable: false,
+               writable:   false,
+            },
+         ],
+         eh_frame_hdr:    None,
+         arm_exidx:       None,
+         pdata:           None,
+         guard_dispatch:  None,
+         pointer_width:   8,
+         function_starts: Some(FunctionStarts::new(DATA, len + 5, TEXT)),
+         data_hits:       DataHits::default(),
+      };
+      let bounds = image.functions();
+      assert_eq!(bounds.len(), starts.len());
+      assert_eq!(image.function_containing(starts[0] - 1), None);
+      assert_eq!(image.function_bounds(end), None);
+      for (index, &start) in starts.iter().enumerate() {
+         let next = starts.get(index + 1).copied().unwrap_or(end);
+         assert_eq!(bounds[index], (start, next));
+         for addr in [start, start + 1, next - 1] {
+            assert_eq!(image.function_containing(addr), Some(start));
+            assert_eq!(image.function_bounds(addr), Some((start, next)));
+         }
+         assert!(image.is_function(start));
+         assert!(!image.is_function(start + 1));
       }
    }
 

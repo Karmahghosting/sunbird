@@ -116,7 +116,10 @@ extern "C" fn init() {
 fn desktop() {
    logging();
    #[cfg(windows)]
-   windows::name_timezone();
+   {
+      windows::name_timezone();
+      windows::restore_set_aside(&home());
+   }
    #[cfg(target_os = "linux")]
    linux::name_timezone();
    if env::var_os("SUNBIRD_GATE_ONLY").is_some() {
@@ -399,7 +402,132 @@ mod unix {
 
 #[cfg(windows)]
 mod windows {
-   use std::env;
+   use std::{
+      cmp::Reverse,
+      env,
+      fs,
+      io,
+      path::Path,
+   };
+
+   /// The parts of Sunbird's home a user would miss.
+   const KEPT: &[&str] = &[
+      "plugins",
+      "plugins.json",
+      "storage",
+      "themes",
+      "themes.json",
+      "launcher.conf",
+   ];
+
+   /// Brings back what Sunbird saved in homes Discord set aside. Loaders that
+   /// predate `<root>-PhoenixData` recreated `<root>\phoenix\sunbird` on each
+   /// start, and Discord moved each one to `<data>.unmerged-<n>` on the next.
+   /// Copies only what `home` lacks, newest first, out of each one after
+   /// renaming it, so a folder that can't be marked restored is never copied
+   /// and a plugin removed later can't come back from it.
+   pub fn restore_set_aside(home: &Path) {
+      let Some(data) = home.parent() else { return };
+      let (Some(parent), Some(name)) = (data.parent(), data.file_name()) else {
+         return;
+      };
+      let mut prefix = name.to_os_string();
+      prefix.push(".unmerged-");
+      let (Some(prefix), Ok(entries)) = (prefix.to_str(), fs::read_dir(parent)) else {
+         return;
+      };
+      let mut set_aside: Vec<_> = entries
+         .flatten()
+         .filter_map(|entry| {
+            let n: u32 = entry
+               .file_name()
+               .to_str()?
+               .strip_prefix(prefix)?
+               .parse()
+               .ok()?;
+            Some((n, entry.path().join("sunbird")))
+         })
+         .filter(|(_, old)| old.is_dir())
+         .collect();
+      set_aside.sort_unstable_by_key(|(n, _)| Reverse(*n));
+      for (_, old) in set_aside {
+         let marked = old.with_file_name("sunbird.restored");
+         if let Err(err) = fs::rename(&old, &marked) {
+            log::warn!("couldn't mark {} restored: {err}", old.display());
+            continue;
+         }
+         let copied = KEPT
+            .iter()
+            .try_for_each(|kept| copy_missing(&marked.join(kept), &home.join(kept)));
+         match copied {
+            Ok(()) => log::info!("restored Sunbird's files from {}", marked.display()),
+            Err(err) => {
+               log::warn!("couldn't restore {}: {err}", marked.display());
+               // Unmarked, so the next start tries again.
+               let _ = fs::rename(&marked, &old);
+            },
+         }
+      }
+   }
+
+   fn copy_missing(from: &Path, to: &Path) -> io::Result<()> {
+      if from.is_dir() {
+         fs::create_dir_all(to)?;
+         for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_missing(&entry.path(), &to.join(entry.file_name()))?;
+         }
+      } else if from.is_file() && !to.exists() {
+         fs::copy(from, to)?;
+      }
+      Ok(())
+   }
+
+   #[cfg(test)]
+   mod tests {
+      use std::fs;
+
+      #[test]
+      fn restores_set_aside_homes_without_overwriting() {
+         let root = std::env::temp_dir().join(format!("sunbird-unmerged-{}", std::process::id()));
+         let _ = fs::remove_dir_all(&root);
+         let data = root.join("DiscordCanary-PhoenixData");
+         let home = data.join("sunbird");
+         fs::create_dir_all(home.join("plugins")).unwrap();
+         fs::write(home.join("plugins/kept.wasm"), "live").unwrap();
+         for (n, plugin) in [(1, "older.wasm"), (2, "newer.wasm")] {
+            let old = root.join(format!("DiscordCanary-PhoenixData.unmerged-{n}/sunbird"));
+            fs::create_dir_all(old.join("plugins")).unwrap();
+            fs::write(old.join("plugins/kept.wasm"), "set aside").unwrap();
+            fs::write(old.join("plugins").join(plugin), "set aside").unwrap();
+            fs::write(old.join("plugins.json"), n.to_string()).unwrap();
+            fs::write(old.join("unclean-starts"), "3").unwrap();
+         }
+         // A folder that can't be marked restored stays untouched.
+         let unmarkable = root.join("DiscordCanary-PhoenixData.unmerged-3");
+         fs::create_dir_all(unmarkable.join("sunbird/plugins")).unwrap();
+         fs::write(unmarkable.join("sunbird/plugins/removed.wasm"), "set aside").unwrap();
+         fs::create_dir_all(unmarkable.join("sunbird.restored")).unwrap();
+         fs::write(unmarkable.join("sunbird.restored/taken"), "").unwrap();
+
+         super::restore_set_aside(&home);
+
+         let read = |path: &str| fs::read_to_string(home.join(path)).ok();
+         assert_eq!(read("plugins/kept.wasm").as_deref(), Some("live"));
+         assert_eq!(read("plugins/older.wasm").as_deref(), Some("set aside"));
+         assert_eq!(read("plugins/newer.wasm").as_deref(), Some("set aside"));
+         assert_eq!(read("plugins.json").as_deref(), Some("2"));
+         assert_eq!(read("unclean-starts"), None);
+         assert_eq!(read("plugins/removed.wasm"), None);
+         assert!(unmarkable.join("sunbird").is_dir());
+         for n in [1, 2] {
+            let old = root.join(format!("DiscordCanary-PhoenixData.unmerged-{n}"));
+            assert!(!old.join("sunbird").exists());
+            assert!(old.join("sunbird.restored").is_dir());
+         }
+         fs::remove_dir_all(&root).unwrap();
+      }
+   }
 
    /// `DYNAMIC_TIME_ZONE_INFORMATION`.
    #[repr(C)]

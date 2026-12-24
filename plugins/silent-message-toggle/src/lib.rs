@@ -22,6 +22,7 @@ use sunbird::plugin::{
    messages::{
       SendHook,
       hook_send,
+      is_preview,
    },
    types::Place,
 };
@@ -52,33 +53,9 @@ thread_local! {
    static SEND: RefCell<Option<SendHook>> = const { RefCell::new(None) };
 }
 
-struct Toggle;
-
-impl Toggle {
-   fn new() -> Self {
-      Self
-   }
-
-   fn strip_prefix(&self, options: &Options, text: &str) -> Option<String> {
-      if options.prefix.is_empty() || !text.starts_with(&options.prefix) {
-         return None;
-      }
-      let rest = text[options.prefix.len()..].to_owned();
-      if rest.trim().is_empty() {
-         return None;
-      }
-      NEXT_SILENT.with(|cell| cell.set(true));
-      Some(rest)
-   }
-
-   fn silent(&self, options: &Options) -> bool {
-      options.always || NEXT_SILENT.with(|cell| cell.replace(false))
-   }
-}
-
 struct SilentMessageToggle;
 
-#[sunbird_sdk::plugin(settings: Options, grants: [discord_write, messages], description: "Sends messages without notifying anyone, always or when they start with a prefix", version: "1.1.0", author: "Lil Poop")]
+#[sunbird_sdk::plugin(settings: Options, grants: [discord_write, messages], description: "Sends messages without notifying anyone, always or when they start with a prefix", version: "1.1.1", min_sunbird: "2026.12.21.2048", author: "Lil Poop")]
 impl Plugin for SilentMessageToggle {
    async fn init() -> Result<(), String> {
       let hook = intercept_requests(0, &Route {
@@ -92,12 +69,17 @@ impl Plugin for SilentMessageToggle {
    }
 
    fn send(_tag: u32, text: String, _place: Place) -> messages_handler::Verdict {
-      let toggle = Toggle::new();
-      let options = Options::load();
-      let Some(rest) = toggle.strip_prefix(&options, &text) else {
+      let prefix = Options::load().prefix;
+      let Some(rest) = text
+         .strip_prefix(&prefix)
+         .filter(|s| !prefix.is_empty() && !s.trim().is_empty())
+      else {
          return messages_handler::Verdict::Keep;
       };
-      messages_handler::Verdict::Replace(rest)
+      if !is_preview() {
+         NEXT_SILENT.set(true);
+      }
+      messages_handler::Verdict::Replace(rest.to_owned())
    }
 
    fn discord_request(
@@ -105,9 +87,8 @@ impl Plugin for SilentMessageToggle {
       _request: Request,
       body: &Body,
    ) -> discord_write_handler::RequestVerdict {
-      let toggle = Toggle::new();
-      let options = Options::load();
-      if !toggle.silent(&options) {
+      let prefix = !is_preview() && NEXT_SILENT.replace(false);
+      if !prefix && !Options::load().always {
          return discord_write_handler::RequestVerdict::Keep;
       }
       for message in body.messages() {

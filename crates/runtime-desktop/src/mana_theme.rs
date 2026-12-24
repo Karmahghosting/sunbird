@@ -1127,7 +1127,9 @@ pub fn hide_dm_rows(hidden: bool) {
 }
 
 fn conversation_layer(base: Option<&Elements>) -> Elements {
-   let overlay = ThemeSpec::parse_css("#dm-list #dm { display: none; }").elements();
+   let overlay = ThemeSpec::parse_css(
+      "#dm-list #dm, #dm-list #dm-row-frame, #dm-list-box #dm-row-frame { display: none; }",
+   ).elements();
    let Some(base) = base else { return overlay };
    Elements {
       dark: base.dark.with_overlay(&overlay.dark),
@@ -1140,12 +1142,27 @@ fn conversation_layer(base: Option<&Elements>) -> Elements {
 #[cfg(test)]
 #[test]
 fn temporary_dm_rows_preserve_both_theme_modes_and_the_original_rules() {
+   use phoenix_themes::elements::selector::Level;
+   fn named(id: &str) -> Level<'_> {
+      Level { name: id.as_bytes(), ..Level::EMPTY }
+   }
    let base = ThemeSpec::parse_css("#user-panels { opacity: 0.6; }").elements();
    let saved = base.clone();
    let combined = conversation_layer(Some(&base));
-   assert_eq!(combined.dark.rules.len(), base.dark.rules.len() + 1);
-   assert_eq!(combined.light.rules.len(), base.light.rules.len() + 1);
-   assert_eq!(conversation_layer(None).dark.rules.len(), 1);
+   let plain = conversation_layer(None);
+   for sheet in [&combined.dark, &combined.light, &plain.dark, &plain.light] {
+      let matches = |list: &str, row: &str| {
+         let path = [named(list), Level::EMPTY, named(row)];
+         sheet.rules.iter().any(|rule| rule.selector.matches(&path))
+      };
+      assert!(matches("dm-list", "dm"));
+      assert!(matches("dm-list", "dm-row-frame"));
+      assert!(matches("dm-list-box", "dm-row-frame"));
+      assert!(!matches("guild-list", "dm-row-frame"));
+      assert!(!matches("dm-list", "search"));
+   }
+   assert_eq!(combined.dark.rules.first(), base.dark.rules.first());
+   assert_eq!(combined.light.rules.first(), base.light.rules.first());
    assert_eq!(base, saved);
 }
 
